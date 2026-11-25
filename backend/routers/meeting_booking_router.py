@@ -49,7 +49,86 @@ def _get_valid_token(db, token: str, allow_closed: bool = False) -> dict:
         raise HTTPException(status_code=410, detail="פג תוקפו של קישור זה")
     if row.get("closed_message") and not allow_closed:
         raise HTTPException(status_code=410, detail=row["closed_message"])
+    _limit_to_round(db, row)
     return row
+
+
+def _limit_to_round(db, token_row: dict) -> None:
+    """A link of a round's task follows the round as it is now, however old the link: kept on the
+    row as _round_rule (meeting_rounds.school_rule), and its not-yet-booked requests offer only
+    dates inside the round. Never written back. Non-fatal: on failure the link works as sent."""
+    if not token_row.get("task_id") or not token_row.get("date_ranges"):
+        return
+    try:
+        tasks = (
+            db.table("org_tasks").select("id, round_id, round_exceptions, academic_year")
+            .eq("id", token_row["task_id"]).execute().data or []
+        )
+        if not tasks or not tasks[0].get("round_id"):
+            return
+        token_row["_round_rule"] = rule = _round_rule(db, token_row, tasks[0])
+        if not rule:
+            return
+        booked = set(token_row.get("booked_ranges") or [])
+        token_row["date_ranges"] = [
+            r if r.get("key") in booked
+            else {**r, "segments": meeting_rounds.trim_segments(_range_segments(r), rule["window"], "start_date", "end_date")}
+            for r in token_row["date_ranges"]
+        ]
+    except Exception as exc:
+        logger.warning("round lookup failed for token %s (non-fatal): %s", token_row.get("id"), exc)
+
+
+def _round_rule(db, token_row: dict, task: dict) -> dict | None:
+    ctx = meeting_rounds.load_context(db, task["round_id"], token_row["org_id"], token_row["school_id"])
+    if not ctx:
+        return None
+    schools, meetings, year_map, _g, _c = task_logic._fetch_schools_and_meetings(
+        token_row["org_id"], ctx["round"]["academic_year"], only_school_ids=[token_row["school_id"]],
+    )
+    if not schools:
+        return None
+    rule = meeting_rounds.school_rule(ctx, task, schools[0], meetings, year_map.get(token_row["school_id"]))
+    return {**rule, "school": schools[0], "task": task, "meetings": meetings,
+            "dates": (ctx["round"]["start_date"], ctx["round"]["end_date"])}
+
+
+NOT_NEEDED_MESSAGE = "אין צורך לקבוע פגישה דרך קישור זה. תודה!"
+
+
+def _round_blocking(token_row: dict, range_row: dict) -> bool:
+    """The round no longer needs this request: the school left it, the round was closed, none of
+    its dates is in the round, or the meeting is booked as far as the round is concerned (e.g.
+    booked through the link and later moved to a date the link never offered)."""
+    rule = token_row.get("_round_rule")
+    if not rule:
+        return False
+    if rule["out"] or rule["closed"] or meeting_rounds.has_no_dates(range_row.get("segments"), "start_date"):
+        return True
+    cond = {"type": "meeting", "meeting_service_type": range_row.get("service_type"), "stage_scope": range_row.get("stage_scope")}
+    return task_logic.round_covers(meeting_rounds.apply_round_rule(rule, cond), rule["school"])
+
+
+def _round_has_meeting(rule: dict, range_row: dict) -> bool:
+    """The school holds a meeting of this request's type in the round (whatever its date)."""
+    parts = set(task_logic.meeting_parts(range_row.get("service_type")))
+    start, end = rule["dates"]
+    return any(parts & set(task_logic.meeting_parts(m.get("meeting_service_type"))) and start <= (m.get("meeting_date") or "")[:10] <= end
+               for m in rule["meetings"])
+
+
+def _round_blocking_now(db, token_row: dict, range_row: dict) -> bool:
+    """_round_blocking against the meetings as they are now (the booking's own last check, inside
+    its lock, must see one another booking just made)."""
+    rule = token_row.get("_round_rule")
+    if not rule:
+        return False
+    try:
+        fresh = _round_rule(db, token_row, rule["task"])
+    except Exception as exc:
+        logger.warning("round re-check failed for token %s (non-fatal): %s", token_row.get("id"), exc)
+        fresh = rule
+    return bool(fresh) and _round_blocking({**token_row, "_round_rule": fresh}, range_row)
 
 
 def _open_months(token_row: dict) -> list[str]:
@@ -373,11 +452,15 @@ def _round_plan_block(db, token_row: dict, range_row: dict, cache: dict | None =
     return blocking
 
 
-def _range_blocking_meeting(db, token_row: dict, range_row: dict) -> dict | None:
+def _range_blocking_meeting(db, token_row: dict, range_row: dict, recheck_round: bool = False) -> dict | None:
     """The meeting that already fills this range, so it can't be booked again: any existing one
     of the school (_range_existing_meeting), or — for "בקש לקבוע פגישה נוספת" — only one booked
     through this same task (_same_task_booked_meeting), or — for a round-plan request — none
-    while the school still needs a meeting of its type in the round (_round_plan_block)."""
+    while the school still needs a meeting of its type in the round (_round_plan_block). A link of
+    any round's task is also blocked once the round needs nothing more of it (_round_blocking);
+    recheck_round reads the round's state again (inside the booking lock)."""
+    if _round_blocking_now(db, token_row, range_row) if recheck_round else _round_blocking(token_row, range_row):
+        return {"meeting_date": None, "start_time": None, "end_time": None}
     if range_row.get("round_plan_request"):
         return _round_plan_block(db, token_row, range_row)
     if range_row.get("require_additional_meeting"):
@@ -506,6 +589,15 @@ def get_booking_info(token: str):
     school = school_res.data[0]
 
     if _is_range_mode(token_row):
+        rule = token_row.get("_round_rule")
+        booked_keys = set(token_row.get("booked_ranges") or [])
+        all_ranges = token_row.get("date_ranges") or []
+        if rule and (rule["out"] or rule["closed"] or (
+            # Nothing booked through it and every request is one the round no longer asks for at all.
+            not booked_keys and all(_round_blocking(token_row, r) and not _range_existing_meeting(db, token_row, r)
+                                    and not _round_has_meeting(rule, r) for r in all_ranges)
+        )):
+            return {"mode": "closed", "message": NOT_NEEDED_MESSAGE, "school_name": school["name"]}
         advisor_ids = token_row.get("advisor_ids") or [token_row["advisor_id"]]
         advisor_res = db.table("profiles").select("id, full_name").in_("id", advisor_ids).execute()
         advisor_names_by_id = {a["id"]: a["full_name"] for a in (advisor_res.data or [])}
@@ -517,7 +609,15 @@ def get_booking_info(token: str):
             is_booked = r["key"] in booked
             existing = None
             existing_fyi = None
-            if not is_booked and r.get("round_plan_request"):
+            round_blocked = not is_booked and _round_blocking(token_row, r)
+            if round_blocked:
+                # Shown as the meeting that fills it, when it's on one of the request's own dates.
+                existing = _range_existing_meeting(db, token_row, r) or {"meeting_date": None, "start_time": None, "end_time": None}
+                if not existing["meeting_date"] and not _round_has_meeting(rule, r):
+                    existing["not_needed"] = True  # nothing was booked: the round doesn't ask for it any more
+                if meeting_rounds.has_no_dates(r.get("segments"), "start_date"):
+                    r = {**r, "segments": []}  # the page shows the dates it was sent with
+            elif not is_booked and r.get("round_plan_request"):
                 existing = _round_plan_block(db, token_row, r, plan_cache)
             elif not is_booked:
                 found = _range_existing_meeting(db, token_row, r)
@@ -928,7 +1028,7 @@ def _book_range_slot(db, token_row: dict, range_key: str, body: dict) -> dict:
         booked_ranges = fresh_token[0].get("booked_ranges") or []
         if range_key in booked_ranges:
             raise HTTPException(status_code=400, detail="הפגישה הזו כבר נקבעה")
-        if _range_blocking_meeting(db, token_row, range_row):
+        if _range_blocking_meeting(db, token_row, range_row, recheck_round=True):
             raise HTTPException(status_code=400, detail="כבר קיימת פגישה מסוג זה בטווח התאריכים הזה")
 
         local_busy = _local_meeting_busy_by_advisor(db, advisor_ids, day_start, day_end, _is_remote(range_row))

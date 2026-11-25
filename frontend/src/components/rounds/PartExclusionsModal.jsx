@@ -2,6 +2,7 @@ import { useState } from "react";
 import axios from "axios";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { PLAN_PART_LABELS } from "./roundsShared";
+import { useRoundSave } from "./RoundConflictsModal";
 
 // "התאמת פגישות" — which of the meetings its card asks the round doesn't need from one school
 // (PATCH /rounds/{id}/part-exclusions/{school_id}, meeting_rounds.part_exclusions). Saved on the
@@ -14,18 +15,22 @@ export default function PartExclusionsModal({ roundId, school, names, onSaved, o
   const [error, setError] = useState("");
   const newlyExcluded = [...excluded].filter(p => !(school.excluded_parts || []).includes(p));
 
-  async function save() {
+  const { save: roundSave, modal: conflictsModal } = useRoundSave();
+
+  function save() {
     setSaving(true);
     setError("");
-    try {
-      const r = await axios.patch(`/rounds/${roundId}/part-exclusions/${school.school_id}`, {
-        parts: options.map(o => o.part).filter(p => excluded.has(p)),
-      });
-      onSaved(r.data);
-    } catch (e) {
-      setError(typeof e.response?.data?.detail === "string" ? e.response.data.detail : "השמירה נכשלה — נסו שוב.");
-      setSaving(false);
-    }
+    roundSave(
+      resolutions => axios.patch(`/rounds/${roundId}/part-exclusions/${school.school_id}`, {
+        parts: options.map(o => o.part).filter(p => excluded.has(p)), conflict_resolutions: resolutions,
+      }),
+      r => onSaved(r.data),
+      e => {
+        setError(typeof e.response?.data?.detail === "string" ? e.response.data.detail : "השמירה נכשלה — נסו שוב.");
+        setSaving(false);
+      },
+      () => setSaving(false),
+    );
   }
 
   return (
@@ -72,6 +77,7 @@ export default function PartExclusionsModal({ roundId, school, names, onSaved, o
           <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl text-slate-500 hover:bg-slate-50">ביטול</button>
         </div>
       </div>
+      {conflictsModal}
     </div>
   );
 }

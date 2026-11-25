@@ -175,12 +175,25 @@ def fetch_typed_advisors(db, table: str, school_ids: list[str]) -> dict[str, lis
         return None
 
 
+# Called with the logged events (round_membership.on_school_changed, registered in main.py).
+change_listeners: list = []
+
+
+def _tell_listeners(events: list[dict]) -> None:
+    for listener in change_listeners:
+        try:
+            listener(events)
+        except Exception as exc:
+            logger.warning("school change listener failed (non-fatal): %s", exc)
+
+
 def log_school_activity(db, **kwargs) -> None:
     """Records one activity event. Never raises."""
     try:
         event = build_event(**kwargs)
         if event:
             db.table("school_activity").insert(event).execute()
+            _tell_listeners([event])
     except Exception as exc:
         logger.warning("school activity log failed for %s (non-fatal): %s", kwargs.get("school_id"), exc)
 
@@ -191,5 +204,6 @@ def log_school_activity_bulk(db, events: list[dict]) -> None:
         rows = [e for e in (build_event(**kw) for kw in events) if e]
         for i in range(0, len(rows), 500):
             db.table("school_activity").insert(rows[i:i + 500]).execute()
+        _tell_listeners(rows)
     except Exception as exc:
         logger.warning("school activity bulk log failed (non-fatal): %s", exc)

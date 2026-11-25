@@ -389,6 +389,8 @@ export default function ConditionGroupsEditor({
   groups, setGroups, fieldOptions, meetingTypes, allSchools, allowedTypes = ["meeting", "field"],
   goalOptions, divisionOptions, budgetNameOptions, controlLetterFields, goalValueOptions, orgUsers,
   hideGroupChrome = false, forceMeetingNegateFalse = false, addConditionLabel = "+ הוסף תנאי (וגם)",
+  // {min, max} ISO — a round's dates, which its tasks' meeting dates can't go beyond.
+  dateBounds = null,
   showValidationErrors = false, valueFieldLabel = "ערך", groupTitle = "קבוצת תנאים (וגם ביניהם)",
   // Optional extra class(es) for the bordered condition-group box (e.g. a "bg-slate-100" tint so
   // the fields box stands out from its surrounding panel). Empty by default — no visual change
@@ -616,12 +618,12 @@ export default function ConditionGroupsEditor({
                             <div className="grid grid-cols-2 gap-3 items-end">
                               <div className="flex flex-col gap-1">
                                 <label htmlFor={`mtg-start-${gi}-${ci}-${seg.localId}`} className="text-xs font-medium text-black">מתאריך</label>
-                                <DirectStyleDateInput id={`mtg-start-${gi}-${ci}-${seg.localId}`} value={seg.date_from} onChange={v => updateSegment({ date_from: v })} invalid={showValidationErrors && !seg.date_from} />
+                                <DirectStyleDateInput id={`mtg-start-${gi}-${ci}-${seg.localId}`} value={seg.date_from} minDate={dateBounds?.min} maxDate={dateBounds?.max} onChange={v => updateSegment({ date_from: v })} invalid={showValidationErrors && !seg.date_from} />
                               </div>
                               <div className="flex items-end gap-2">
                                 <div className="flex flex-col gap-1 flex-1">
                                   <label htmlFor={`mtg-end-${gi}-${ci}-${seg.localId}`} className="text-xs font-medium text-black">עד תאריך</label>
-                                  <DirectStyleDateInput id={`mtg-end-${gi}-${ci}-${seg.localId}`} value={seg.date_to} onChange={v => updateSegment({ date_to: v })} invalid={(showValidationErrors && !seg.date_to) || orderInvalid} />
+                                  <DirectStyleDateInput id={`mtg-end-${gi}-${ci}-${seg.localId}`} value={seg.date_to} minDate={dateBounds?.min} maxDate={dateBounds?.max} onChange={v => updateSegment({ date_to: v })} invalid={(showValidationErrors && !seg.date_to) || orderInvalid} />
                                 </div>
                                 {segments.length > 1 && (
                                   <button type="button" onClick={removeSegment} aria-label={`הסרת טווח תאריכים ${segIdx + 1}`}

@@ -12,6 +12,7 @@ import { useRowVirtualizer } from "../hooks/useRowVirtualizer";
 import { fieldLabel, formatFieldValue } from "../components/schoolFieldLabels";
 import { DecisionCell } from "../components/SchoolActivityModal";
 import { formatUpdateDate } from "../components/SchoolNotesModal";
+import { NotificationMembershipPanel } from "../components/rounds/RoundMembershipAlerts";
 import OverdueMeetingsPanel from "../components/meetings/OverdueMeetingsPanel";
 import NotePreview from "../components/NotePreview";
 
@@ -51,6 +52,8 @@ const TYPE_ICON = {
   meeting_moved:            "📅",
   meeting_overdue_summary:  "📋",
   task_send_problems:       "⚠️",
+  round_school_removed:     "🚪",
+  round_school_returned:    "↩️",
   person_task_assigned:     "📌",
   person_task_updated:      "✏️",
   person_task_reminder:     "⏰",
@@ -748,6 +751,13 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
           {callResolveError && (
             <p role="alert" className="text-sm text-red-600 mt-2">{callResolveError}</p>
           )}
+        </div>
+      )}
+
+      {/* Expanded: schools that left a round because their details changed — put back or confirm */}
+      {isExpanded && notif.type === "round_school_removed" && (
+        <div className="px-4 pb-4 pt-3 border-t border-slate-100">
+          <NotificationMembershipPanel notificationId={notif.id} />
         </div>
       )}
 

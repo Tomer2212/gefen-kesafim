@@ -27,6 +27,7 @@ from pydantic import BaseModel, field_validator
 import booking_requests
 import cancel_review_alerts
 import meeting_rounds
+import round_conflicts
 import overdue_status_alerts
 import rich_html
 import booking_token_logic
@@ -1090,6 +1091,23 @@ def _stamp_round_plan(db, org_id: str, round_id: str | None, success_criteria: d
                 c["require_additional_meeting"] = None
 
 
+def _require_inside_round(db, org_id: str, round_id: str | None, success_criteria: dict | None, advisor_exclusions: dict | None) -> None:
+    """A task never asks beyond its round (dates, meeting type, division, "קובעים לעצמם") — 422
+    with what goes beyond it. A closed round takes no new tasks."""
+    if not round_id:
+        return
+    rows = db.table("meeting_rounds").select("*").eq("id", round_id).eq("org_id", org_id).execute().data or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="הסבב לא נמצא")
+    problems = [{"kind": "closed", "message": "הסבב סגור"}] if rows[0].get("status") == "closed" else []
+    problems += round_conflicts.task_problems(rows[0], success_criteria, advisor_exclusions)
+    if problems:
+        raise HTTPException(status_code=422, detail={
+            "code": "outside_round", "problems": problems,
+            "message": "המשימה חורגת מהגדרות הסבב: " + "; ".join(p["message"] for p in problems),
+        })
+
+
 def _round_part_exclusions(db, org_id: str, round_id: str | None) -> dict:
     """The round's "פגישה לא נדרשת בסבב" map, for the wizard's pre-check (a created task's
     conditions carry it stamped)."""
@@ -1322,7 +1340,8 @@ def _still_missing_conditions(conditions: list[dict], school: dict, school_meeti
             continue
         if school.get("stage") == "sheshshnati" and task_logic.effective_stage_scope(c, school) == "separate":
             scopes = [m.get("stage_scope") for m in task_logic._matching_meetings(c, school_meetings, token_ids)]
-            covered = [s for s in ("tichon", "chativa") if task_logic.stage_scope_is_covered(s, scopes)]
+            covered = [s for s in ("tichon", "chativa")
+                       if task_logic.stage_scope_is_covered(s, scopes) or task_logic.round_covers(c, school, s)]
             if covered:
                 c = {**c, "skip_split_scopes": covered}
         out.append(c)
@@ -1813,12 +1832,17 @@ def check_task_meeting_problems(task_id: str, user: Annotated[dict, Depends(get_
     task = task_row[0]
     meeting_requirements = _meeting_requirements_from_task(task)
     channel = (task.get("message_config") or {}).get("channel") or "email_resend"
-    return _check_meeting_problems(
+    result = _check_meeting_problems(
         user["org_id"], task.get("criteria") or {}, task.get("manual_school_ids"),
         meeting_requirements, channel, task.get("academic_year") or DEFAULT_ACADEMIC_YEAR,
         task.get("meeting_overrides"), task.get("round_id"),
         excluded_school_ids=task.get("excluded_school_ids"),
     )
+    if task.get("round_id") and task.get("status") == "scheduled":
+        rounds = db.table("meeting_rounds").select("*").eq("id", task["round_id"]).eq("org_id", user["org_id"]).execute().data or []
+        if rounds:
+            result["round_problems"] = [p["message"] for p in round_conflicts.round_problems(rounds[0], task)]
+    return result
 
 
 class MeetingOverrideIn(BaseModel):
@@ -1942,6 +1966,10 @@ def set_task_advisor_exclusions(
         raise HTTPException(status_code=400, detail="המשימה אינה משימת פגישות")
     cleaned = _org_advisor_exclusions(user["org_id"], body.advisor_exclusions)
     criteria = copy.deepcopy(task.get("success_criteria") or {})
+    if task.get("round_id"):
+        rounds = db.table("meeting_rounds").select("*").eq("id", task["round_id"]).eq("org_id", user["org_id"]).execute().data or []
+        if rounds and round_conflicts.missing_exclusions(rounds[0], cleaned):
+            raise HTTPException(status_code=422, detail="הרשימה חייבת לכלול את היועצים שהסבב מגדיר כ\"קובעים לעצמם\"")
     for g in criteria.get("groups") or []:
         for c in g.get("conditions") or []:
             if c.get("type") != "meeting":
@@ -2181,6 +2209,8 @@ def create_task(body: TaskCreateIn, user: Annotated[dict, Depends(get_current_us
     existing = _repeated_round_create(user["org_id"], body.round_id, body.name, client_request_id)
     if existing:
         return {**existing, "missing_contact_school_ids": []}
+    _require_inside_round(get_admin_client(), user["org_id"], body.round_id, success_criteria if body.is_meeting_task else None,
+                          advisor_exclusions)
     _stamp_round_plan(get_admin_client(), user["org_id"], body.round_id, success_criteria)
     meeting_overrides = _clean_override_advisor_choices(get_admin_client(), user["org_id"], body.meeting_overrides)
 
@@ -2276,7 +2306,7 @@ def create_task(body: TaskCreateIn, user: Annotated[dict, Depends(get_current_us
             # Never send a "please do the thing" reminder to a school that already satisfies
             # success on day one (e.g. a manually-picked school that happens to already have
             # the meeting) — see plan decision #2.
-            progress = task_logic.compute_task_progress(user["org_id"], task, task.get("academic_year") or DEFAULT_ACADEMIC_YEAR)
+            progress = _progress_for_send(user["org_id"], task)
             send_targets = [r["school_id"] for r in progress["schools"] if not r["done"]]
             _mark_already_done_schools(db, task["id"], matched_school_ids, send_targets)
         else:
@@ -3329,6 +3359,16 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
     booked = _booked_meetings_for_send(task, org_id, school_ids) if needs_booking_link and meeting_conditions else None
     # A task of a round "לפי תוכנית": each school is asked its own number of meetings, each with its dates.
     plan_round = task_logic.plan_round_for_task(task) if booked is not None else None
+    # A task of a round asks only what the round still needs (meeting_rounds.school_rule).
+    round_ctx = None
+    if task.get("round_id"):
+        try:
+            round_ctx = meeting_rounds.load_context(db, task["round_id"], org_id)
+            if round_ctx and booked is None and needs_booking_link and meeting_conditions:
+                raise RuntimeError("the schools' meetings could not be read")
+        except Exception as exc:
+            logger.error("_queue_messages_for_schools: round lookup failed for task %s: %s", task.get("id"), exc, exc_info=True)
+            raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — ההודעות לא נשלחו, נסו שוב בעוד מספר שניות")
 
     try:
         notes_map = _fetch_school_notes_map(db, task["id"], school_ids)
@@ -3355,6 +3395,10 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
     quota_hit = False  # Resend quota used up — the remaining rows stay pending for the queue
     _today = date.today()
     for school in schools:
+        if meeting_rounds.is_round_closed(round_ctx, task):
+            break  # a closed round's tasks send nothing (its endpoints say so: _require_open_round)
+        if meeting_rounds.is_out_of_round(round_ctx, task, school["id"]):
+            continue
         # Broadcast-reminder exclusion — deliberate manager choice, checked FIRST so an excluded
         # school is never counted as a missing-contact problem and never flips a "בעיות" flag.
         if _broadcast_skip_active(notes_map.get(school["id"]), _today):
@@ -3375,6 +3419,10 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                 if plan_round and plan_school:
                     school_conditions = [meeting_rounds.with_round_plan(plan_round, c, plan_school, school_meetings, plan_year_row)
                                          for c in school_conditions]
+                if plan_school:
+                    rule = meeting_rounds.school_rule(round_ctx, task, plan_school, school_meetings, plan_year_row)
+                    school_conditions = [c for c in (meeting_rounds.apply_round_rule(rule, c) for c in school_conditions)
+                                         if not meeting_rounds.has_no_dates(c.get("date_segments"), "date_from")]
                 school_conditions = _still_missing_conditions(
                     school_conditions, school, school_meetings, booked[1],
                 )
@@ -3622,6 +3670,36 @@ def _drain_task_messages(task_id: str) -> None:
             return
 
 
+def _progress_for_send(org_id: str, task: dict) -> dict:
+    """The task's progress for deciding who gets a message. Unlike the screen, a failed lookup of
+    its round stops the send: without it, schools the round no longer asks would be asked again."""
+    try:
+        return task_logic.compute_task_progress(
+            org_id, task, task.get("academic_year") or DEFAULT_ACADEMIC_YEAR, strict_round=True)
+    except Exception as exc:
+        logger.error("_progress_for_send failed for task %s: %s", task.get("id"), exc, exc_info=True)
+        raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — ההודעות לא נשלחו, נסו שוב בעוד מספר שניות")
+
+
+OUT_OF_ROUND_MESSAGE = "בית הספר הוצא מהסבב של המשימה — לא נשלחה הודעה"
+
+
+def _require_open_round(db, task: dict, org_id: str) -> dict | None:
+    """The task's round (None = not in one); 409 when it was closed and the task wasn't kept going."""
+    if not task.get("round_id"):
+        return None
+    try:
+        rows = db.table("meeting_rounds").select("*").eq("id", task["round_id"]).eq("org_id", org_id).execute().data or []
+    except Exception as exc:
+        logger.error("round lookup failed for task %s: %s", task.get("id"), exc, exc_info=True)
+        raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — ההודעות לא נשלחו, נסו שוב בעוד מספר שניות")
+    ctx = {"round": rows[0], "members": set(meeting_rounds.round_school_ids(rows[0]))} if rows else None
+    if meeting_rounds.is_round_closed(ctx, task):
+        raise HTTPException(status_code=409, detail={
+            "message": "הסבב של המשימה סגור — לא נשלחות ממנו הודעות. אפשר לפתוח אותו מחדש ממסך הסבב.", "round_closed": True})
+    return ctx
+
+
 def _send_in_background(task: dict, org_id: str, school_ids: list[str],
                         scheduled_at: datetime | None = None, skip_done: bool = False) -> None:
     """A send to more than INLINE_SEND_MAX_SCHOOLS schools: builds the messages (booking links
@@ -3634,7 +3712,7 @@ def _send_in_background(task: dict, org_id: str, school_ids: list[str],
             db = get_admin_client()
             targets = school_ids
             if skip_done:
-                progress = task_logic.compute_task_progress(org_id, task, task.get("academic_year") or DEFAULT_ACADEMIC_YEAR)
+                progress = _progress_for_send(org_id, task)
                 targets = [r["school_id"] for r in progress["schools"] if not r["done"]]
                 _mark_already_done_schools(db, task["id"], school_ids, targets)
             if targets:
@@ -3658,14 +3736,16 @@ def send_task_bulk(task_id: str, body: SendIn, user: Annotated[dict, Depends(get
     db = get_admin_client()
     task = _get_task_or_404(db, task_id, user["org_id"])
     scheduled_at = _parse_dt(body.scheduled_at)
+    round_ctx = _require_open_round(db, task, user["org_id"])
 
     if body.only_school_ids:
         # Only the task's own schools — _queue_messages_for_schools reads any school id it gets,
         # so an unchecked list could send this org's message to another org's school.
         members = set(task.get("matched_school_ids") or [])
-        target_ids = [sid for sid in dict.fromkeys(body.only_school_ids) if sid in members]
+        target_ids = [sid for sid in dict.fromkeys(body.only_school_ids)
+                      if sid in members and not meeting_rounds.is_out_of_round(round_ctx, task, sid)]
     else:
-        progress = task_logic.compute_task_progress(user["org_id"], task, task.get("academic_year") or DEFAULT_ACADEMIC_YEAR)
+        progress = _progress_for_send(user["org_id"], task)
         target_ids = [r["school_id"] for r in progress["schools"] if not r["done"]]
 
     if not target_ids:
@@ -3724,6 +3804,7 @@ def retry_failed_messages(task_id: str, user: Annotated[dict, Depends(get_curren
     _require_manager(user)
     db = get_admin_client()
     task = _get_task_or_404(db, task_id, user["org_id"])
+    _require_open_round(db, task, user["org_id"])
     rows = (
         db.table("org_task_messages")
         .select("id, school_id, recipient_email, recipient_phone, status, created_at")
@@ -3736,7 +3817,7 @@ def retry_failed_messages(task_id: str, user: Annotated[dict, Depends(get_curren
     reached = {recipient_key(r) for r in rows if r["status"] in ("sent", "outlook_pending", "pending", "sending")}
     done_ids: set[str] = set()
     if task.get("track_success", True):
-        progress = task_logic.compute_task_progress(user["org_id"], task, task.get("academic_year") or DEFAULT_ACADEMIC_YEAR)
+        progress = _progress_for_send(user["org_id"], task)
         done_ids = {r["school_id"] for r in progress["schools"] if r["done"]}
     retry_ids, seen = [], set()
     for r in rows:  # newest first
@@ -3774,6 +3855,9 @@ def send_task_single(task_id: str, school_id: str, user: Annotated[dict, Depends
             "broadcast_skipped": True,
             "mode": skip_note[0].get("broadcast_skip_mode"),
         })
+
+    if meeting_rounds.is_out_of_round(_require_open_round(db, task, user["org_id"]), task, school_id):
+        raise HTTPException(status_code=409, detail={"message": OUT_OF_ROUND_MESSAGE, "out_of_round": True})
 
     if task.get("is_meeting_task") and task.get("track_success", True):
         year = task.get("academic_year") or DEFAULT_ACADEMIC_YEAR
@@ -3997,6 +4081,7 @@ def _link_has_nothing_open(db, token_id: str) -> bool:
         token = rows[0]
         if token.get("closed_message"):
             return True
+        _meeting_booking_router._limit_to_round(db, token)
         ranges = token.get("date_ranges") or []
         booked = set(token.get("booked_ranges") or [])
         return bool(ranges) and all(
@@ -4267,6 +4352,12 @@ def _try_activate_scheduled_task(db, task: dict) -> dict:
     construction. Returns {"activated": bool, "has_problems": bool}."""
     org_id = task["org_id"]
 
+    if task.get("round_id"):
+        rounds = db.table("meeting_rounds").select("*").eq("id", task["round_id"]).eq("org_id", org_id).execute().data or []
+        if rounds and round_conflicts.round_problems(rounds[0], task):
+            # Goes beyond its round (the round changed since) — decided in the round's "בעיות".
+            return _hold_back_scheduled_task(db, task, meeting_wording=True)
+
     if task.get("is_meeting_task"):
         meeting_requirements = _meeting_requirements_from_task(task)
         channel = (task.get("message_config") or {}).get("channel") or "email_resend"
@@ -4307,16 +4398,17 @@ def _try_activate_scheduled_task(db, task: dict) -> dict:
                           and (round_members is None or m["school_id"] in round_members)]
     self_scheduled = _self_scheduled_school_ids(db, task, matched_school_ids)
     matched_school_ids = [sid for sid in matched_school_ids if sid not in self_scheduled]
+    task["matched_school_ids"] = matched_school_ids
+    # Before it turns active: a failed lookup leaves the task scheduled, so the next run tries again.
+    progress = _progress_for_send(org_id, task) if matched_school_ids and task.get("track_success", True) else None
     db.table("org_tasks").update({
         "matched_school_ids": matched_school_ids,
         "status": "active",
     }).eq("id", task["id"]).execute()
-    task["matched_school_ids"] = matched_school_ids
     task["status"] = "active"
 
     if matched_school_ids:
-        if task.get("track_success", True):
-            progress = task_logic.compute_task_progress(org_id, task, task.get("academic_year") or DEFAULT_ACADEMIC_YEAR)
+        if progress is not None:
             send_targets = [r["school_id"] for r in progress["schools"] if not r["done"]]
             _mark_already_done_schools(db, task["id"], matched_school_ids, send_targets)
         else:

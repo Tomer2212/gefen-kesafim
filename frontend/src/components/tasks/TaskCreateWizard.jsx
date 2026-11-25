@@ -11,6 +11,7 @@ import TaskContactResolutionModal from "./TaskContactResolutionModal";
 import TaskMeetingResolutionModal from "./TaskMeetingResolutionModal";
 import SavedAudiencesModal from "./SavedAudiencesModal";
 import AdvisorExclusionsEditor from "./AdvisorExclusionsEditor";
+import { useRoundSave } from "../rounds/RoundConflictsModal";
 import PartExclusionsModal, { partExclusionsSavedNotice } from "../rounds/PartExclusionsModal";
 import { SchoolMultiPickerModal } from "../meetings/SchoolPickerCell";
 import { AcademicYearSelector } from "../AcademicYearSelector";
@@ -408,6 +409,31 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
   const roundExclusionsDiffer = !!roundContext && isMeetingTask && advisorExclusions !== undefined
     && exclusionsKey(advisorExclusions) !== exclusionsKey(roundContext.round.advisor_exclusions);
   const [syncRoundExclusions, setSyncRoundExclusions] = useState(true);
+  // A task never asks beyond its round (also enforced by the server — round_conflicts.task_problems).
+  const roundProblems = useMemo(() => {
+    if (!roundContext || !isMeetingTask) return [];
+    const { round } = roundContext;
+    const out = new Set();
+    const roundType = round.requirement?.meeting_service_type;
+    const partsOf = t => (t === "gefen_current" ? ["gefen", "current"] : t ? [t] : []);
+    for (const c of meetingRequirementGroups.flatMap(g => g.conditions)) {
+      for (const s of c.date_segments || []) {
+        if ((s.date_from && s.date_from < round.start_date) || (s.date_to && s.date_to > round.end_date)) out.add("תאריכי הפגישה חורגים מתאריכי הסבב");
+      }
+      const t = c.meeting_service_type;
+      if (t && roundType !== BY_SERVICE && (t === BY_SERVICE || partsOf(t).some(p => !partsOf(roundType).includes(p)))) out.add("סוג הפגישה אינו נכלל בסבב");
+      const scope = round.requirement?.stage_scope;
+      if (["tichon", "chativa"].includes(scope) && t !== "current"
+        && [c.stage_scope, ...Object.values(c.stage_scope_by_school || {})].some(s => s && s !== scope)) out.add("החטיבה שנבחרה אינה נכללת בסבב");
+    }
+    if (advisorExclusions !== undefined && !syncRoundExclusions) {
+      const has = (id, t) => (advisorExclusions[id] || []).includes("all") || (advisorExclusions[id] || []).includes(t);
+      const missing = Object.entries(round.advisor_exclusions || {}).some(([id, types]) =>
+        (types.includes("all") ? ["gefen", "current", "district", "takuma"] : types).some(t => !has(id, t)));
+      if (missing) out.add('המשימה מבקשת פגישות של יועצים שהסבב מגדיר כ"קובעים לעצמם" — סמנו "עדכן גם ברשימת הסבב" או החזירו אותם לרשימה');
+    }
+    return [...out];
+  }, [roundContext, isMeetingTask, meetingRequirementGroups, advisorExclusions, syncRoundExclusions]);
   function loadRoundState() {
     axios.get(`/rounds/${roundContext.round.id}`)
       .then(r => setRoundState({
@@ -811,12 +837,33 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
     }
   }
 
+  const { save: roundSave, modal: roundConflictsModal } = useRoundSave();
+  const roundExclusionsSaved = useRef(null); // the list already saved on the round
+  const retryAfterConflicts = useRef(false);
+
   async function attemptCreate({ confirmOutlook = false, overrideChannel, excludedIds, overrides } = {}) {
     const effectiveChannel = overrideChannel || channel;
     setSubmitting(true);
     setError(null);
     try {
       const { criteria, manual_school_ids } = audiencePayload();
+      // Before the task: its list may leave an advisor the round still lists, which the server refuses.
+      // When the round's other tasks disagree with the new list, the "בעיות" window decides first.
+      if (roundExclusionsDiffer && syncRoundExclusions && roundExclusionsSaved.current !== exclusionsKey(advisorExclusions)) {
+        let saved = false;
+        let failed = false;
+        retryAfterConflicts.current = false;
+        await roundSave(
+          resolutions => axios.patch(`/rounds/${roundContext.round.id}`, { advisor_exclusions: advisorExclusions || {}, conflict_resolutions: resolutions }),
+          () => {
+            saved = true;
+            roundExclusionsSaved.current = exclusionsKey(advisorExclusions);
+            if (retryAfterConflicts.current) { retryAfterConflicts.current = false; attemptCreate({ confirmOutlook, overrideChannel, excludedIds, overrides }); }
+          },
+          () => { failed = true; setError("עדכון רשימת \"יועצים שקובעים לעצמם\" של הסבב נכשל — המשימה לא נוצרה, נסו שוב."); },
+        );
+        if (!saved) { retryAfterConflicts.current = !failed; return; }
+      }
       const res = await axios.post("/tasks/", {
         client_request_id: clientRequestId.current,
         name,
@@ -845,13 +892,6 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
       });
       const task = res.data;
 
-      if (roundExclusionsDiffer && syncRoundExclusions) {
-        try {
-          await axios.patch(`/rounds/${roundContext.round.id}`, { advisor_exclusions: advisorExclusions || {} });
-        } catch {
-          window.alert("המשימה נוצרה, אבל עדכון רשימת \"יועצים שקובעים לעצמם\" של הסבב נכשל — אפשר לעדכן אותה בעריכת הסבב.");
-        }
-      }
       setOutlookLimitWarning(null);
       onCreated(task.id);
     } catch (err) {
@@ -867,7 +907,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
       } else if (!err?.response) {
         setError("לא התקבלה תשובה מהשרת — ייתכן שהמשימה כבר נוצרה. לחיצה נוספת על \"יצירת המשימה\" לא תיצור משימה כפולה.");
       } else {
-        setError("יצירת המשימה נכשלה — נסה שוב.");
+        setError(detail?.code === "outside_round" ? detail.message : "יצירת המשימה נכשלה — נסה שוב.");
       }
     } finally {
       setSubmitting(false);
@@ -1023,6 +1063,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
         setMeetingReqAttempted(true);
         return;
       }
+      if (roundProblems.length) return; // listed on the step
       if (stageScopeCards.some(c => countStageScopeOverrides(c.cond) > 0)) {
         setShowStageScopeSummary(true);
         return;
@@ -1244,7 +1285,14 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                   countStageScopeOverrides={countStageScopeOverrides}
                   addConditionLabel="הוסף פגישה"
                   showValidationErrors={meetingReqAttempted}
+                  dateBounds={roundContext ? { min: roundContext.round.start_date, max: roundContext.round.end_date } : null}
                 />
+                {roundProblems.length > 0 && (
+                  <div role="alert" className="mt-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                    המשימה חורגת מהגדרות הסבב, ולכן אי אפשר להמשיך:
+                    <ul className="list-disc pr-5">{roundProblems.map(p => <li key={p}>{p}</li>)}</ul>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1661,6 +1709,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
         />
       )}
 
+      {roundConflictsModal}
       {partsSchoolId && roundState?.bySchool?.[partsSchoolId] && (
         <PartExclusionsModal roundId={roundContext.round.id} school={roundState.bySchool[partsSchoolId]} names={roundState.names || {}}
           onClose={() => setPartsSchoolId(null)}

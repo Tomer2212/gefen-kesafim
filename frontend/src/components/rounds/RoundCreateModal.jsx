@@ -9,6 +9,7 @@ import { STAGE_SCOPE_OPTIONS } from "../tasks/taskShared";
 import { DEFAULT_ACADEMIC_YEAR } from "../../constants/academicYears";
 import PhysicalVisitorsModal from "./PhysicalVisitorsModal";
 import AdvisorExclusionsEditor from "../tasks/AdvisorExclusionsEditor";
+import { useRoundSave } from "./RoundConflictsModal";
 import RoundPlanStep, { missingParts, planPayload } from "./RoundPlanStep";
 
 // "סבב פגישות חדש" — four short steps: name + period, which schools, what each needs, and the
@@ -207,6 +208,7 @@ export default function RoundCreateModal({ initialAcademicYear, onClose, onCreat
     setPhysicalIds(prev => Array.from(new Set([...prev, ...planPhysicalIds])));
   }, [stepKey, round, planPhysicalIds, planMode]);
 
+  const { save: roundSave, modal: conflictsModal } = useRoundSave();
   const [visitorConflicts, setVisitorConflicts] = useState(null); // schools for the "מי מגיע לשטח?" window
 
   function requirementPayload() {
@@ -268,7 +270,14 @@ export default function RoundCreateModal({ initialAcademicYear, onClose, onCreat
         const audienceChanged = audienceMode !== initialAudienceMode
           || JSON.stringify(audienceMode === "filter" ? groups : manualIds) !== JSON.stringify(audienceMode === "filter" ? initialGroups : initialManualIds);
         const audience = !audienceChanged ? {} : audienceMode === "manual" ? { manual_school_ids: manualIds } : { criteria };
-        res = await axios.patch(`/rounds/${round.id}`, { ...common, ...audience });
+        // Refused when the round's tasks ask for something the new settings don't include → the
+        // "בעיות" window, and the same save again with the decisions.
+        await roundSave(
+          resolutions => axios.patch(`/rounds/${round.id}`, { ...common, ...audience, conflict_resolutions: resolutions }),
+          r => onCreated(r.data),
+          err => { throw err; },
+        );
+        return;
       } else {
         res = await axios.post("/rounds/", {
           ...common, academic_year: academicYear, plan_mode: planMode === "plan" ? "plan" : null,
@@ -326,7 +335,7 @@ export default function RoundCreateModal({ initialAcademicYear, onClose, onCreat
               <p className="text-[11px] text-slate-500">כל פגישה מתאימה בתקופה הזו נספרת לסבב — גם כזו שנקבעה בטלפון או במשימה אחרת.</p>
               {round && (
                 <p role="note" className="text-[12px] bg-amber-50 text-amber-900 rounded-lg px-3 py-2">
-                  עריכה משנה את הגדרת הסבב ואת החישוב בלוח שלו. משימות שכבר נשלחו מתוכו לא משתנות — בתי ספר שכבר קיבלו בקשה ממשיכים איתה.
+                  עריכה משנה את הגדרת הסבב וחלה גם על המשימות שלו. אם משימה כבר ביקשה משהו שההגדרות החדשות לא כוללות, לפני השמירה תיפתח חלונית "בעיות" ותוכלו להחליט מה לעשות.
                 </p>
               )}
             </>
@@ -527,6 +536,7 @@ export default function RoundCreateModal({ initialAcademicYear, onClose, onCreat
           )}
         </div>
 
+        {conflictsModal}
         {visitorConflicts && (
           <PhysicalVisitorsModal
             schools={visitorConflicts}

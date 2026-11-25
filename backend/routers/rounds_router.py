@@ -4,14 +4,17 @@ org. Tasks join a round through org_tasks.round_id (set in tasks_router.create_t
 import copy
 import logging
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+import booking_lock
 import meeting_plan
 import meeting_rounds
+import round_conflicts
+import round_membership
 import task_logic
 from academic_years import DEFAULT_ACADEMIC_YEAR, resolve_inherited_year_admin
 from auth import get_current_user
@@ -110,17 +113,63 @@ class RoundPatchIn(BaseModel):
     advisor_exclusions: dict | None = None
     # A round "לפי תוכנית": the manager's answers from the "מי צריך כמה" table (replaces them).
     school_plan: dict[str, dict[str, PlanPartIn]] | None = None
+    # {conflict id: "align" | "keep"} — the manager's decisions in the "בעיות" window (_save_round).
+    conflict_resolutions: dict[str, str] | None = None
 
 
 class AudienceApplyIn(BaseModel):
     add_ids: list[str] = []
     remove_ids: list[str] = []
+    conflict_resolutions: dict[str, str] | None = None
 
 
 class PartExclusionsIn(BaseModel):
     # "פגישה לא נדרשת בסבב" — the parts ("gefen" / "current" / "district" / "takuma") this round
     # doesn't need from the school; [] = everything its card asks.
     parts: list[str] = []
+    conflict_resolutions: dict[str, str] | None = None
+
+
+class ConflictResolveIn(BaseModel):
+    resolutions: dict[str, str]
+
+
+def _save_round(db, user: dict, rnd: dict, patch: dict, resolutions: dict | None) -> dict:
+    """Saves a change of the round. When its live tasks asked for something the new settings don't
+    include, nothing is saved until the manager decided on each such thing (409 round_task_conflicts
+    → RoundConflictsModal sends the same change again with the decisions). Checked against the data
+    of this moment, so a conflict that appeared meanwhile is asked about too."""
+    with booking_lock.booking_locks([f"round-save:{rnd['id']}"]):
+        db = get_admin_client()
+        current = _get_round(db, user, rnd["id"])
+        after = {**current, **patch}
+        try:
+            conflicts, data = round_conflicts.new_conflicts(db, current, after)
+        except Exception as exc:
+            logger.error("round conflict check failed for %s: %s", rnd["id"], exc, exc_info=True)
+            raise HTTPException(status_code=503, detail="בדיקת המשימות של הסבב נכשלה — השינוי לא נשמר, נסו שוב")
+        if round_conflicts.undecided(conflicts, resolutions):
+            raise HTTPException(status_code=409, detail={
+                "code": "round_task_conflicts",
+                "message": "יש במשימות של הסבב דברים שההגדרות החדשות כבר לא כוללות — השינוי לא נשמר. רעננו את הדף כדי להחליט מה לעשות איתם.",
+                "conflicts": round_conflicts.with_names(db, user["org_id"], conflicts),
+            })
+        saved = db.table("meeting_rounds").update(patch).eq("id", rnd["id"]).eq("org_id", user["org_id"]).execute().data[0]
+        if data:
+            round_conflicts.apply_decisions(db, saved, data["tasks"], conflicts, resolutions or {}, user["id"], current)
+    if data:
+        _refresh_round_tasks(db, user["org_id"], rnd["id"])
+    return saved
+
+
+def _refresh_round_tasks(db, org_id: str, round_id: str) -> None:
+    """The tasks' cached progress follows the round at once (else the next cron run, 5 minutes)."""
+    try:
+        tasks = db.table("org_tasks").select("*").eq("round_id", round_id).eq("org_id", org_id).neq("status", "scheduled").execute().data or []
+        if tasks:
+            task_logic.refresh_task_progress_for_org(db, org_id, tasks)
+    except Exception as exc:
+        logger.warning("round tasks refresh failed for %s (non-fatal, next cron run): %s", round_id, exc)
 
 
 def _validate_dates(start: str, end: str) -> None:
@@ -494,6 +543,56 @@ def refresh_round_plan(round_id: str, body: PlanRefreshIn, user: Annotated[dict,
     }).eq("id", round_id).execute().data[0]
 
 
+@router.get("/membership-alerts")
+def get_membership_alerts(user: Annotated[dict, Depends(get_current_user)]):
+    """The caller's open alerts on schools that left a round by themselves (polled by the Sidebar,
+    which pops them up): [{notification_id, round_id, round_name, items}]. By what is still undecided,
+    not by what was read — "mark all as read" never buries a decision. Never raises."""
+    if user["role"] not in ("owner", "manager"):
+        return []
+    try:
+        db = get_admin_client()
+        rows = (
+            db.table("notifications").select("id, ref_id, data").eq("recipient_id", user["id"])
+            .eq("type", round_membership.NOTIFICATION_TYPE)
+            .gte("created_at", (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()).execute().data or []
+        )
+        if not rows:
+            return []
+        rounds = {r["id"]: r for r in db.table("meeting_rounds").select("id, name, auto_removed").eq("org_id", user["org_id"]).eq("status", "active")
+                  .in_("id", list({r["ref_id"] for r in rows if r.get("ref_id")})).execute().data or []}
+        out = []
+        for r in rows:
+            rnd = rounds.get(r["ref_id"])
+            ids = set((r.get("data") or {}).get("school_ids") or [])
+            items = [u for u in round_membership.undecided(rnd or {}) if u["school_id"] in ids]
+            if items:
+                out.append({"notification_id": r["id"], "round_id": rnd["id"], "round_name": rnd["name"], "items": items})
+        return out
+    except Exception as exc:
+        logger.warning("get_membership_alerts failed (non-fatal): %s", exc)
+        return []
+
+
+class MembershipDecisionIn(BaseModel):
+    school_ids: list[str]
+    keep: bool  # True = back in the round as they were; False = they stay out
+
+
+@router.post("/{round_id}/membership-decision")
+def decide_membership(round_id: str, body: MembershipDecisionIn, user: Annotated[dict, Depends(get_current_user)]):
+    """The manager's answer about schools that left the round because their details changed."""
+    _require_manager(user)
+    db = get_admin_client()
+    _get_round(db, user, round_id)
+    with booking_lock.booking_locks([f"round-save:{round_id}"]):
+        db = get_admin_client()
+        saved = round_membership.decide(db, _get_round(db, user, round_id), body.school_ids, body.keep, user["id"])
+    if body.keep:
+        _refresh_round_tasks(db, user["org_id"], round_id)
+    return {"auto_removed": saved.get("auto_removed") or {}}
+
+
 @router.get("/{round_id}")
 def get_round(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
     """The round's dashboard: every school's status, the totals, and the round's tasks."""
@@ -541,14 +640,9 @@ def get_round(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
             # list existed, or the round's list grew since) — the dashboard offers "עדכן לפי הסבב",
             # which adds the round's list to the task's. A task excluding MORE than the round is a
             # deliberate choice in the wizard and is not flagged.
-            round_exclusions = task_logic.clean_advisor_exclusions(rnd.get("advisor_exclusions"))
             for t in full:
-                task_exclusions = t.get("advisor_exclusions") or {}
-                t["missing_round_exclusions"] = t.get("status") in ("active", "scheduled") and any(
-                    not task_logic._excluded_from(task_exclusions, aid, part)
-                    for aid, types in round_exclusions.items()
-                    for part in (task_logic.ADVISOR_EXCLUSION_TYPES if "all" in types else types)
-                )
+                t["missing_round_exclusions"] = (t.get("status") in ("active", "scheduled")
+                                                 and round_conflicts.missing_exclusions(rnd, t.get("advisor_exclusions")))
             result["tasks"] = sorted(full, key=lambda t: t.get("created_at") or "", reverse=True)
     except Exception as exc:
         logger.warning("get_round task enrichment failed (non-fatal): %s", exc)
@@ -585,6 +679,7 @@ def update_round(round_id: str, body: RoundPatchIn, user: Annotated[dict, Depend
         school_ids = [m["school_id"] for m in matched]
         members = set(school_ids)
         patch["school_ids"] = school_ids
+        patch["auto_removed"] = round_membership.entries_after_manual_change(rnd, school_ids, rebuilt=True)
         patch["criteria"] = None if body.manual_school_ids is not None else (body.criteria or {})
         # Kept only for schools still in the round.
         patch["excluded_school_ids"] = [sid for sid in rnd.get("excluded_school_ids") or [] if sid in members]
@@ -622,7 +717,7 @@ def update_round(round_id: str, body: RoundPatchIn, user: Annotated[dict, Depend
     if not patch:
         return rnd
     patch["updated_at"] = datetime.now(timezone.utc).isoformat()
-    return db.table("meeting_rounds").update(patch).eq("id", round_id).execute().data[0]
+    return _save_round(db, user, rnd, patch, body.conflict_resolutions)
 
 
 @router.patch("/{round_id}/part-exclusions/{school_id}")
@@ -645,9 +740,9 @@ def set_round_part_exclusions(
         exclusions[school_id] = parts
     else:
         exclusions.pop(school_id, None)
-    saved = db.table("meeting_rounds").update({
+    saved = _save_round(db, user, rnd, {
         "part_exclusions": exclusions or None, "updated_at": datetime.now(timezone.utc).isoformat(),
-    }).eq("id", round_id).eq("org_id", user["org_id"]).execute().data[0]
+    }, body.conflict_resolutions)
 
     removed = 0
     tasks = db.table("org_tasks").select("*").eq("round_id", round_id).eq("org_id", user["org_id"]).execute().data or []
@@ -658,16 +753,20 @@ def set_round_part_exclusions(
             for c in g.get("conditions") or []:
                 if c.get("type") != "meeting":
                     continue
-                if exclusions:
-                    c["school_part_exclusions"] = exclusions
+                # A part kept in this task as an exception is still asked by it.
+                kept = {sid: set(ex.get("parts") or []) for sid, ex in (task.get("round_exceptions") or {}).items()}
+                stamped = {sid: left for sid, ps in exclusions.items() if (left := [p for p in ps if p not in kept.get(sid, ())])}
+                if stamped:
+                    c["school_part_exclusions"] = stamped
                 else:
                     c.pop("school_part_exclusions", None)
                 changed = True
         if not changed:
             continue
         db.table("org_tasks").update({"success_criteria": criteria}).eq("id", task["id"]).execute()
-        if parts:
-            removed += _tasks_router._drop_self_scheduled_ranges(db, task["id"], {}, {school_id: parts}, school_id)
+        dropped_parts = [p for p in parts if p not in ((task.get("round_exceptions") or {}).get(school_id) or {}).get("parts", [])]
+        if dropped_parts:
+            removed += _tasks_router._drop_self_scheduled_ranges(db, task["id"], {}, {school_id: dropped_parts}, school_id)
         try:
             task_logic.recompute_task_status_and_cache(db, user["org_id"], {**task, "success_criteria": criteria})
         except Exception as exc:
@@ -680,7 +779,20 @@ def delete_round(round_id: str, user: Annotated[dict, Depends(get_current_user)]
     """Deletes the folder only: its tasks stay, just no longer in a round (FK ON DELETE SET NULL)."""
     _require_manager(user)
     db = get_admin_client()
-    _get_round(db, user, round_id)
+    rnd = _get_round(db, user, round_id)
+    # Schools that left the round must not come back to its tasks (reminders, open links) with it gone.
+    tasks = (db.table("org_tasks").select("id, matched_school_ids, round_exceptions").eq("round_id", round_id)
+             .eq("org_id", user["org_id"]).execute().data or [])
+    ctx = {"round": rnd, "members": set(meeting_rounds.round_school_ids(rnd))}
+    for t in tasks:
+        gone = [sid for sid in t.get("matched_school_ids") or [] if meeting_rounds.is_out_of_round(ctx, t, sid)]
+        if not gone:
+            continue
+        db.table("org_tasks").update({"matched_school_ids": [sid for sid in t["matched_school_ids"] if sid not in set(gone)]}).eq("id", t["id"]).execute()
+        db.table("meeting_booking_tokens").update({"closed_message": _tasks_router.NOT_NEEDED_LINK_CLOSED_MESSAGE}) \
+            .eq("task_id", t["id"]).in_("school_id", gone).is_("closed_message", "null").execute()
+    db.table("notifications").update({"read_at": datetime.now(timezone.utc).isoformat()}) \
+        .eq("type", round_membership.NOTIFICATION_TYPE).eq("ref_id", round_id).is_("read_at", "null").execute()
     db.table("meeting_rounds").delete().eq("id", round_id).eq("org_id", user["org_id"]).execute()
     return {"ok": True}
 
@@ -697,7 +809,8 @@ def preview_round_audience(round_id: str, user: Annotated[dict, Depends(get_curr
     current = set(rnd.get("school_ids") or [])
     now_ids = {m["school_id"] for m in matched}
     names = {m["school_id"]: m["school_name"] for m in matched}
-    removed_ids = [sid for sid in current if sid not in now_ids]
+    # A school put back although it doesn't answer the filter was already decided.
+    removed_ids = [sid for sid in current - round_membership.kept_ids(rnd) if sid not in now_ids]
     if removed_ids:
         for s in db.table("schools").select("id, name").in_("id", removed_ids).execute().data or []:
             names[s["id"]] = s["name"]
@@ -719,6 +832,7 @@ def apply_round_audience(round_id: str, body: AudienceApplyIn, user: Annotated[d
     school_ids += [sid for sid in body.add_ids if sid in allowed and sid not in school_ids]
     patch = {
         "school_ids": school_ids,
+        "auto_removed": round_membership.entries_after_manual_change(rnd, school_ids, rebuilt=False),
         "physical_school_ids": [sid for sid in (rnd.get("physical_school_ids") or []) if sid in set(school_ids)],
         "excluded_school_ids": [sid for sid in (rnd.get("excluded_school_ids") or []) if sid in set(school_ids)],
         "physical_visitors": {sid: v for sid, v in (rnd.get("physical_visitors") or {}).items() if sid in set(school_ids)},
@@ -732,7 +846,67 @@ def apply_round_audience(round_id: str, body: AudienceApplyIn, user: Annotated[d
         added = [sid for sid in school_ids if sid not in previous]
         fresh, _missing = _build_school_plan(user["org_id"], rnd, added, None, None, False) if added else ({}, [])
         patch["school_plan"] = {**previous, **fresh}
-    return db.table("meeting_rounds").update(patch).eq("id", round_id).execute().data[0]
+    return _save_round(db, user, rnd, patch, body.conflict_resolutions)
+
+
+@router.get("/{round_id}/conflicts")
+def get_round_conflicts(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """What the round's live tasks ask beyond the round and nobody decided on yet, and what was
+    kept as an exception (the dashboard's "בעיות" bar). Non-critical: empty on failure."""
+    _require_manager(user)
+    db = get_admin_client()
+    rnd = _get_round(db, user, round_id)
+    try:
+        data = round_conflicts.load_task_data(db, rnd)
+        conflicts = round_conflicts.with_names(db, user["org_id"], round_conflicts.unresolved(rnd, data))
+        exceptions = round_conflicts.exception_list(data["tasks"], set(meeting_rounds.round_school_ids(rnd)))
+        for e in exceptions:
+            school = data["schools"].get(e["school_id"]) or {}
+            e["school_name"], e["symbol"] = school.get("name"), school.get("symbol")
+        return {"conflicts": conflicts, "exceptions": exceptions}
+    except Exception as exc:
+        logger.warning("get_round_conflicts failed for %s (non-fatal): %s", round_id, exc)
+        return {"conflicts": [], "exceptions": []}
+
+
+@router.post("/{round_id}/conflicts/resolve")
+def resolve_round_conflicts(round_id: str, body: ConflictResolveIn, user: Annotated[dict, Depends(get_current_user)]):
+    """Records the manager's decisions on existing conflicts; ones no longer there are ignored."""
+    _require_manager(user)
+    db = get_admin_client()
+    rnd = _get_round(db, user, round_id)
+    if set(body.resolutions.values()) - set(round_conflicts.DECISIONS):
+        raise HTTPException(status_code=422, detail="החלטה לא תקינה")
+    with booking_lock.booking_locks([f"round-save:{round_id}"]):
+        db = get_admin_client()
+        data = round_conflicts.load_task_data(db, rnd)
+        decided = [c for c in round_conflicts.unresolved(rnd, data) if c["id"] in body.resolutions]
+        round_conflicts.apply_decisions(db, rnd, data["tasks"], decided, body.resolutions, user["id"])
+    _refresh_round_tasks(db, user["org_id"], round_id)
+    return {"resolved": len(decided)}
+
+
+class ExceptionRemoveIn(BaseModel):
+    task_id: str
+    school_id: str | None = None  # None = an exception of the whole task
+
+
+@router.post("/{round_id}/exceptions/remove")
+def remove_round_exception(round_id: str, body: ExceptionRemoveIn, user: Annotated[dict, Depends(get_current_user)]):
+    """Ends an exception: the task follows the round again for that school (or altogether)."""
+    _require_manager(user)
+    db = get_admin_client()
+    _get_round(db, user, round_id)
+    with booking_lock.booking_locks([f"round-save:{round_id}"]):
+        db = get_admin_client()
+        rows = db.table("org_tasks").select("id, round_exceptions").eq("id", body.task_id).eq("round_id", round_id).eq("org_id", user["org_id"]).execute().data or []
+        if not rows:
+            raise HTTPException(status_code=404, detail="המשימה לא נמצאה בסבב")
+        exceptions = dict(rows[0].get("round_exceptions") or {})
+        exceptions.pop(body.school_id or "*", None)
+        db.table("org_tasks").update({"round_exceptions": exceptions or None}).eq("id", body.task_id).execute()
+    _refresh_round_tasks(db, user["org_id"], round_id)
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------

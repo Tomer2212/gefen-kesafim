@@ -1680,6 +1680,23 @@ def test_round_write_cross_org_rejected(org_a_client, org_b_round, admin_db):
     assert row["name"] == "בדיקת אבטחה" and row["school_ids"] == [ORG_B_SCHOOL_ID]
 
 
+def test_round_conflicts_cross_org_rejected(org_a_client, org_b_client, org_b_round):
+    rid = org_b_round["id"]
+    assert org_a_client.get(f"/rounds/{rid}/conflicts").status_code == 404
+    assert org_a_client.post(f"/rounds/{rid}/conflicts/resolve", json={"resolutions": {}}).status_code == 404
+    assert org_a_client.post(f"/rounds/{rid}/exceptions/remove", json={"task_id": rid}).status_code == 404
+    assert org_b_client.get(f"/rounds/{rid}/conflicts").json() == {"conflicts": [], "exceptions": []}
+    assert org_b_client.post(f"/rounds/{rid}/conflicts/resolve", json={"resolutions": {}}).status_code == 200
+    assert org_a_client.post(f"/rounds/{rid}/membership-decision", json={"school_ids": [ORG_B_SCHOOL_ID], "keep": True}).status_code == 404
+    assert rid not in {a["round_id"] for a in org_a_client.get("/rounds/membership-alerts").json()}
+    # Only a school the round itself took out can be put back this way — never another org's.
+    back = org_b_client.post(f"/rounds/{rid}/membership-decision", json={"school_ids": [ORG_A_SCHOOL_ID], "keep": True})
+    assert back.status_code == 200 and back.json() == {"auto_removed": {}}
+    assert ORG_A_SCHOOL_ID not in org_b_client.get(f"/rounds/{rid}").json()["round"]["school_ids"]
+    # Same org, but not a task of this round.
+    assert org_b_client.post(f"/rounds/{rid}/exceptions/remove", json={"task_id": rid}).status_code == 404
+
+
 def test_round_same_org_works(org_b_client, org_b_round):
     rid = org_b_round["id"]
     resp = org_b_client.get(f"/rounds/{rid}")

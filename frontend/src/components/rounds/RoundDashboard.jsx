@@ -6,6 +6,8 @@ import { useTasks } from "../../context/TasksContext";
 import TaskCreateWizard from "../tasks/TaskCreateWizard";
 import RoundFieldDays from "./RoundFieldDays";
 import RoundCreateModal from "./RoundCreateModal";
+import RoundConflictsModal, { EXCEPTION_KIND_LABELS, useRoundSave } from "./RoundConflictsModal";
+import { RoundMembershipList, membershipReasons } from "./RoundMembershipAlerts";
 import PartExclusionsModal, { partExclusionsSavedNotice } from "./PartExclusionsModal";
 import { MEETING_SERVICE_TYPE_LABELS, formatDateDMY } from "../tasks/taskShared";
 import { exclusionTypesLabel } from "../tasks/AdvisorExclusionsEditor";
@@ -67,6 +69,12 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState(false);
   const [statusFilter, setStatusFilter] = useState("");
+  const [taskConflicts, setTaskConflicts] = useState({ conflicts: [], exceptions: [] });
+  const [conflictsOpen, setConflictsOpen] = useState(false);
+  const [conflictsSaving, setConflictsSaving] = useState(false);
+  const [conflictsError, setConflictsError] = useState("");
+  const [exceptionsOpen, setExceptionsOpen] = useState(false);
+  const { save: roundSave, modal: conflictsModal } = useRoundSave();
   const [physicalFilter, setPhysicalFilter] = useState("");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(new Set());
@@ -86,10 +94,18 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
     axios.get(`/rounds/${roundId}`)
       .then(r => { setData(r.data); setLoadError(false); })
       .catch(() => setLoadError(true));
+    loadConflicts();
+  }
+  // What the tasks ask beyond the round and nobody decided on yet, and the exceptions kept.
+  function loadConflicts() {
+    axios.get(`/rounds/${roundId}/conflicts`).then(r => setTaskConflicts(r.data)).catch(() => {});
   }
   useEffect(() => { load(); }, [roundId]);
   useEffect(() => {
-    const t = setInterval(() => { if (!document.hidden) load(); }, 60000);
+    const t = setInterval(() => {
+      if (document.hidden) return;
+      axios.get(`/rounds/${roundId}`).then(r => { setData(r.data); setLoadError(false); }).catch(() => setLoadError(true));
+    }, 60000);
     return () => clearInterval(t);
   }, [roundId]);
 
@@ -271,12 +287,49 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
 
   async function patchRound(patch) {
     setBusy(true);
+    await roundSave(
+      resolutions => axios.patch(`/rounds/${roundId}`, { ...patch, conflict_resolutions: resolutions }),
+      () => { load(); onChanged?.(); },
+      () => setNotice("השמירה נכשלה — נסו שוב."),
+    );
+    setBusy(false);
+  }
+
+  async function resolveConflicts(resolutions) {
+    setConflictsSaving(true);
+    setConflictsError("");
     try {
-      await axios.patch(`/rounds/${roundId}`, patch);
+      await axios.post(`/rounds/${roundId}/conflicts/resolve`, { resolutions });
+      setConflictsOpen(false);
       load();
       onChanged?.();
     } catch {
-      setNotice("השמירה נכשלה — נסו שוב.");
+      setConflictsError("השמירה נכשלה — נסו שוב.");
+    } finally {
+      setConflictsSaving(false);
+    }
+  }
+
+  async function returnToRound(schoolId) {
+    setBusy(true);
+    try {
+      await axios.post(`/rounds/${roundId}/membership-decision`, { school_ids: [schoolId], keep: true });
+      load();
+      onChanged?.();
+    } catch {
+      setNotice("ההחזרה לסבב נכשלה — נסו שוב.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeException(e) {
+    setBusy(true);
+    try {
+      await axios.post(`/rounds/${roundId}/exceptions/remove`, { task_id: e.task_id, school_id: e.school_id });
+      load();
+    } catch {
+      setNotice("ביטול החריג נכשל — נסו שוב.");
     } finally {
       setBusy(false);
     }
@@ -317,16 +370,15 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
 
   async function applyAudience() {
     setBusy(true);
-    try {
-      await axios.post(`/rounds/${roundId}/audience-apply`, {
+    await roundSave(
+      resolutions => axios.post(`/rounds/${roundId}/audience-apply`, {
         add_ids: audienceDiff.added.map(s => s.school_id), remove_ids: audienceDiff.removed.map(s => s.school_id),
-      });
-      setAudienceDiff(null);
-      load();
-      onChanged?.();
-    } finally {
-      setBusy(false);
-    }
+        conflict_resolutions: resolutions,
+      }),
+      () => { setAudienceDiff(null); load(); onChanged?.(); },
+      () => { setAudienceDiff(null); setNotice("עדכון הרשימה נכשל — נסו שוב."); },
+    );
+    setBusy(false);
   }
 
   async function deleteRound() {
@@ -364,6 +416,10 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
   }
   if (!data) return <div dir="rtl" role="status" aria-label="טוען סבב" className="text-sm text-slate-400">טוען...</div>;
 
+  const autoOf = state => Object.entries(rnd.auto_removed || {}).filter(([, e]) => e.state === state).map(([id, e]) => ({ school_id: id, ...e }));
+  const autoUndecided = autoOf("removed");
+  const autoConfirmed = autoOf("confirmed");
+  const autoKept = autoOf("kept");
   const pct = totals.required ? Math.round((totals.booked / totals.required) * 100) : 0;
   const allShownSelected = shown.length > 0 && shown.every(s => selected.has(s.school_id));
   const selectedRows = schools.filter(s => selected.has(s.school_id));
@@ -424,6 +480,50 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
         <p role="status" className="text-sm bg-blue-50 text-blue-800 rounded-lg px-3 py-2 flex justify-between">
           {notice}<button type="button" aria-label="סגירת ההודעה" onClick={() => setNotice("")}>✕</button>
         </p>
+      )}
+
+      {autoUndecided.length > 0 && (
+        <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 flex flex-col gap-2 text-sm text-amber-900">
+          <span><b>{autoUndecided.length}</b> בתי ספר יצאו מהסבב כי הפרטים שלהם השתנו. לא נשלחות אליהם תזכורות והקישורים שלהם חסומים.</span>
+          <RoundMembershipList roundId={roundId} items={autoUndecided} onDecided={() => { load(); onChanged?.(); }} />
+        </div>
+      )}
+      {(autoConfirmed.length > 0 || autoKept.length > 0) && (
+        <details className="text-xs text-slate-600">
+          <summary className="cursor-pointer">בתי ספר שפרטיהם השתנו: {autoConfirmed.length} הוצאו, {autoKept.length} הוחזרו לסבב</summary>
+          <ul className="flex flex-col gap-1 mt-1">
+            {autoConfirmed.map(s => (
+              <li key={s.school_id} className="flex flex-wrap items-center gap-2">
+                <span>{s.name} — הוצא ({membershipReasons(s.reasons)})</span>
+                <button type="button" disabled={busy} onClick={() => returnToRound(s.school_id)} className="text-blue-700 underline disabled:opacity-50">החזר לסבב כפי שהיה</button>
+              </li>
+            ))}
+            {autoKept.map(s => <li key={s.school_id}>{s.name} — נשאר בסבב לפי החלטה ({membershipReasons(s.reasons)})</li>)}
+          </ul>
+        </details>
+      )}
+      {taskConflicts.conflicts.length > 0 && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800">
+          <span><b>בעיות: {taskConflicts.conflicts.length}</b> — במשימות של הסבב יש בתי ספר או פגישות שהסבב כבר לא כולל. עד שתחליטו, לא נשלחות עליהם תזכורות והקישורים שלהם חסומים.</span>
+          <button type="button" onClick={() => setConflictsOpen(true)} className="text-xs px-3 py-1.5 rounded-lg bg-red-600 text-white hover:bg-red-700">הצג והחלט</button>
+        </div>
+      )}
+      {taskConflicts.exceptions.length > 0 && (
+        <div className="rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-sm text-violet-900 flex flex-col gap-1">
+          <button type="button" aria-expanded={exceptionsOpen} onClick={() => setExceptionsOpen(o => !o)} className="text-right font-medium hover:underline">
+            {exceptionsOpen ? "▾" : "◂"} חריגים מהסבב: {taskConflicts.exceptions.length} (נשארו במשימות לפי החלטה, ולא נספרים בסבב)
+          </button>
+          {exceptionsOpen && (
+            <ul className="flex flex-col gap-1">
+              {taskConflicts.exceptions.map(e => (
+                <li key={`${e.task_id}-${e.school_id || "*"}`} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span>{e.school_name ? `${e.school_name}${e.symbol ? ` (${e.symbol})` : ""} · ` : ""}{e.task_name} · {e.kinds.map(k => EXCEPTION_KIND_LABELS[k]).join(", ")}</span>
+                  <button type="button" disabled={busy} onClick={() => removeException(e)} className="text-violet-800 underline disabled:opacity-50">בטל חריג (התאם לסבב)</button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
 
       {planChanged.length > 0 && (
@@ -850,8 +950,15 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
         <ConfirmDialog title="מחיקת הסבב" onClose={() => setConfirmDelete(false)} actions={
           <button type="button" onClick={deleteRound} className="px-4 py-2 rounded-xl bg-red-600 text-white">מחק</button>
         }>
-          <p>הסבב יימחק. המשימות שבתוכו יישארו כמשימות רגילות, וכל הפגישות נשארות כמו שהן.</p>
+          <p>הסבב יימחק. המשימות שבתוכו יישארו כמשימות רגילות וימשיכו לספור לפי ההגדרות שלהן בלבד, בלי הסבב. בתי ספר שהוצאו מהסבב יוסרו גם מהמשימות. כל הפגישות נשארות כמו שהן.</p>
         </ConfirmDialog>
+      )}
+
+      {conflictsModal}
+      {conflictsOpen && (
+        <RoundConflictsModal conflicts={taskConflicts.conflicts} busy={conflictsSaving} error={conflictsError}
+          intro="הדברים הבאים נמצאים במשימות של הסבב, אבל הסבב לא כולל אותם. בחרו מה לעשות עם כל אחד."
+          saveLabel="שמור החלטות" backLabel="סגור בלי לשמור" onSave={resolveConflicts} onClose={() => setConflictsOpen(false)} />
       )}
 
       {editing && (

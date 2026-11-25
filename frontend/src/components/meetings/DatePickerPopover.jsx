@@ -12,7 +12,7 @@ const DOT_COLOR = { green: "bg-green-500", orange: "bg-amber-500", red: "bg-red-
 // (the table's scroll container, in particular).
 // `minDate` (optional ISO "YYYY-MM-DD"): days before it are shown disabled and can't be clicked;
 // with no value yet, the calendar opens on minDate's month when that is later than today.
-export function DatePickerPopover({ value, onChange, onClose, advisorId, ownEventId, anchorRef, minDate }) {
+export function DatePickerPopover({ value, onChange, onClose, advisorId, ownEventId, anchorRef, minDate, maxDate }) {
   const today = new Date();
   const minDateObj = minDate ? new Date(`${minDate}T00:00:00`) : null;
   const initDate = value ? new Date(value) : (minDateObj && minDateObj > today ? minDateObj : today);
@@ -108,7 +108,7 @@ export function DatePickerPopover({ value, onChange, onClose, advisorId, ownEven
           {cells.map((day, i) => {
             if (!day) return <span key={`b${i}`} />;
             const dayIso = `${viewYear}-${String(viewMonth + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-            if (minDate && dayIso < minDate) {
+            if ((minDate && dayIso < minDate) || (maxDate && dayIso > maxDate)) {
               return (
                 <button key={day} type="button" disabled aria-disabled="true"
                   className="w-7 h-7 rounded-lg text-xs font-medium mx-auto text-slate-300 cursor-not-allowed">

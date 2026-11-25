@@ -115,7 +115,7 @@ def test_retry_failed_never_re_emails_a_reached_recipient(monkeypatch):
     db = FakeDb({"org_task_messages": messages})
     monkeypatch.setattr(tasks_router, "get_admin_client", lambda: db)
     monkeypatch.setattr(tasks_router, "_get_task_or_404", lambda *_a: {"id": "t1", "track_success": True})
-    monkeypatch.setattr(tasks_router.task_logic, "compute_task_progress", lambda *_a: {
+    monkeypatch.setattr(tasks_router.task_logic, "compute_task_progress", lambda *_a, **_k: {
         "schools": [{"school_id": "a", "done": False}, {"school_id": "b", "done": False}, {"school_id": "c", "done": True}]})
     started = []
     monkeypatch.setattr(tasks_router, "_send_in_background", lambda *a, **k: started.append(a))

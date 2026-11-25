@@ -880,6 +880,22 @@ def _required_count_for_condition(cond: dict, school: dict | None = None) -> int
     return cond.get("required_count") or 1
 
 
+def round_covers(cond: dict, school: dict | None, division: str | None = None) -> bool:
+    """Whether the task's round no longer needs what this plain condition asks of the school
+    (cond["_round"], set per school by meeting_rounds.apply_round_rule) — the round's answer is the
+    single truth for its tasks, whatever narrower dates / type / "פגישה נוספת" the task asked with.
+    division limits it to one division of a six-year school. A task outside a round: always False."""
+    rule = cond.get("_round")
+    if not rule or rule["needed"] is None:
+        return False
+    parts = meeting_parts(cond.get("meeting_service_type"))
+    if not parts or set(parts) & set(rule["keep_parts"]):
+        return False  # kept in the task as an exception — the task's own rule decides
+    scope = division or (effective_stage_scope(cond, school) if (school or {}).get("stage") == "sheshshnati" else None)
+    divisions = {scope} if scope in ("tichon", "chativa") else {"tichon", "chativa"}
+    return not any(p in parts and (d is None or d in divisions) for p, d in rule["needed"])
+
+
 def _fulfilled_count_for_meeting_condition(
     cond: dict, school_meetings: list[dict], task_token_ids: set[str] | None = None, school: dict | None = None,
 ) -> int:
@@ -898,11 +914,14 @@ def _fulfilled_count_for_meeting_condition(
     fulfilled for such a school even after it booked its one and only meeting.
     task_token_ids: see _matching_meetings — threaded through for "require_additional_meeting"."""
     matches = _matching_meetings(cond, school_meetings, task_token_ids)
+    if round_covers(cond, school):
+        return max(len(matches), _required_count_for_condition(cond, school))
     if (school or {}).get("stage") == "sheshshnati":
         scope = effective_stage_scope(cond, school)
         meeting_scopes = [m.get("stage_scope") for m in matches]
         if scope == "separate":
-            return int(stage_scope_is_covered("tichon", meeting_scopes)) + int(stage_scope_is_covered("chativa", meeting_scopes))
+            return sum(int(stage_scope_is_covered(d, meeting_scopes) or round_covers(cond, school, d))
+                       for d in ("tichon", "chativa"))
         if cond.get("explicit_stage_scope_only"):
             if scope == "both":
                 return int(stage_scope_is_covered("both", meeting_scopes))
@@ -919,6 +938,8 @@ def _meeting_exists_for_school(cond: dict, school_meetings: list[dict], school: 
     _meeting_exists, it doesn't apply the "require_additional_meeting" token filter — but it
     does follow the staff's "מחליפה או נוספת?" answers about this task's requests, as progress
     does: a meeting marked "additional" is not shown as the meeting, one marked "replaces" is."""
+    if round_covers(cond, school):
+        return True
     service_type = cond.get("meeting_service_type")
     if task_token_ids and service_type:
         def answers(m):
@@ -1308,8 +1329,9 @@ def _by_service_stage_row(
     for c in _expand_for_school(cond, school, year_row):
         scope = effective_stage_scope(c, school)
         if scope == "separate":
-            parts.append(any(m.get("stage_scope") in (row_stage, "both")
-                             for m in _matching_meetings(c, school_meetings, task_token_ids)))
+            parts.append(round_covers(c, school, row_stage) or any(
+                m.get("stage_scope") in (row_stage, "both")
+                for m in _matching_meetings(c, school_meetings, task_token_ids)))
         elif scope in ("tichon", "chativa"):
             if scope == row_stage:
                 parts.append(_resolve_condition(c, school, school_meetings, year_row, None, None, task_token_ids))
@@ -1346,6 +1368,7 @@ def _groups_with_round_plan(rnd: dict, groups: list[dict], school: dict, school_
 def compute_task_progress(
     org_id: str, task: dict, academic_year: str = DEFAULT_ACADEMIC_YEAR,
     prefetched: tuple | None = None, task_token_ids: set[str] | None = None,
+    round_ctx: dict | None = None, strict_round: bool = False,
 ) -> dict:
     """Live re-evaluation, scoped only to the task's frozen `matched_school_ids` snapshot.
 
@@ -1363,8 +1386,22 @@ def compute_task_progress(
     prefetched / task_token_ids: refresh_task_progress_for_org evaluates many tasks at once, so it
     passes one shared _fetch_schools_and_meetings result and each task's token ids instead of a
     query per task. Omitted, both are fetched here as usual.
+
+    A task of a round follows the round (meeting_rounds.school_rule): a part the round no longer
+    needs is done, and a school no longer in the round is done, marked out_of_round and left out of
+    the totals. round_ctx = an already loaded meeting_rounds.load_context. strict_round: a failed
+    round lookup raises (a send or the cron must not act on the task's own rule alone); otherwise
+    the screen shows the task's own rule.
     """
+    import meeting_rounds  # local: meeting_rounds imports this module
     track_success = task.get("track_success", True)
+    if task.get("round_id") and round_ctx is None:
+        try:
+            round_ctx = meeting_rounds.load_context(get_admin_client(), task["round_id"], org_id)
+        except Exception as exc:
+            if strict_round:
+                raise
+            _log.warning("compute_task_progress: round lookup failed (non-fatal) for task %s: %s", task.get("id"), exc)
     schools, meetings, year_map, goal_map, cl_map = prefetched or _fetch_schools_and_meetings(org_id, academic_year)
     schools_by_id = {s["id"]: s for s in schools}
     matched_ids = set(task.get("matched_school_ids") or [])
@@ -1391,6 +1428,7 @@ def compute_task_progress(
                 continue
             rows.append({
                 "school_id": school_id, "school_name": school["name"],
+                "out_of_round": meeting_rounds.is_out_of_round(round_ctx, task, school_id),
                 "symbol": school.get("symbol"), "authority": school.get("authority"),
                 "district": school.get("district"), "city": school.get("city"),
                 "done": None, "condition_results": [],
@@ -1399,6 +1437,7 @@ def compute_task_progress(
         return {
             "schools": rows, "total": len(rows), "completed": None, "progress_pct": None,
             "action_progress": None, "track_success": False,
+            "round_closed": meeting_rounds.is_round_closed(round_ctx, task),
         }
 
     success_tree = task.get("success_criteria")
@@ -1415,6 +1454,7 @@ def compute_task_progress(
     plan_round = plan_round_for_task(task)
 
     rows = []
+    out_of_round_count = 0
     completed_count = 0
     required_actions_total = 0
     completed_actions_total = 0
@@ -1431,6 +1471,9 @@ def compute_task_progress(
         cl_rows = _rows_for_school(cl_map, school_id)
         groups = (all_groups if plan_round is None
                   else _groups_with_round_plan(plan_round, all_groups, school, school_meetings, year_row))
+        rule = meeting_rounds.school_rule(round_ctx, task, school, school_meetings, year_row)
+        groups = meeting_rounds.groups_with_round_rule(rule, groups)
+        out_of_round = bool(rule and rule["out"])
 
         satisfied_group_idx = None
         for gi, group in enumerate(groups):
@@ -1450,7 +1493,11 @@ def compute_task_progress(
             for c in conds
         ]
         is_done = satisfied_group_idx is not None
-        if is_done:
+        if out_of_round:
+            # Nothing is asked of a school that left the round: done, and not part of the totals.
+            is_done = True
+            out_of_round_count += 1
+        elif is_done:
             completed_count += 1
 
         # Improvement #5: "X of Y required actions" — additive to (not a replacement for) the
@@ -1461,7 +1508,7 @@ def compute_task_progress(
         # conditions still don't contribute (required_count stays None for them), so this has
         # zero effect on tasks with no meeting conditions at all.
         for res in condition_results:
-            if res.get("required_count"):
+            if res.get("required_count") and not out_of_round:
                 required_actions_total += res["required_count"]
                 completed_actions_total += min(res["actual_count"] or 0, res["required_count"])
 
@@ -1488,7 +1535,7 @@ def compute_task_progress(
                     elif c.get("type") == "meeting" and cond_stage_scope in ("tichon", "chativa", "separate"):
                         if cond_stage_scope == "separate":
                             matches = _matching_meetings(c, school_meetings, task_token_ids)
-                            ok = any(m.get("stage_scope") in (row_stage, "both") for m in matches)
+                            ok = round_covers(c, school, row_stage) or any(m.get("stage_scope") in (row_stage, "both") for m in matches)
                             row_results.append({"ok": ok, "merged": False, "not_applicable": False})
                         elif cond_stage_scope == row_stage:
                             row_results.append({"ok": base_res["ok"], "merged": False, "not_applicable": False})
@@ -1506,12 +1553,14 @@ def compute_task_progress(
             "district": school.get("district"),
             "city": school.get("city"),
             "done": is_done,
+            "out_of_round": out_of_round,
+            "round_exception": bool(rule and rule["exception"]),
             "condition_results": condition_results,
             "stage_label": STAGE_LABELS.get(school.get("stage"), school.get("stage")),
             "stage_rows": stage_rows,
         })
 
-    total = len(rows)
+    total = len(rows) - out_of_round_count
     progress_pct = round((completed_count / total) * 100, 2) if total else 0.0
     action_progress = None
     if required_actions_total:
@@ -1522,6 +1571,7 @@ def compute_task_progress(
     return {
         "schools": rows, "total": total, "completed": completed_count, "progress_pct": progress_pct,
         "action_progress": action_progress, "track_success": True,
+        "round_closed": meeting_rounds.is_round_closed(round_ctx, task),
     }
 
 
@@ -1530,7 +1580,7 @@ _OK_SKIP_REASONS_FOR_COMPLETION = {"already_done", "opted_out"}
 
 def recompute_task_status_and_cache(
     db, org_id: str, task: dict, prefetched: tuple | None = None,
-    task_token_ids: set[str] | None = None, skip_unchanged: bool = False,
+    task_token_ids: set[str] | None = None, skip_unchanged: bool = False, round_ctx: dict | None = None,
 ) -> dict | None:
     """Single source of truth for the 3-state status transition (active <-> archived, i.e.
     open <-> closed/"סגורה") AND the cached progress columns (cached_total_schools/
@@ -1547,8 +1597,8 @@ def recompute_task_status_and_cache(
         return None
     try:
         academic_year = task.get("academic_year") or DEFAULT_ACADEMIC_YEAR
-        progress = compute_task_progress(org_id, task, academic_year, prefetched, task_token_ids)
-        matched_ids = [r["school_id"] for r in progress["schools"]]
+        progress = compute_task_progress(org_id, task, academic_year, prefetched, task_token_ids, round_ctx, strict_round=True)
+        matched_ids = [r["school_id"] for r in progress["schools"] if not r.get("out_of_round")]
         total = len(matched_ids)
 
         if progress["track_success"]:
@@ -1614,7 +1664,9 @@ def recompute_task_status_and_cache(
 
         current_status = task.get("status")
         new_status = current_status
-        if is_complete and current_status != "archived":
+        if not total and progress["schools"]:
+            pass  # every school left the round — nothing to complete, nothing to reopen
+        elif is_complete and current_status != "archived":
             new_status = "archived"
         elif not is_complete and current_status == "archived":
             new_status = "active"
@@ -1659,13 +1711,24 @@ def refresh_task_progress_for_org(db, org_id: str, tasks: list[dict]) -> int:
     for t in tasks:
         tasks_by_year.setdefault(t.get("academic_year") or DEFAULT_ACADEMIC_YEAR, []).append(t)
 
+    import meeting_rounds  # local: meeting_rounds imports this module
+    round_ctxs: dict[str, dict | None] = {}
+    for rid in {t["round_id"] for t in tasks if t.get("round_id")}:
+        try:
+            round_ctxs[rid] = meeting_rounds.load_context(db, rid, org_id)
+        except Exception as exc:
+            _log.warning("refresh_task_progress_for_org: round %s lookup failed — its tasks wait for the next run: %s", rid, exc)
+
     changed = 0
     for academic_year, year_tasks in tasks_by_year.items():
         school_ids = list({sid for t in year_tasks for sid in t.get("matched_school_ids") or []})
         prefetched = _fetch_schools_and_meetings(org_id, academic_year, school_ids)
         for t in year_tasks:
+            if t.get("round_id") and t["round_id"] not in round_ctxs:
+                continue
             patch = recompute_task_status_and_cache(
                 db, org_id, t, prefetched, tokens_by_task.get(t["id"], set()), skip_unchanged=True,
+                round_ctx=round_ctxs.get(t.get("round_id")),
             )
             if patch and _task_cache_changed(t, patch):
                 changed += 1

@@ -10,6 +10,8 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import round_membership
+import school_activity
 from routers.advisor_finder_router import router as advisor_finder_router
 from routers.agent_router import router as agent_router
 from routers.analyze_router import router as analyze_router
@@ -184,6 +186,8 @@ app.include_router(org_settings_router, prefix="/org-settings")
 app.include_router(performance_router, prefix="/performance")
 app.include_router(person_tasks_router, prefix="/person-tasks")
 app.include_router(rounds_router, prefix="/rounds")
+# A school whose details no longer answer its round's filter leaves the round (round_membership.py).
+school_activity.change_listeners.append(round_membership.on_school_changed)
 app.include_router(schools_router, prefix="/schools")
 app.include_router(advisor_finder_router, prefix="/schools")
 app.include_router(sessions_router, prefix="/sessions")

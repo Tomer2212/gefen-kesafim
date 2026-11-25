@@ -125,6 +125,9 @@ function meetingLinkStatusLabel(sendStatus) {
 // still resolve to a single ok/not-ok via _resolve_condition, so this loses no information
 // about whether the condition is met, only the intermediate count breakdown).
 function renderConditionCell(res) {
+  if (res.out_of_round) {
+    return <span className="inline-block text-[11px] font-medium bg-slate-100 text-slate-500 rounded-full px-2 py-0.5 whitespace-nowrap">הוצא מהסבב</span>;
+  }
   return (
     <>
       {res.ok ? (
@@ -279,7 +282,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
     return src
       .filter(r => {
         if (filterResultIds !== null && !filterResultIds.has(r.school_id)) return false;
-        if (rowStatusFilter === "done" && !r.done) return false;
+        if (rowStatusFilter === "done" && (!r.done || r.out_of_round)) return false;
         if (rowStatusFilter === "not_done" && r.done) return false;
         if (!rowFilterText.trim()) return true;
         const q = rowFilterText.trim().toLowerCase();
@@ -352,6 +355,8 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
         if (detail.broadcast_skipped_schools?.length) {
           setBulkSendResult({ scheduled: wasScheduled, skipped: detail.broadcast_skipped_schools });
         }
+      } else {
+        setSendNotice(detail?.message || (typeof detail === "string" ? detail : "השליחה נכשלה — נסו שוב."));
       }
     } finally {
       setSending(false);
@@ -386,7 +391,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
       } else if (err?.response?.status === 409 && detail?.broadcast_skipped) {
         const schoolName = task?.progress?.schools?.find(r => r.school_id === schoolId)?.school_name || schoolId;
         setBroadcastSkipAlert(`${schoolName} מוחרג מתזכורות גורפות — הסר את ההחרגה בעמודת "החרגות" כדי לשלוח לו תזכורת.`);
-      } else if (err?.response?.status === 409 && detail?.already_done) {
+      } else if (err?.response?.status === 409 && (detail?.already_done || detail?.out_of_round)) {
         const schoolName = task?.progress?.schools?.find(r => r.school_id === schoolId)?.school_name || schoolId;
         setBroadcastSkipAlert(`${schoolName}: ${detail.message}`);
       } else if (err?.response?.status === 409 && detail?.missing_contact_school_ids) {
@@ -395,6 +400,8 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
           channel: task.message_config?.channel,
           recipientRole: task.message_config?.recipient_role,
         });
+      } else {
+        setSendNotice(detail?.message || (typeof detail === "string" ? detail : "השליחה נכשלה — נסו שוב."));
       }
     } finally {
       setSendingRow(null);
@@ -591,7 +598,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
           r.school_name || "",
           ...visibleMovableCols.map(c => c.value(r, r.stage_label)),
           ...r.condition_results.map((res, i) => (
-            conditions[i]?.type === "meeting"
+            r.out_of_round ? "הוצא מהסבב" : conditions[i]?.type === "meeting"
               ? withRequestedScope(res.meeting_exists ? "יש" : "אין", res)
               : (res.ok ? "בוצע" : "טרם בוצע")
           )),
@@ -602,7 +609,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
         r.school_name || "",
         ...visibleMovableCols.map(c => c.value(r, sr.stage_label)),
         ...sr.condition_results.map((res, i) => (
-          res.not_applicable ? "—" : conditions[i]?.type === "meeting" ? withRequestedScope(res.ok ? "יש" : "אין", res) : (res.ok ? "בוצע" : "טרם בוצע")
+          res.not_applicable ? "—" : r.out_of_round ? "הוצא מהסבב" : conditions[i]?.type === "meeting" ? withRequestedScope(res.ok ? "יש" : "אין", res) : (res.ok ? "בוצע" : "טרם בוצע")
         )),
         sendLabel(r), r.note || "",
       ]);
@@ -992,8 +999,11 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
                 const rowConditionResults = stageRows ? stageRows[rowIdx].condition_results : r.condition_results;
                 const rowDone = stageRows ? rowConditionResults.every(res => res.not_applicable || res.ok) : r.done;
                 return (
-                <tr key={rowIdx} className={`border-b border-slate-100 ${rowDone ? "bg-emerald-50/60" : zebra}`}>
-                  {isFirst && <td className="px-4 py-2 text-slate-800" rowSpan={rowCount}>{r.school_name}</td>}
+                <tr key={rowIdx} className={`border-b border-slate-100 ${rowDone && !r.out_of_round ? "bg-emerald-50/60" : zebra}`}>
+                  {isFirst && <td className="px-4 py-2 text-slate-800" rowSpan={rowCount}>
+                    {r.school_name}
+                    {r.round_exception && <span className="mr-1.5 text-[11px] font-medium bg-violet-100 text-violet-700 rounded-full px-2 py-0.5 whitespace-nowrap">חריג מהסבב</span>}
+                  </td>}
                   {visibleMovableCols.map(col => (
                     col.perStageRow
                       ? <td key={col.key} className="px-3 py-2 text-slate-600 whitespace-nowrap">{col.cell(r, stageLabel)}</td>
@@ -1037,13 +1047,13 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
                       if (!isFirst) return null;
                       return (
                         <td key={i} className="text-center px-3 py-2" rowSpan={rowCount} aria-label={res.ok ? "בוצע" : "טרם בוצע"}>
-                          {renderConditionCell(res)}
+                          {renderConditionCell(r.out_of_round ? r : res)}
                         </td>
                       );
                     }
                     return (
                       <td key={i} className="text-center px-3 py-2" aria-label={res.ok ? "בוצע" : "טרם בוצע"}>
-                        {renderConditionCell(res)}
+                        {renderConditionCell(r.out_of_round ? r : res)}
                       </td>
                     );
                   })}

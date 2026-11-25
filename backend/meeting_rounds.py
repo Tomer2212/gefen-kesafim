@@ -56,7 +56,10 @@ def round_school_ids(rnd: dict) -> list[str]:
 def _fetch_round_requests(db, round_id: str) -> tuple[list[dict], dict[str, dict], dict[str, dict], dict[str, dict]]:
     """The round's tasks, each school's latest request message, the tokens of those messages,
     and each school's latest skip note — one query per table."""
-    tasks = db.table("org_tasks").select("id, name, status, created_at").eq("round_id", round_id).execute().data or []
+    tasks = (
+        db.table("org_tasks").select("id, name, status, created_at, success_criteria")
+        .eq("round_id", round_id).execute().data or []
+    )
     task_ids = [t["id"] for t in tasks]
     latest_msg: dict[str, dict] = {}
     tokens: dict[str, dict] = {}
@@ -72,8 +75,11 @@ def _fetch_round_requests(db, round_id: str) -> tuple[list[dict], dict[str, dict
     for m in msgs:
         by_school.setdefault(m["school_id"], []).append(m)
     for sid, rows in by_school.items():
-        latest_msg[sid] = school_request_message(rows)
-    token_ids = list({m["booking_token_id"] for m in latest_msg.values() if m.get("booking_token_id")})
+        # Each task's own request too: what is still missing may have been asked by another task.
+        per_task = [school_request_message([m for m in rows if m["task_id"] == tid]) for tid in {m["task_id"] for m in rows}]
+        latest_msg[sid] = {**school_request_message(rows), "by_task": per_task}
+    token_ids = list({m["booking_token_id"] for row in latest_msg.values() for m in [row, *row["by_task"]]
+                      if m.get("booking_token_id")})
     if token_ids:
         rows = (
             db.table("meeting_booking_tokens").select("id, first_viewed_at, expires_at, closed_message")
@@ -147,6 +153,153 @@ def part_options(cond: dict, school: dict, year_row: dict | None) -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# One truth for "does the school still need a meeting": the round's. Its dashboard, its tasks'
+# progress and sends (task_logic.round_covers) and the public booking page all read needed_keys; a
+# task may ask with narrower dates or types, but never decides on its own that a meeting the round
+# counts is missing, nor asks beyond the round — unless the staff kept it as an exception:
+# org_tasks.round_exceptions {school_id: {"school": bool, "parts": [...], "dates": bool}},
+# "*": {"closed": true}.
+# ---------------------------------------------------------------------------
+
+def needed_keys(rnd: dict, school: dict, school_meetings: list[dict], year_row: dict | None, token_ids: set[str]) -> set | None:
+    """{(part, division | None)} the school still needs in the round. None = unknown yet (no
+    service type on its card / no plan numbers) — the task's own rule then decides."""
+    cond = round_condition(rnd)
+    if rnd.get("plan_mode") == "plan":
+        detail = plan_detail(rnd, cond, school, school_meetings, year_row)
+        if detail["missing"]:
+            return None
+        cond = detail["cond"]
+    expanded, reason = task_logic.expand_for_school_reason(cond, school, year_row)
+    if not expanded:
+        return set() if reason else None
+    needed: set = set()
+    for c in expanded:
+        required = task_logic._required_count_for_condition(c, school)
+        if task_logic._fulfilled_count_for_meeting_condition(c, school_meetings, token_ids, school) >= required:
+            continue
+        divisions: list = [None]
+        scope = task_logic.effective_stage_scope(c, school) if school.get("stage") == "sheshshnati" else None
+        if scope in ("tichon", "chativa"):
+            divisions = [scope]
+        elif scope in ("both", "separate"):
+            divisions = ["tichon", "chativa"]
+            if scope == "separate" or required == 1:
+                scopes = [m.get("stage_scope") for m in task_logic._matching_meetings(c, school_meetings, token_ids)]
+                divisions = [d for d in divisions if not task_logic.stage_scope_is_covered(d, scopes)] or divisions
+        needed |= {(p, d) for p in task_logic.meeting_parts(c["meeting_service_type"]) for d in divisions}
+    return needed
+
+
+def load_context(db, round_id: str, org_id: str, school_id: str | None = None) -> dict | None:
+    """The round and its links' ids, for school_rule (school_id: only that school's links). None
+    when the round no longer exists. Raises on failure — the caller decides what that means."""
+    rows = db.table("meeting_rounds").select("*").eq("id", round_id).eq("org_id", org_id).execute().data or []
+    if not rows:
+        return None
+    task_ids = [t["id"] for t in db.table("org_tasks").select("id").eq("round_id", round_id).execute().data or []]
+    if school_id and task_ids:
+        token_rows = (db.table("meeting_booking_tokens").select("id").in_("task_id", task_ids)
+                      .eq("school_id", school_id).execute().data or [])
+        token_ids = {r["id"] for r in token_rows}
+    else:
+        token_ids = _all_token_ids(db, task_ids)
+    return {"round": rows[0], "token_ids": token_ids, "members": set(round_school_ids(rows[0]))}
+
+
+def is_out_of_round(ctx: dict | None, task: dict, school_id: str) -> bool:
+    """The school left the task's round, and the staff didn't keep it in the task as an exception."""
+    if not ctx:
+        return False
+    return school_id not in ctx["members"] and not ((task.get("round_exceptions") or {}).get(school_id) or {}).get("school")
+
+
+def is_round_closed(ctx: dict | None, task: dict) -> bool:
+    """The task's round was closed (and the task wasn't kept going): it sends nothing and its links
+    book nothing until the round is reopened. Its progress stays as it is."""
+    return bool(ctx) and ctx["round"].get("status") == "closed" and not ((task.get("round_exceptions") or {}).get("*") or {}).get("closed")
+
+
+def asked_parts(rnd: dict, school: dict, year_row: dict | None) -> set[str] | None:
+    """The parts the round asks of the school; None = not known yet (no service type on its card)."""
+    expanded, reason = task_logic.expand_for_school_reason(round_condition(rnd), school, year_row)
+    if not expanded and not reason:
+        return None
+    return {p for c in expanded for p in task_logic.meeting_parts(c["meeting_service_type"])}
+
+
+def school_rule(ctx: dict | None, task: dict, school: dict, school_meetings: list[dict], year_row: dict | None) -> dict | None:
+    """What the round says about one school of one of its tasks. None = not a round's task."""
+    if not ctx:
+        return None
+    ex = (task.get("round_exceptions") or {}).get(school["id"]) or {}
+    rnd = ctx["round"]
+    # A school kept although it left the round: the task's own rule decides everything.
+    kept_school = bool(ex.get("school")) and school["id"] not in ctx["members"]
+    # A part kept as an exception counts as one only while the round doesn't ask it.
+    keep_parts = [p for p in ex.get("parts") or [] if p not in (asked_parts(rnd, school, year_row) or ())]
+    return {
+        "out": is_out_of_round(ctx, task, school["id"]),
+        "closed": is_round_closed(ctx, task),
+        "exception": kept_school or bool(keep_parts) or bool(ex.get("dates")),
+        "needed": None if kept_school else needed_keys(rnd, school, school_meetings, year_row, ctx["token_ids"]),
+        "keep_parts": keep_parts,
+        "window": None if kept_school or ex.get("dates") else (rnd["start_date"], rnd["end_date"]),
+    }
+
+
+# Dates that match nothing: a request whose every date is outside its round.
+_NO_DATES = ("9999-12-31", "9999-12-30")
+
+
+def trim_segments(segments: list[dict], window: tuple[str, str] | None, start_key: str, end_key: str) -> list[dict]:
+    """The segments inside the round's dates."""
+    if not window:
+        return segments
+    out = []
+    for s in segments:
+        a, b = max(s.get(start_key) or window[0], window[0]), min(s.get(end_key) or window[1], window[1])
+        if a <= b:
+            out.append({**s, start_key: a, end_key: b})
+    return out or [{start_key: _NO_DATES[0], end_key: _NO_DATES[1]}]
+
+
+def has_no_dates(segments: list[dict] | None, start_key: str) -> bool:
+    return bool(segments) and all(s.get(start_key) == _NO_DATES[0] for s in segments)
+
+
+def apply_round_rule(rule: dict | None, cond: dict) -> dict:
+    """A task's meeting condition as the round limits it for one school (never stored)."""
+    if not rule or cond.get("type") != "meeting":
+        return cond
+    out = {**cond, "_round": {"needed": rule["needed"], "keep_parts": rule["keep_parts"]}}
+    if cond.get("date_segments"):
+        out["date_segments"] = trim_segments(cond["date_segments"], rule["window"], "date_from", "date_to")
+    return out
+
+
+def groups_with_round_rule(rule: dict | None, groups: list[dict]) -> list[dict]:
+    if not rule:
+        return groups
+    return [{**g, "conditions": [apply_round_rule(rule, c) for c in g.get("conditions") or []]} for g in groups]
+
+
+def task_asks_needed(task: dict, needed: set | None, school: dict, year_row: dict | None) -> set:
+    """The needed keys this task's own conditions ask of the school."""
+    asked: set = set()
+    for g in (task.get("success_criteria") or {}).get("groups") or []:
+        for c in g.get("conditions") or []:
+            if c.get("type") != "meeting":
+                continue
+            for e in task_logic._expand_for_school(c, school, year_row):
+                scope = task_logic.effective_stage_scope(e, school) if school.get("stage") == "sheshshnati" else None
+                divisions = {scope} if scope in ("tichon", "chativa") else {"tichon", "chativa"}
+                parts = task_logic.meeting_parts(e.get("meeting_service_type"))
+                asked |= {(p, d) for p, d in needed or () if p in parts and (d is None or d in divisions)}
+    return asked
+
+
 def _is_open_request(msg: dict | None, token: dict | None, now_iso: str) -> bool:
     if not msg or msg.get("status") not in ("sent", "pending", "sending", "outlook_pending"):
         return False
@@ -196,7 +349,7 @@ def school_status(
     cond: dict, school: dict, school_meetings: list[dict], year_row: dict | None, token_ids: set[str],
     msg: dict | None, token: dict | None, note: dict | None, now_iso: str, advisor_choices: dict | None = None,
     plan: dict | None = None, physical: bool = False, visitors: list[str] | None = None,
-    exempt: set[str] | None = None,
+    exempt: set[str] | None = None, needed: set | None = None, asked: set | None = None,
 ) -> dict:
     """One school's row in the round: what it needs, what it has, and where its request stands.
     advisor_choices = the round's remembered "which of several card advisors" answers for this
@@ -208,6 +361,14 @@ def school_status(
     a physical school's part with no visiting advisor is held remotely (tasks_router._build_meeting_ranges)."""
     if plan is not None:
         cond = plan["cond"]
+    # An open link is a request only while it asks for something the school still needs.
+    # needed / asked = what the school needs, and what of it tasks with an open request ask
+    # (_needed_and_asked); without them, any open link counts.
+    link_open = _is_open_request(msg, token, now_iso)
+    if asked is not None and needed:
+        request_open, all_asked = bool(asked), asked >= needed
+    else:
+        request_open = all_asked = link_open
     res = task_logic._meeting_condition_result(cond, school, school_meetings, year_row, token_ids)
     expanded, nothing_asked = task_logic.expand_for_school_reason(cond, school, year_row)
     self_scheduled = nothing_asked == "self_scheduled"
@@ -310,7 +471,8 @@ def school_status(
             "physical" if any(p["physical"] for p in missing_parts) else "remote"),
         # Still missing a meeting and no live request asks for it — nothing will happen unless a
         # task is created for it (the dashboard's warning).
-        "needs_request": status in ("partial", "untouched") and not _is_open_request(msg, token, now_iso),
+        "needs_request": (status in ("partial", "untouched") and not all_asked)
+                         or (status in ("opened", "requested") and link_open and not all_asked),
         # Advisors of a part with several card advisors not chosen yet (the task's pre-check asks):
         # whether they're needed (e.g. their field days) isn't known until then.
         "advisor_choice_open_ids": sorted(open_ids),
@@ -320,17 +482,37 @@ def school_status(
             "task_id": msg.get("task_id"), "status": msg.get("status"),
             "sent_at": msg.get("sent_at") or msg.get("created_at"),
             "link_viewed_at": (token or {}).get("first_viewed_at"),
-            "open": _is_open_request(msg, token, now_iso),
+            "open": request_open,
         },
     }
 
 
-def compute_round(db, rnd: dict) -> dict:
-    """Every school's status in the round, plus the totals the dashboard and the cache show."""
+def _needed_and_asked(rnd: dict, school: dict, school_meetings: list[dict], year_row: dict | None, token_ids: set[str],
+                      msg: dict | None, tokens: dict, tasks_by_id: dict, now_iso: str) -> tuple[set | None, set | None]:
+    """(what the school still needs, which of it a task with an open request to it asks for)."""
+    needed = needed_keys(rnd, school, school_meetings, year_row, token_ids)
+    if needed is None:
+        return None, None
+    asked: set = set()
+    for m in (msg or {}).get("by_task") or ([msg] if msg else []):
+        task = tasks_by_id.get(m.get("task_id"))
+        if task and _is_open_request(m, tokens.get(m.get("booking_token_id")), now_iso):
+            asked |= task_asks_needed(task, needed, school, year_row)
+    return needed, asked
+
+
+def compute_round(db, rnd: dict, prefetched: tuple | None = None) -> dict:
+    """Every school's status in the round, plus the totals the dashboard and the cache show.
+    prefetched = _fetch_schools_and_meetings of at least the round's schools."""
     school_ids = round_school_ids(rnd)
-    schools, meetings, year_map, _goals, _cl = task_logic._fetch_schools_and_meetings(
-        rnd["org_id"], rnd["academic_year"], only_school_ids=school_ids,
-    )
+    if prefetched is not None:
+        wanted = set(school_ids)
+        schools, meetings = [s for s in prefetched[0] if s["id"] in wanted], [m for m in prefetched[1] if m["school_id"] in wanted]
+        year_map = prefetched[2]
+    else:
+        schools, meetings, year_map, _goals, _cl = task_logic._fetch_schools_and_meetings(
+            rnd["org_id"], rnd["academic_year"], only_school_ids=school_ids,
+        )
     tasks, latest_msg, tokens, notes = _fetch_round_requests(db, rnd["id"])
     token_ids = _all_token_ids(db, [t["id"] for t in tasks])
     cond = round_condition(rnd)
@@ -343,6 +525,7 @@ def compute_round(db, rnd: dict) -> dict:
     exempt = set(rnd.get("field_exempt_advisor_ids") or [])
 
     plan_mode = rnd.get("plan_mode") == "plan"
+    tasks_by_id = {t["id"]: t for t in tasks}
     rows = []
     for s in schools:
         msg = latest_msg.get(s["id"])
@@ -352,7 +535,8 @@ def compute_round(db, rnd: dict) -> dict:
             cond, s, school_meetings, year_map.get(s["id"]), token_ids,
             msg, tokens.get((msg or {}).get("booking_token_id")), notes.get(s["id"]), now_iso,
             (rnd.get("advisor_choices") or {}).get(s["id"]), plan,
-            s["id"] in physical, visitors.get(s["id"]), exempt,
+            s["id"] in physical, visitors.get(s["id"]), exempt, *_needed_and_asked(
+                rnd, s, school_meetings, year_map.get(s["id"]), token_ids, msg, tokens, tasks_by_id, now_iso),
         )
         row["physical"] = s["id"] in physical
         rows.append(row)
@@ -372,7 +556,8 @@ def compute_round(db, rnd: dict) -> dict:
         "done_meetings": sum(min(r["required_count"], sum(1 for m in r["meetings"] if m["status"] == "completed")) for r in rows),
         "counts": counts,
     }
-    return {"schools": rows, "totals": totals, "tasks": tasks, "inactive_school_ids": inactive,
+    return {"schools": rows, "totals": totals,
+            "tasks": [{k: t.get(k) for k in ("id", "name", "status", "created_at")} for t in tasks], "inactive_school_ids": inactive,
             "excluded_school_ids": excluded}
 
 
@@ -394,12 +579,23 @@ def refresh_round_caches(db, org_id: str | None = None) -> int:
     q = db.table("meeting_rounds").select("*").eq("status", "active")
     if org_id:
         q = q.eq("org_id", org_id)
+    import round_membership  # local: round_membership imports this module
     changed = 0
     for rnd in q.execute().data or []:
         if rnd.get("cache_updated_at") and rnd["end_date"] < (date.today() - timedelta(days=30)).isoformat():
             continue  # over for a month — its numbers no longer move
         try:
-            patch = cache_patch(rnd, compute_round(db, rnd))
+            prefetched = None
+            if round_membership.is_live(rnd):
+                # Schools whose details no longer answer the round's filter leave it (and return).
+                prefetched = task_logic._fetch_schools_and_meetings(
+                    rnd["org_id"], rnd["academic_year"], only_school_ids=round_membership._relevant_ids(rnd))
+                try:
+                    if round_membership.check_round(db, rnd, prefetched):
+                        rnd = db.table("meeting_rounds").select("*").eq("id", rnd["id"]).execute().data[0]
+                except Exception as exc:
+                    _log.warning("round membership check failed for %s (non-fatal): %s", rnd.get("id"), exc)
+            patch = cache_patch(rnd, compute_round(db, rnd, prefetched))
             if patch:
                 db.table("meeting_rounds").update(patch).eq("id", rnd["id"]).execute()
                 changed += 1
@@ -411,10 +607,30 @@ def refresh_round_caches(db, org_id: str | None = None) -> int:
 def open_request_school_ids(db, round_id: str) -> set[str]:
     """Schools whose latest request in one of the round's tasks is still live (sent or about to
     be, link not expired). A new task of the round leaves them out unless asked to include them,
-    so a school never gets the same request twice — whatever filter the new task uses."""
-    _tasks, latest_msg, tokens, _notes = _fetch_round_requests(db, round_id)
+    so a school never gets the same request twice — whatever filter the new task uses. A live link
+    asking for nothing the school still needs (its שוטף meeting is booked and the missing גפן one
+    was never asked) is not a request: that school may get the new one."""
+    tasks, latest_msg, tokens, _notes = _fetch_round_requests(db, round_id)
     now_iso = datetime.now(timezone.utc).isoformat()
-    return {sid for sid, m in latest_msg.items() if _is_open_request(m, tokens.get(m.get("booking_token_id")), now_iso)}
+    live = {sid for sid, m in latest_msg.items()
+            if any(_is_open_request(x, tokens.get(x.get("booking_token_id")), now_iso) for x in m["by_task"])}
+    rounds = db.table("meeting_rounds").select("*").eq("id", round_id).execute().data if live else []
+    if not rounds:
+        return live
+    rnd = rounds[0]
+    schools, meetings, year_map, _g, _c = task_logic._fetch_schools_and_meetings(
+        rnd["org_id"], rnd["academic_year"], only_school_ids=list(live))
+    token_ids = _all_token_ids(db, [t["id"] for t in tasks])
+    tasks_by_id = {t["id"]: t for t in tasks}
+    by_school: dict[str, list[dict]] = {}
+    for m in meetings:
+        by_school.setdefault(m["school_id"], []).append(m)
+    for s in schools:
+        needed, asked = _needed_and_asked(rnd, s, by_school.get(s["id"], []), year_map.get(s["id"]), token_ids,
+                                          latest_msg[s["id"]], tokens, tasks_by_id, now_iso)
+        if needed and not asked:
+            live.discard(s["id"])
+    return live
 
 
 # ---------------------------------------------------------------------------

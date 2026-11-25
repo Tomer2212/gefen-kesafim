@@ -28,7 +28,7 @@ def db(monkeypatch):
     monkeypatch.setattr(tasks_router, "get_admin_client", lambda: db)
     monkeypatch.setattr(tasks_router.booking_lock, "get_admin_client", lambda: db)
     monkeypatch.setattr(tasks_router, "_round_member_ids", lambda *_a: {"s1"})
-    for name in ("_stamp_round_plan", "_merge_round_advisor_choices"):
+    for name in ("_stamp_round_plan", "_merge_round_advisor_choices", "_require_inside_round"):
         monkeypatch.setattr(tasks_router, name, lambda *_a, **_k: None)
     monkeypatch.setattr(tasks_router, "_clean_override_advisor_choices", lambda *_a: {})
     monkeypatch.setattr(tasks_router, "_org_advisor_exclusions", lambda *_a: {})

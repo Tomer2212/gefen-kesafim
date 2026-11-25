@@ -116,6 +116,42 @@ def same_task_fillers(db, rows: list[dict], additional: dict | None = None,
     return out
 
 
+def _not_asked_by_round(db, rows: list[dict]) -> set[tuple[str, str]]:
+    """Requests of a round's task whose school left the round, or whose round was closed (and not
+    kept as an exception): blocked on the booking page, so nobody is waiting on them. Non-fatal."""
+    import meeting_rounds  # local: meeting_rounds → task_logic, not needed by the rest of this module
+    try:
+        task_ids = list({str(r["task_id"]) for r in rows if r.get("task_id")})
+        if not task_ids:
+            # pending_booking_demand's rows carry no task — it's on the link.
+            tokens = db.table("meeting_booking_tokens").select("id, task_id").in_("id", list({str(r["token_id"]) for r in rows})).execute().data or []
+            task_of = {str(t["id"]): t.get("task_id") for t in tokens}
+            rows = [{**r, "task_id": task_of.get(str(r["token_id"]))} for r in rows]
+            task_ids = list({str(r["task_id"]) for r in rows if r.get("task_id")})
+        tasks = {
+            str(t["id"]): t for t in
+            (db.table("org_tasks").select("id, round_id, round_exceptions").in_("id", task_ids).execute().data or [])
+            if t.get("round_id")
+        } if task_ids else {}
+        if not tasks:
+            return set()
+        rounds = {
+            r["id"]: {"round": r, "members": set(meeting_rounds.round_school_ids(r))} for r in
+            (db.table("meeting_rounds").select("id, status, school_ids, excluded_school_ids")
+             .in_("id", list({t["round_id"] for t in tasks.values()})).execute().data or [])
+        }
+        out = set()
+        for r in rows:
+            task = tasks.get(str(r.get("task_id")))
+            ctx = rounds.get(task["round_id"]) if task else None
+            if ctx and (meeting_rounds.is_round_closed(ctx, task) or meeting_rounds.is_out_of_round(ctx, task, r["school_id"])):
+                out.add((str(r["token_id"]), r["range_key"]))
+        return out
+    except Exception as exc:
+        logger.warning("round membership of requests failed (non-fatal): %s", exc)
+        return set()
+
+
 def requests_already_filled(db, rows: list[dict], exclude_meeting_id: str | None = None) -> set[tuple[str, str]]:
     """(token_id, range_key) of the request rows ({token_id, school_id, range_key, range_row})
     that a meeting already fills: one marked "replaces" for it, or — unless the request asks for
@@ -135,6 +171,7 @@ def requests_already_filled(db, rows: list[dict], exclude_meeting_id: str | None
         if r["decision"] == "additional":
             additional.setdefault((str(r["token_id"]), r["range_key"]), set()).add(r["meeting_id"])
     filled |= set(same_task_fillers(db, rows, additional, exclude_meeting_id))
+    filled |= _not_asked_by_round(db, rows)
     segments = [seg for r in rows for seg in range_segments(r["range_row"])]
     meetings = (
         db.table("meetings").select("id, school_id, meeting_service_type, meeting_date, stage_scope")

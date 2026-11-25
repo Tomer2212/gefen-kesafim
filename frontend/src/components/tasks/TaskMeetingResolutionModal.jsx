@@ -596,6 +596,12 @@ export default function TaskMeetingResolutionModal({
             <p role="status" className="text-slate-500">בודק...</p>
           ) : !result ? (
             <p role="alert" className="text-red-600">הבדיקה נכשלה — נסה שוב.</p>
+          ) : result.round_problems?.length > 0 ? (
+            <div role="alert" className="text-red-700 bg-red-50 rounded-lg px-3 py-2">
+              המשימה לא נשלחה כי היא חורגת מהגדרות הסבב שלה:
+              <ul className="list-disc pr-5">{result.round_problems.map(p => <li key={p}>{p}</li>)}</ul>
+              ההחלטה מה לעשות נעשית במסך הסבב, בפס "בעיות" (או בפתיחת הסבב מחדש).
+            </div>
           ) : schools.length === 0 ? (
             <p className="text-emerald-700 bg-emerald-50 rounded-lg px-3 py-2">כל בתי הספר מוכנים ליצירת המשימה ✓</p>
           ) : (

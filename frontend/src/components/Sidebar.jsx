@@ -4,6 +4,7 @@ import axios from "axios";
 import { supabase } from "../lib/supabase";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import sidebarLogoImg from "../assets/logo-sidebar.png";
+import RoundMembershipPopup, { dueMembershipAlerts } from "./rounds/RoundMembershipAlerts";
 import NotificationToastContainer from "./NotificationToast";
 import { useMeetingReminders } from "../context/MeetingRemindersContext";
 import Avatar from "./Avatar";
@@ -326,6 +327,8 @@ export default function Sidebar({ dark = false }) {
   const [toasts, setToasts] = useState([]);
   // "פגישות שהתאריך שלהן עבר" popups, in order (personal first, then the manager summary).
   const [overduePopups, setOverduePopups] = useState([]);
+  // Schools that left a round because their details changed, waiting for this manager's decision.
+  const [membershipAlerts, setMembershipAlerts] = useState([]);
   const { addMeetingReminder, addStatusReminder, addTaskReminder, addCallAttribReminder, addAmbiguousCallReminder, addGoalUpdateReminder, addReconciliationCompletedReminder, setUserName: setCtxUserName } = useMeetingReminders();
   const prevCountRef = useRef(0);
   const lastPollTimeRef = useRef(Date.now());
@@ -620,13 +623,29 @@ export default function Sidebar({ dark = false }) {
       }
     }
 
+    async function checkRoundMembership() {
+      if (wakeRefreshRef.current) await wakeRefreshRef.current;
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!sessionIsValid(session) || session.user?.user_metadata?.role === "advisor") return;
+      try {
+        const res = await axios.get("/rounds/membership-alerts");
+        const due = dueMembershipAlerts(res.data);
+        // An open window keeps its list, so a row isn't replaced under the user's click.
+        setMembershipAlerts(prev => (prev.length ? prev : due));
+      } catch {
+        // silent — must never block other polling
+      }
+    }
+
     fetchCount();
+    checkRoundMembership();
+    const membershipTimer = setInterval(checkRoundMembership, 20000);
     checkMeetingReminders();
     checkUnknownCallPrompts();
     checkAmbiguousCallPrompts();
     checkOverdueMeetings();
     const t = setInterval(() => { fetchCount(); checkMeetingReminders(); checkUnknownCallPrompts(); checkAmbiguousCallPrompts(); checkOverdueMeetings(); }, 60000);
-    return () => clearInterval(t);
+    return () => { clearInterval(t); clearInterval(membershipTimer); };
   }, []);
 
   useEffect(() => {
@@ -785,6 +804,10 @@ export default function Sidebar({ dark = false }) {
       </aside>
 
       <NotificationToastContainer toasts={toasts} onDismiss={dismissToast} />
+
+      {membershipAlerts.length > 0 && (
+        <RoundMembershipPopup alerts={membershipAlerts} onClose={() => setMembershipAlerts([])} />
+      )}
 
       {overduePopups.length > 0 && (
         <OverdueMeetingsPopup key={overduePopups[0]} mode={overduePopups[0]}

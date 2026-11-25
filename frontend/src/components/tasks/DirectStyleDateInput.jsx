@@ -53,7 +53,8 @@ function isPastDate(iso) { return iso < todayIso(); }
 
 // `minDate` (optional ISO): an extra lower bound on top of "not in the past" — e.g. a "to" field
 // passes its "from" date. Earlier days are disabled in the calendar, and a typed one is withheld.
-export default function DirectStyleDateInput({ id, value, onChange, invalid, minDate }) {
+// `maxDate` (optional ISO): an upper bound, the same way.
+export default function DirectStyleDateInput({ id, value, onChange, invalid, minDate, maxDate }) {
   const today = todayIso();
   const effectiveMin = minDate && minDate > today ? minDate : today;
   const [text, setText] = useState(() => isoToDDMMYY(value));
@@ -88,7 +89,7 @@ export default function DirectStyleDateInput({ id, value, onChange, invalid, min
       setPastInvalid(true);
       return;
     }
-    if (minDate && iso < minDate) {
+    if ((minDate && iso < minDate) || (maxDate && iso > maxDate)) {
       setText(isoToDDMMYY(iso));
       setBeforeMinInvalid(true);
       return;
@@ -130,7 +131,7 @@ export default function DirectStyleDateInput({ id, value, onChange, invalid, min
               return;
             }
             setPastInvalid(false);
-            if (minDate && iso < minDate) {
+            if ((minDate && iso < minDate) || (maxDate && iso > maxDate)) {
               setBeforeMinInvalid(true);
               return;
             }
@@ -154,13 +155,14 @@ export default function DirectStyleDateInput({ id, value, onChange, invalid, min
           value={parseDateDDMMYY(text)}
           anchorRef={anchorRef}
           minDate={effectiveMin}
+          maxDate={maxDate}
           onChange={iso => { applyIso(iso); setShowPicker(false); }}
           onClose={() => setShowPicker(false)}
         />
       )}
       {localInvalid && <p className="text-[11px] text-red-600 mt-0.5">תאריך לא קיים בלוח השנה</p>}
       {pastInvalid && <p className="text-[11px] text-red-600 mt-0.5">לא ניתן לבחור תאריך שחלף — יש לבחור מהיום והלאה</p>}
-      {beforeMinInvalid && <p className="text-[11px] text-red-600 mt-0.5">לא ניתן לבחור תאריך מוקדם מ-{isoToDDMMYY(minDate)}</p>}
+      {beforeMinInvalid && <p className="text-[11px] text-red-600 mt-0.5">{maxDate ? `יש לבחור תאריך עד ${isoToDDMMYY(maxDate)}${minDate ? `, ולא לפני ${isoToDDMMYY(minDate)}` : ""}` : `לא ניתן לבחור תאריך מוקדם מ-${isoToDDMMYY(minDate)}`}</p>}
     </div>
   );
 }
