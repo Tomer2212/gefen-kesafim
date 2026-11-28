@@ -3,10 +3,11 @@
 Two checks:
 - task_problems: a task (being created, activated or re-listed) that its round's settings don't allow.
 - unresolved / new_conflicts: what the round's live tasks already asked that its settings — as they
-  are, or as they're about to be saved — no longer include. The manager decides on each one: "align"
-  (the task follows the round — also what happens until somebody decides: no reminders, link blocked)
-  or "keep" (an exception, org_tasks.round_exceptions, shown in the round and in the task). Meetings
-  already booked are only listed: nothing here changes or cancels a meeting.
+  are, or as they're about to be saved — no longer include. The round always rules: the manager
+  approves ("align" — the task follows the round, and requests it no longer asks are removed, see
+  round_requests) or goes back to the round's settings. "keep" exceptions made before 2026-11-25 (when
+  the choice was removed) still hold until cancelled from the round. Meetings already booked are only
+  listed: nothing here changes or cancels a meeting.
 
 org_tasks.round_exceptions: {school_id: {"school": true, "parts": [...], "dates": true,
 "aligned": [conflict ids], "by", "at"}, "*": {"closed": true, "scheduled": true, "aligned": [...]}}
@@ -18,13 +19,16 @@ import logging
 from datetime import datetime, timezone
 
 import meeting_rounds
+import round_requests
 import task_logic
+from academic_years import get_academic_year_date_range
 
 _log = logging.getLogger(__name__)
 
 # The round's settings whose change can leave a task's requests outside it.
 ROUND_FIELDS = ("start_date", "end_date", "requirement", "school_ids", "excluded_school_ids",
-                "advisor_exclusions", "part_exclusions", "status")
+                "advisor_exclusions", "part_exclusions", "status", "school_plan", "meeting_rules", "physical_school_ids",
+                "physical_visitors", "field_exempt_advisor_ids")
 
 
 def _meeting_conditions(tree: dict | None) -> list[dict]:
@@ -61,14 +65,33 @@ def task_problems(rnd: dict, success_criteria: dict | None, task_exclusions: dic
             t == task_logic.BY_SERVICE or not set(task_logic.meeting_parts(t)) <= set(task_logic.meeting_parts(round_type))
         ):
             add("type", "סוג הפגישה במשימה אינו נכלל בסבב")
-        round_scope = req.get("stage_scope")
-        if round_scope in ("tichon", "chativa") and t != "current":
-            scopes = {c.get("stage_scope"), *(c.get("stage_scope_by_school") or {}).values()} - {None}
-            if scopes - {round_scope}:
+        if t != "current":
+            round_by_school, own = req.get("stage_scope_by_school") or {}, c.get("stage_scope_by_school") or {}
+            pairs = [(req.get("stage_scope"), c.get("stage_scope"))] + [
+                (round_by_school.get(sid) or req.get("stage_scope"), own.get(sid) or c.get("stage_scope"))
+                for sid in {*round_by_school, *own}]
+            if any(r in ("tichon", "chativa") and mine not in (None, r) for r, mine in pairs):
                 add("stage", "החטיבה שנבחרה במשימה אינה נכללת בסבב")
     if conditions and missing_exclusions(rnd, task_exclusions):
         add("exclusions", "המשימה מבקשת פגישות של יועצים שהסבב מגדיר כ\"קובעים לעצמם\"")
     return out
+
+
+def fit_stage_scopes(rnd: dict, success_criteria: dict | None, force: bool = False) -> None:
+    """A task follows the round's "התאמה אישית" (which divisions, per school) for schools it says
+    nothing about, in place: wherever its own default is the round's, or goes beyond what the round
+    asks of that school. force = also replaces the task's own choices that go beyond it."""
+    req = rnd.get("requirement") or {}
+    for c in _meeting_conditions(success_criteria):
+        if c.get("meeting_service_type") == "current" or not c.get("stage_scope"):
+            continue
+        own = dict(c.get("stage_scope_by_school") or {})
+        for sid, scope in (req.get("stage_scope_by_school") or {}).items():
+            beyond = scope in ("tichon", "chativa") and (own.get(sid) or c["stage_scope"]) != scope
+            if (force and beyond) or (sid not in own and (beyond or c["stage_scope"] == req.get("stage_scope"))):
+                own[sid] = scope
+        if own:
+            c["stage_scope_by_school"] = own
 
 
 def round_problems(rnd: dict, task: dict) -> list[dict]:
@@ -88,6 +111,7 @@ def fit_scheduled_task(rnd: dict, task: dict) -> dict:
     exclusions = {k: list(v) for k, v in (task.get("advisor_exclusions") or {}).items()}
     for aid, types in task_logic.clean_advisor_exclusions(rnd.get("advisor_exclusions")).items():
         exclusions[aid] = ["all"] if "all" in types or "all" in exclusions.get(aid, []) else sorted(set(exclusions.get(aid, [])) | set(types))
+    fit_stage_scopes(rnd, criteria, force=True)
     for c in _meeting_conditions(criteria):
         if c.get("date_segments"):
             trimmed = meeting_rounds.trim_segments(c["date_segments"], (rnd["start_date"], rnd["end_date"]), "date_from", "date_to")
@@ -112,7 +136,8 @@ def load_task_data(db, rnd: dict) -> dict:
     )
     school_ids = list({sid for t in tasks for sid in t.get("matched_school_ids") or []})
     if school_ids:
-        schools, meetings, year_map, _g, _c = task_logic._fetch_schools_and_meetings(rnd["org_id"], rnd["academic_year"], only_school_ids=school_ids)
+        schools, meetings, year_map, _g, _c = task_logic._fetch_schools_and_meetings(rnd["org_id"], rnd["academic_year"], only_school_ids=school_ids,
+            meetings_from=get_academic_year_date_range(rnd["academic_year"])[0].isoformat())
     else:
         schools, meetings, year_map = [], [], {}
     by_school: dict[str, list[dict]] = {}
@@ -219,12 +244,38 @@ def new_conflicts(db, before: dict, after: dict) -> tuple[list[dict], dict]:
     if all(before.get(f) == after.get(f) for f in ROUND_FIELDS):
         return [], {}
     data = load_task_data(db, before)
+    if "links" not in data:
+        data["links"] = round_requests.load_links(db, [t["id"] for t in data["tasks"] if t.get("status") == "active"])
     # What was decided about a school that left counts only until it is back in the round.
     known = {c["id"] for c in unresolved(before, data)}
     back = set(meeting_rounds.round_school_ids(before)) | set(meeting_rounds.round_school_ids(after))
     stays_closed = before.get("status") == after.get("status") == "closed"
     view = {**data, "tasks": [{**t, "round_exceptions": _without_stale(t.get("round_exceptions"), back, stays_closed)} for t in data["tasks"]]}
-    return [c for c in unresolved(after, view) if c["id"] not in known], data
+    found = [c for c in unresolved(after, view) if c["id"] not in known]
+    return found + _stale_requests(before, after, view, found), data
+
+
+def _stale_requests(before: dict, after: dict, data: dict, found: list[dict]) -> list[dict]:
+    """Requests of live links the new settings no longer ask for, beyond what `found` already says."""
+    names = {t["id"]: t.get("name") for t in data["tasks"]}
+    if after.get("status") == "closed":
+        return []
+    told = {(c["task_id"], c["school_id"]) for c in found if c["kind"] == "parts"}
+    out = []
+    for s in round_requests.stale_requests(before, after, data):
+        if (s["task_id"], s["school_id"]) in told:
+            s["ranges"] = [r for r in s["ranges"] if r["why"] != "not_needed"]
+        if not s["ranges"] and not s["meetings"]:
+            continue
+        school = data["schools"][s["school_id"]]
+        out.append({
+            "id": f"{s['task_id']}|requests|{s['school_id']}|" + ",".join(sorted({r["why"] for r in s["ranges"]})),
+            "kind": "requests", "task_id": s["task_id"], "task_name": names.get(s["task_id"]),
+            "school_id": s["school_id"], "school_name": school.get("name"), "symbol": school.get("symbol"),
+            "open_request": bool(s["ranges"]), "meetings": _meeting_rows(s["meetings"]), "ranges": s["ranges"],
+            "messages": list(dict.fromkeys(r["label"] for r in s["ranges"] if r["label"])),
+        })
+    return out
 
 
 def _without_stale(exceptions: dict | None, members: set[str], stays_closed: bool) -> dict:
@@ -257,7 +308,7 @@ def with_names(db, org_id: str, conflicts: list[dict]) -> list[dict]:
     return conflicts
 
 
-DECISIONS = ("align", "keep")
+DECISIONS = ("align",)
 
 
 def undecided(conflicts: list[dict], resolutions: dict | None) -> bool:
@@ -273,6 +324,11 @@ def exceptions_after(task: dict, conflicts: list[dict], resolutions: dict, user_
     for c in conflicts:
         if c["task_id"] != task["id"]:
             continue
+        if c["kind"] == "requests":
+            # Reminders of this task follow the round's location for the school from now on.
+            if any(r["why"] == "location" for r in c.get("ranges") or []):
+                out.setdefault(c["school_id"], {})["follow_location"] = True
+            continue
         ex = out.setdefault(c["school_id"] or "*", {})
         if resolutions[c["id"]] == "align":
             ex["aligned"] = sorted(set(ex.get("aligned") or []) | {c["id"]})
@@ -285,7 +341,7 @@ def exceptions_after(task: dict, conflicts: list[dict], resolutions: dict, user_
 
 
 def apply_decisions(db, rnd: dict, data_tasks: list[dict], conflicts: list[dict], resolutions: dict, user_id: str,
-                    before: dict | None = None) -> None:
+                    before: dict | None = None, schools: dict | None = None) -> None:
     """Writes the decisions on the round's tasks (call after the round itself is saved; rnd = as
     saved, before = as it was)."""
     members = set(meeting_rounds.round_school_ids(rnd)) | set(meeting_rounds.round_school_ids(before or {}))
@@ -297,8 +353,14 @@ def apply_decisions(db, rnd: dict, data_tasks: list[dict], conflicts: list[dict]
             patch["round_exceptions"] = exceptions or None
         if any(c["task_id"] == t["id"] and c["kind"] == "scheduled" and resolutions[c["id"]] == "align" for c in conflicts):
             patch.update(fit_scheduled_task(rnd, t))
+        if before and t.get("is_meeting_task"):
+            followed = round_requests.follow_stage_scopes(before, rnd, patch.get("success_criteria") or t.get("success_criteria"))
+            if followed:
+                patch["success_criteria"] = followed
         if patch:
             db.table("org_tasks").update(patch).eq("id", t["id"]).eq("round_id", rnd["id"]).execute()
+    if schools:
+        round_requests.drop(db, [c for c in conflicts if c["kind"] == "requests"], schools)
 
 
 def exception_list(tasks: list[dict], members: set[str]) -> list[dict]:

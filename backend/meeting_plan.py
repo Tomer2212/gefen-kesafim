@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from datetime import date
 
+import meeting_rules
 from academic_years import get_academic_year_date_range
 
 PLAN_TYPES = ("gefen", "current", "district")
@@ -67,6 +68,10 @@ def normalize_plan(value) -> dict | None:
             physical[t] = keep
     if physical:
         out["physical"] = physical
+    # The school's own "what counts as a meeting" rule, when it differs from the org's.
+    rule = meeting_rules.normalize_rule(value.get("rules"))
+    if rule:
+        out["rules"] = rule
     return out or None
 
 
@@ -122,6 +127,39 @@ def planned_in(plan: dict | None, plan_type: str, academic_year: str, start: dat
     )
 
 
+def round_months(academic_year: str, start: date, end: date) -> list[str]:
+    """The months ("MM") a round [start, end] touches, in academic-year order — the round's
+    columns. A month counts while it isn't over on `start`, like planned_in."""
+    return [m for m in ACADEMIC_MONTHS if month_end(academic_year, m) >= start and month_date(academic_year, m) <= end]
+
+
+def months_in(plan: dict | None, plan_type: str, academic_year: str, start: date, end: date) -> dict[str, int]:
+    """The card's meetings of `plan_type` per month of the round (months with none left out)."""
+    months = (plan or {}).get(plan_type) or {}
+    return {m: months[m] for m in round_months(academic_year, start, end) if months.get(m)}
+
+
+def clean_round_months(value, academic_year: str, start: date, end: date) -> dict[str, int] | None:
+    """A client's per-month numbers of one part for a round: the round's months only, whole
+    counts 0..MAX_PER_MONTH, zeros dropped. None when nothing was sent."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("months must be an object")
+    allowed = set(round_months(academic_year, start, end))
+    out = {}
+    for m, n in value.items():
+        if m not in allowed:
+            raise ValueError(f"month {m} is outside the round")
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            raise ValueError("month counts must be whole numbers")
+        if n > 0:
+            out[m] = min(n, MAX_PER_MONTH)
+    return {m: out[m] for m in ACADEMIC_MONTHS if m in out}
+
+
 def physical_in(plan: dict | None, plan_type: str, academic_year: str, start: date, end: date) -> list[str]:
     """The physically-marked months of `plan_type` that belong to a round [start, end]."""
     return [m for m in physical_months(plan, plan_type)
@@ -135,8 +173,9 @@ def physical_in(plan: dict | None, plan_type: str, academic_year: str, start: da
 # meeting_rounds.school_plan[sid][part] = {planned_before, planned_in, offer, manual, source}:
 #   planned_before = the plan's meetings in months that ended before the round (snapshot),
 #   planned_in     = the plan's meetings inside the round (snapshot; the manager may change it),
-#   offer          = whether meetings missing from before the round are asked now (else deferred
-#                    to the next round — never dropped),
+#   offer          = the manager chose to ask now for the meetings missing from before the round
+#                    (default: no — they are only shown, and stay missing for the next round),
+#   carried        = how many are missing, fixed when the round is saved (nothing is asked or changed later),
 #   manual         = the school had no plan for the part; planned_in was typed in by the manager,
 #   source         = plan_source(...) of the card when the snapshot was taken ("card changed").
 # What the school already has is read live (meetings_before), so a cancelled meeting is missing
@@ -170,18 +209,23 @@ def plan_source(plan: dict | None, part: str) -> str:
     return ",".join(f"{m}:{months[m]}" for m in ACADEMIC_MONTHS if m in months) + "|" + ",".join(marks)
 
 
-def meetings_before(school_meetings: list[dict], part: str, academic_year: str, start: date) -> int:
-    """Scheduled/completed meetings of the part this academic year, dated before the round."""
+def meetings_before(school_meetings: list[dict], part: str, academic_year: str, start: date) -> list[dict]:
+    """Meetings of the part this academic year, dated before the round (whatever their status)."""
     year_start, _ = get_academic_year_date_range(academic_year)
     types = PART_MEETING_TYPES.get(part, set())
-    count = 0
-    for m in school_meetings:
-        d = m.get("meeting_date")
-        if not d or m.get("status") not in ("scheduled", "completed") or m.get("meeting_service_type") not in types:
-            continue
-        if year_start.isoformat() <= d[:10] < start.isoformat():
-            count += 1
-    return count
+    return [m for m in school_meetings
+            if m.get("meeting_date") and m.get("meeting_service_type") in types
+            and year_start.isoformat() <= m["meeting_date"][:10] < start.isoformat()]
+
+
+def held_before(school_meetings: list[dict], part: str, academic_year: str, start: date, planned: int | None,
+                round_rules: dict | None, year_row: dict | None, today: str, decisions: dict | None = None) -> dict:
+    """meeting_rules.held_stats of one school and part before a round, by the rule it follows."""
+    rule = meeting_rules.rule_for(
+        round_rules, meeting_rules.clean_or_none(((year_row or {}).get("meeting_plan") or {}).get("rules")))
+    duration = (year_row or {}).get(f"meeting_duration_{'gefen' if part == 'takuma' else part}")
+    return meeting_rules.held_stats(meetings_before(school_meetings, part, academic_year, start), rule,
+                                    planned, duration, today, decisions)
 
 
 def snapshot_part(plan: dict | None, part: str, academic_year: str, start: date, end: date) -> dict | None:
@@ -192,23 +236,18 @@ def snapshot_part(plan: dict | None, part: str, academic_year: str, start: date,
     return {
         "planned_before": planned_before(plan, part, academic_year, start),
         "planned_in": planned_in(plan, part, academic_year, start, end),
-        "offer": True, "manual": False, "source": plan_source(plan, part),
+        "offer": False, "manual": False, "source": plan_source(plan, part),
     }
 
 
-def part_need(entry: dict, held_before: int) -> dict:
-    """{carried, ahead, required}: meetings missing from before the round (asked now only when
-    offered), meetings held ahead of the plan (they reduce what the round asks), and the number
-    the round asks of the school for the part."""
-    pb, pin = int(entry.get("planned_before") or 0), int(entry.get("planned_in") or 0)
-    carried = max(0, pb - held_before)
-    ahead = max(0, held_before - pb)
-    in_need = max(0, pin - ahead)
-    return {"carried": carried, "ahead": ahead,
-            "required": in_need + (carried if entry.get("offer", True) else 0)}
+def part_need(entry: dict) -> dict:
+    """{carried, required}: meetings missing from before the round (asked only when the manager chose
+    to — offer) and what the round asks. A round never adds or drops a meeting by itself."""
+    carried = int(entry.get("carried") or 0)
+    return {"carried": carried, "required": int(entry.get("planned_in") or 0) + (carried if entry.get("offer") else 0)}
 
 
-def required_by_meeting_type(school_entry: dict | None, held_before: dict[str, int]) -> dict[str, int] | None:
+def required_by_meeting_type(school_entry: dict | None) -> dict[str, int] | None:
     """{meeting type: required count} for a school's expanded round conditions, from its
     school_plan entry — a combined גפן+שוטף meeting needs as many as the larger of its parts.
     None when a part has no entry (the school still needs numbers — "missing_plan")."""
@@ -217,7 +256,7 @@ def required_by_meeting_type(school_entry: dict | None, held_before: dict[str, i
     req = {}
     for part, entry in school_entry.items():
         if part in PART_MEETING_TYPES and isinstance(entry, dict):
-            req[part] = part_need(entry, held_before.get(part, 0))["required"]
+            req[part] = part_need(entry)["required"]
     out = dict(req)
     if "gefen" in req and "current" in req:
         out["gefen_current"] = max(req["gefen"], req["current"])
@@ -245,12 +284,19 @@ def split_evenly(start: date, end: date, n: int) -> list[tuple[date, date]]:
 
 def in_round_windows(card_plan: dict | None, entry: dict, part: str, academic_year: str,
                      start: date, end: date) -> list[tuple[date, date]]:
-    """One window per meeting planned inside the round: the plan's own months (clipped to the
-    round) while the card still matches the round's snapshot, else the round split evenly —
-    a number the manager typed in has no months of its own."""
+    """One window per meeting planned inside the round: the round's own months when the manager
+    set them per month (entry["months"]), else the plan's months (clipped to the round) while the
+    card still matches the round's snapshot, else the round split evenly (a round from before the
+    months, with a number typed in)."""
     n = int(entry.get("planned_in") or 0)
     windows: list[tuple[date, date]] = []
-    if not entry.get("manual") and plan_source(card_plan, part) == entry.get("source"):
+    if isinstance(entry.get("months"), dict):
+        for m in ACADEMIC_MONTHS:
+            count = int(entry["months"].get(m) or 0)
+            a, b = max(month_date(academic_year, m), start), min(month_end(academic_year, m), end)
+            if count and a <= b:
+                windows.extend([(a, b)] * count)
+    elif not entry.get("manual") and plan_source(card_plan, part) == entry.get("source"):
         for m in ACADEMIC_MONTHS:
             count = ((card_plan or {}).get(part) or {}).get(m, 0)
             a, b = max(month_date(academic_year, m), start), min(month_end(academic_year, m), end)
@@ -260,17 +306,16 @@ def in_round_windows(card_plan: dict | None, entry: dict, part: str, academic_ye
 
 
 def request_windows(card_plan: dict | None, entry: dict, part: str, academic_year: str, start: date,
-                    end: date, held_before: int, in_round_dates: list[str], today: date) -> list[tuple[date, date]]:
+                    end: date, in_round_dates: list[str], today: date) -> list[tuple[date, date]]:
     """The windows of the requests still to send for one part: the round's meetings (in-round
-    windows minus those covered by meetings held ahead of the plan, plus whole-round windows for
-    offered missed meetings), minus one window per meeting already in the round (the window
+    windows, plus whole-round windows for the missed meetings the manager chose to ask), minus one window per meeting already in the round (the window
     holding its date, else a whole-round one, else the earliest). Windows already over move to
     the rest of the round; nothing is sent once the round is over."""
     if today > end:
         return []
-    need = part_need(entry, held_before)
-    windows = in_round_windows(card_plan, entry, part, academic_year, start, end)[need["ahead"]:]
-    windows += [(start, end)] * (need["carried"] if entry.get("offer", True) else 0)
+    need = part_need(entry)
+    windows = in_round_windows(card_plan, entry, part, academic_year, start, end)
+    windows += [(start, end)] * (need["carried"] if entry.get("offer") else 0)
     for d in sorted(in_round_dates):
         dd = date.fromisoformat(d[:10])
         idx = next((i for i, (a, b) in enumerate(windows) if a <= dd <= b and (a, b) != (start, end)), None)

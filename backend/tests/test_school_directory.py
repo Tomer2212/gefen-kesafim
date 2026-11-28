@@ -108,10 +108,28 @@ def test_adopt_links_existing_school_with_same_symbol_without_changing_it():
     assert db.tables["school_directory_links"][0]["school_id"] == "s-1"
 
 
-def test_adopt_refuses_school_in_recycle_bin():
+def test_adopt_moves_a_recycle_bin_school_back_to_the_directory():
+    db = _db(schools=[{"id": "s-1", "org_id": ORG, "symbol": "110023", "name": "x", "status": "pending_deletion",
+                       "deleted_at": "2026-09-10", "restrict_access_to": ["u-9"]}])
+    res = sd.adopt(db, ORG, "dir-1", "user-1")
+    assert res == {"school_id": "s-1", "created": False}
+    school = db.tables["schools"][0]
+    assert (school["status"], school["deleted_at"], school["restrict_access_to"]) == ("directory", None, None)
+    assert db.tables["school_directory_links"][0]["school_id"] == "s-1"
+
+
+def test_adopt_reopens_a_linked_recycle_bin_school():
     db = _db(schools=[{"id": "s-1", "org_id": ORG, "symbol": "110023", "name": "x", "status": "pending_deletion"}])
-    with pytest.raises(sd.AdoptConflict):
-        sd.adopt(db, ORG, "dir-1", "user-1")
+    db.tables["school_directory_links"].append({"id": "l-1", "org_id": ORG, "school_id": "s-1", "directory_id": "dir-1"})
+    assert sd.adopt(db, ORG, "dir-1", "user-1") == {"school_id": "s-1", "created": False}
+    assert db.tables["schools"][0]["status"] == "directory"
+
+
+def test_adopt_prefers_a_live_school_over_a_recycle_bin_one():
+    db = _db(schools=[{"id": "old", "org_id": ORG, "symbol": "110023", "name": "x", "status": "pending_deletion"},
+                      {"id": "live", "org_id": ORG, "symbol": "110023", "name": "x", "status": "active"}])
+    assert sd.adopt(db, ORG, "dir-1", "user-1")["school_id"] == "live"
+    assert db.tables["schools"][0]["status"] == "pending_deletion"
 
 
 def test_copy_of_another_org_is_never_reused():

@@ -11,6 +11,7 @@ import booking_requests
 import graph_client
 import meeting_activity
 import meeting_rounds
+import meeting_rules
 import slot_policy
 import task_logic
 from academic_years import DEFAULT_ACADEMIC_YEAR
@@ -114,7 +115,7 @@ def _round_has_meeting(rule: dict, range_row: dict) -> bool:
     parts = set(task_logic.meeting_parts(range_row.get("service_type")))
     start, end = rule["dates"]
     return any(parts & set(task_logic.meeting_parts(m.get("meeting_service_type"))) and start <= (m.get("meeting_date") or "")[:10] <= end
-               for m in rule["meetings"])
+               and meeting_rules.counts_in_round(m, rule.get("counting")) for m in rule["meetings"])
 
 
 def _round_blocking_now(db, token_row: dict, range_row: dict) -> bool:
@@ -400,11 +401,17 @@ def _additional_meeting_ids(db, token_id: str, range_key: str) -> frozenset:
 
 def _range_existing_meeting(db, token_row: dict, range_row: dict) -> dict | None:
     """The school's existing meeting that already fills this request, if any (same rule as task
-    progress). Meetings marked "additional" to the request don't count."""
+    progress). Meetings marked "additional" to the request don't count, nor — for a round's link —
+    those the round doesn't count as a meeting (meeting_rules)."""
+    rule = token_row.get("_round_rule") or {}
+    uncounted = frozenset(
+        m["id"] for m in rule.get("meetings") or []
+        if not meeting_rules.counts_in_round(m, rule.get("counting"))
+    )
     return _find_existing_meeting_any_segment(
         db, token_row["school_id"], range_row["service_type"], _range_segments(range_row),
         range_row.get("stage_scope"), range_row.get("explicit_stage_scope_only"),
-        excluded_ids=_additional_meeting_ids(db, token_row["id"], range_row["key"]),
+        excluded_ids=_additional_meeting_ids(db, token_row["id"], range_row["key"]) | uncounted,
     )
 
 

@@ -27,6 +27,7 @@ const SOURCE_LABELS = {
   update_request: "בקשת עדכון",
   directory: "מאגר בתי ספר",
   client_card: "כרטיס מחוז / בעלות",
+  round_setup: "הכנת סבב פגישות",
 };
 
 const INSTITUTION_FIELDS = new Set([

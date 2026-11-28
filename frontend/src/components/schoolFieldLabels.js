@@ -6,6 +6,7 @@
 import { SLOT_LABELS } from "./meetings/meetingCoordinatorSlots";
 import { GEFEN_FILES_SLOT_LABELS } from "./meetings/gefenFilesResponsibleSlots";
 import { planSummary } from "../constants/meetingPlan";
+import { ruleSummary } from "../constants/meetingRules";
 
 export const FIELD_LABEL = {
   name: "שם מוסד", symbol: "סמל מוסד", city: "עיר", authority: "בעלות", status: "רשימת הלקוחות",
@@ -42,7 +43,7 @@ export const FIELD_LABEL = {
   meeting_allocation_district: "הקצאת פגישות (מחוז)",
   meeting_duration_gefen: "זמן לפגישה (גפן)", meeting_duration_current: "זמן לפגישה (שוטף)",
   meeting_duration_district: "זמן לפגישה (מחוז)",
-  meeting_plan: "תוכנית פגישות",
+  meeting_plan: "תוכנית עבודה",
   // typed advisor lists (activity log only)
   advisors_gefen: "יועץ מלווה (גפן)", advisors_current: "יועץ מלווה (שוטף)", advisors_district: "יועץ מלווה (מחוז)",
   // profile self-service fields
@@ -119,7 +120,7 @@ const FIELD_FORMATTERS = {
   principal_chativa_day_off: formatWeekdays, secretary_chativa_day_off: formatWeekdays, finance_contact_chativa_day_off: formatWeekdays,
   study_days: formatWeekdays,
   // schools.status as logged by the directory's "הוסף לרשימת הלקוחות" / "החזר למאגר".
-  status: (val) => ({ active: "ברשימת הלקוחות", directory: "במאגר בלבד" }[val] || val || "—"),
+  status: (val) => ({ active: "ברשימת הלקוחות", directory: "במאגר בלבד", pending_deletion: "בסל המחזור" }[val] || val || "—"),
   grade_levels: (val) => (Array.isArray(val) && val.length ? val.join(", ") : "—"),
   principal_same_person: formatBool, secretary_same_person: formatBool, finance_same_person: formatBool,
   restrict_access_to: (val) => (val == null ? "כולם" : `${val.length} יועצים נבחרו`),
@@ -136,7 +137,7 @@ const FIELD_FORMATTERS = {
   order_method: (val) => (Array.isArray(val) && val.length ? val.map(v => FUNDING_METHOD_LABEL[v] ?? v).join(", ") : "—"),
   order_amount_gefen: formatAmount,
   meeting_duration_gefen: formatMinutes, meeting_duration_current: formatMinutes, meeting_duration_district: formatMinutes,
-  meeting_plan: (val) => planSummary(val) || "—",
+  meeting_plan: (val) => [planSummary(val), val?.rules?.count_by && `אילו פגישות נספרות: ${ruleSummary(val.rules)}`].filter(Boolean).join(" | ") || "—",
 };
 
 // Fields whose value is a list of profile ids — shown as names when a profiles map is given.

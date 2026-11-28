@@ -62,7 +62,7 @@ ADMIN_COLUMN_LABELS = {
     "stage": "חשבונות במערכת גפן", "ministry_stage": "שלב חינוך", "service_type": "סוג שירות", "order_method": "אמצעי הזמנה",
     "contract_sent": "חוזה נשלח", "contract_received": "חוזה התקבל",
     "education_authority": "רשות חינוך", "sector": "מגזר", "client_status": "סטטוס לקוח",
-    "meeting_plan": 'תוכנית פגישות (טקסט כמו "כל רבעון", "כל חודש", "ספט׳")',
+    "meeting_plan": 'תוכנית עבודה (טקסט כמו "כל רבעון", "כל חודש", "ספט׳")',
     **ADMIN_CONTACT_COLUMN_LABELS,
 }
 NUMBER_OPS = {"eq", "ne", "gt", "gte", "lt", "lte"}

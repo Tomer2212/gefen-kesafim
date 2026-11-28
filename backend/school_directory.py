@@ -347,12 +347,6 @@ def link_school_if_in_directory(db, org_id: str, school_id: str, symbol: str | N
         logger.info("directory link after create skipped for %s (non-fatal): %s", school_id, exc)
 
 
-class AdoptConflict(Exception):
-    def __init__(self, detail: dict):
-        super().__init__(detail.get("message"))
-        self.detail = detail
-
-
 def _existing_link(db, org_id: str, directory_id: str) -> dict | None:
     rows = (
         db.table("school_directory_links").select("school_id")
@@ -366,24 +360,47 @@ def _school_status(db, school_id: str) -> dict | None:
     return rows[0] if rows else None
 
 
-def _recycle_conflict(school: dict) -> AdoptConflict:
-    return AdoptConflict({
-        "code": "school_in_recycle_bin",
-        "message": "בית ספר זה נמצא בסל המחזור של הארגון. יש לשחזר אותו מניהול → בתי ספר.",
-        "existing_school_id": school["id"],
-        "existing_school_name": school["name"],
-    })
+def is_linked(db, school_id: str) -> bool:
+    return bool(db.table("school_directory_links").select("id").eq("school_id", school_id).execute().data)
+
+
+def ensure_linked(db, org_id: str, school_id: str, symbol: str | None, actor_id: str | None = None) -> bool:
+    """True when the school is (or could now be) linked to its directory entry by symbol."""
+    if is_linked(db, school_id):
+        return True
+    link_school_if_in_directory(db, org_id, school_id, symbol, "manual", actor_id)
+    return is_linked(db, school_id)
+
+
+def return_to_directory(db, school_id: str, org_id: str, actor_id: str | None, source: str | None) -> None:
+    """The one way a linked school leaves the client list (or the recycle bin): it becomes an
+    ordinary directory copy — every meeting and detail kept, open to every user of the org like
+    any directory school (no restrict_access_to). "Add to the client list" brings it back."""
+    before = (
+        db.table("schools").select("status, restrict_access_to").eq("id", school_id).execute().data or [{}]
+    )[0]
+    db.table("schools").update({
+        "status": "directory", "deleted_at": None, "restrict_access_to": None,
+    }).eq("id", school_id).eq("org_id", org_id).execute()
+    school_activity.log_school_activity(
+        db, school_id=school_id, org_id=org_id, actor_id=actor_id, source=source, action="updated",
+        before=before, after={"status": "directory", "restrict_access_to": None},
+        fields=("status", "restrict_access_to"),
+    )
 
 
 def adopt(db, org_id: str, directory_id: str, actor_id: str | None) -> dict:
     """The org's copy of a directory school: returns the existing one, links an existing
     school of the org with the same symbol, or creates a 'directory' copy. Idempotent and safe
-    under concurrency (UNIQUE(org_id, directory_id)). Returns {school_id, created}."""
+    under concurrency (UNIQUE(org_id, directory_id)). Returns {school_id, created}.
+    A directory school is always reachable: a copy still in the recycle bin (from before deleting
+    a linked school returned it to the directory) is moved back to the directory."""
     link = _existing_link(db, org_id, directory_id)
     if link:
         school = _school_status(db, link["school_id"])
         if school and school["status"] == "pending_deletion":
-            raise _recycle_conflict(school)
+            return_to_directory(db, school["id"], org_id, actor_id, "directory")
+            return {"school_id": school["id"], "created": False}
         if school and school["status"] != "deleted":
             return {"school_id": link["school_id"], "created": False}
 
@@ -397,12 +414,14 @@ def adopt(db, org_id: str, directory_id: str, actor_id: str | None) -> dict:
         .eq("org_id", org_id).eq("symbol", entry["symbol"]).neq("status", "deleted").execute().data or []
     )
     if same_symbol:
-        school = same_symbol[0]
-        if school["status"] == "pending_deletion":
-            raise _recycle_conflict(school)
+        # Prefer a live school over a recycle-bin one sharing the symbol.
+        school = sorted(same_symbol, key=lambda s: s["status"] == "pending_deletion")[0]
         _insert_link(db, org_id, school["id"], entry, "manual", actor_id)
         winner = _existing_link(db, org_id, directory_id)
-        return {"school_id": (winner or {}).get("school_id", school["id"]), "created": False}
+        school_id = (winner or {}).get("school_id", school["id"])
+        if school_id == school["id"] and school["status"] == "pending_deletion":
+            return_to_directory(db, school["id"], org_id, actor_id, "directory")
+        return {"school_id": school_id, "created": False}
 
     payload = {
         **{k: v for k, v in copy_fields(entry).items() if v not in (None, "", [])},
@@ -513,7 +532,7 @@ def search_directory(db, org_id: str, q: str | None, filters: dict, page: int, p
         )
         copies = {r["id"]: r for r in copy_rows}
 
-    met = schools_with_meetings(db, [c["id"] for c in copies.values() if c.get("status") == "directory"])
+    met = schools_with_meetings(db, [c["id"] for c in copies.values() if c.get("status") != "active"])
     items = []
     for e in entries:
         copy = copies.get(links.get(e["id"]))
@@ -538,7 +557,7 @@ def schools_with_meetings(db, school_ids: list[str]) -> set[str]:
 def _merge_item(entry: dict, copy: dict | None, met: bool = False) -> dict:
     tag = "none"
     if copy:
-        tag = {"active": "client", "pending_deletion": "recycle"}.get(copy["status"], "met" if met else "none")
+        tag = "client" if copy["status"] == "active" else ("met" if met else "none")
     shown = copy or {}
     return {
         "directory_id": entry["id"],

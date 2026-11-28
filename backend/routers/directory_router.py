@@ -18,7 +18,6 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
-import school_activity
 import school_directory
 from academic_years import DEFAULT_ACADEMIC_YEAR
 from auth import get_current_user
@@ -144,8 +143,6 @@ def adopt_directory_school(directory_id: str, user: Annotated[dict, Depends(get_
     _require_enabled(db, user)
     try:
         return school_directory.adopt(db, user["org_id"], directory_id, user["id"])
-    except school_directory.AdoptConflict as exc:
-        raise HTTPException(status_code=409, detail=exc.detail)
     except LookupError:
         raise HTTPException(status_code=404, detail="בית הספר לא נמצא במאגר")
 
@@ -208,11 +205,7 @@ def change_client_list(school_id: str, body: ClientListIn, user: Annotated[dict,
         raise HTTPException(status_code=400, detail="אפשר להחזיר למאגר רק בית ספר שנמצא ברשימת הלקוחות")
     if not linked:
         raise HTTPException(status_code=400, detail="בית הספר אינו מקושר למאגר, ולכן אי אפשר להחזיר אותו אליו")
-    db.table("schools").update({"status": "directory"}).eq("id", school_id).execute()
-    school_activity.log_school_activity(
-        db, school_id=school_id, org_id=user["org_id"], actor_id=user["id"], source="directory",
-        action="updated", before={"status": "active"}, after={"status": "directory"}, fields=("status",),
-    )
+    school_directory.return_to_directory(db, school_id, user["org_id"], user["id"], "directory")
     return {"status": "directory"}
 
 

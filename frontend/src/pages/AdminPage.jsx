@@ -67,6 +67,7 @@ import { DISTRICT_OPTIONS } from "../constants/clientEntities";
 import MeetingPlanModal from "../components/meetingPlan/MeetingPlanModal";
 import { PLAN_TYPE_LABELS, normalizePlan, planSummary, planTypeSummary, spreadPlan } from "../constants/meetingPlan";
 import DateField from "../components/DateField";
+import SchoolRemovedModal from "../components/SchoolRemovedModal";
 
 // Tags school-data writes with the screen they came from, for the school card's "תיעוד פעולות"
 // log (backend school_activity.py).
@@ -337,7 +338,7 @@ const ADMIN_ALLOCATION_COLUMNS = [
   { key: "meeting_duration_gefen",     label: "הקצאת זמן פגישה [גפן]" },
   { key: "meeting_duration_current",   label: "הקצאת זמן פגישה [שוטף]" },
   { key: "meeting_duration_district",  label: "הקצאת זמן פגישה [מחוז]" },
-  { key: "meeting_plan",               label: "תוכנית פגישות" },
+  { key: "meeting_plan",               label: "תוכנית עבודה" },
 ];
 const ADMIN_MEETINGS_DONE_COLUMNS = [
   { key: "meetings_completed",  label: 'סה"כ פגישות שבוצעו' },
@@ -1309,35 +1310,6 @@ function resolveAdvisorCell(rawCell, idx) {
   return { ids: [...new Set(ids)], problems };
 }
 
-function RecycleBinInfoModal({ schoolName, onClose }) {
-  const { ref, handleKeyDown } = useFocusTrap(onClose);
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="recycle-modal-title">
-      <div ref={ref} onKeyDown={handleKeyDown} className="bg-white rounded-2xl shadow-2xl w-full max-w-md mx-4 p-6 flex flex-col gap-4 text-right" dir="rtl">
-        <div className="flex items-center gap-3">
-          <span className="text-2xl" aria-hidden="true">🗑️</span>
-          <h2 id="recycle-modal-title" className="text-lg font-bold text-slate-900">הועבר לסל המחזור</h2>
-        </div>
-        <p className="text-sm text-slate-700 leading-relaxed">
-          בית הספר <span className="font-semibold">{schoolName}</span> הועבר לסל המחזור והוסתר מהרשימות הפעילות.
-        </p>
-        <p className="text-sm text-slate-700 leading-relaxed">
-          ניתן לשחזר את בית הספר בחזרה למצב פעיל בכל עת דרך אזור <span className="font-medium">ניהול ← בתי ספר ← סל מחזור</span>.
-        </p>
-        <div className="flex justify-end pt-1">
-          <button
-            onClick={onClose}
-            className="px-6 py-2 rounded-xl text-sm font-semibold bg-emerald-100 text-emerald-800 hover:bg-emerald-200 transition-colors"
-            autoFocus
-          >
-            אישור
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function RestoreSuccessModal({ schoolName, onClose }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   return (
@@ -1471,7 +1443,7 @@ function UnsavedChangesModal({ onSave, onDiscard, onCancel, saving }) {
   const { ref, handleKeyDown } = useFocusTrap(onCancel);
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-[90] flex items-center justify-center p-4"
       style={{ background: "rgba(15,23,42,0.55)" }}
     >
       <div
@@ -2132,7 +2104,7 @@ const SchoolRow = memo(function SchoolRow({
           return bc(
             <button type="button" onClick={() => handlers.onOpenMeetingPlan(school.id)}
               className="text-xs text-right max-w-[16rem] truncate px-2 py-1 rounded-md border border-transparent hover:border-slate-300 hover:bg-white"
-              title={summary || undefined} aria-label={`עריכת תוכנית פגישות — ${school.name}`}>
+              title={summary || undefined} aria-label={`עריכת תוכנית עבודה — ${school.name}`}>
               {summary || <span className="text-slate-400">— הגדרה</span>}
             </button>
           );
@@ -2379,7 +2351,7 @@ export default function AdminPage() {
   // Single-slot undo buffer (not a stack) — only the most recent bulk action is undoable.
   // kind: "overwrite" (year-admin-data or schools field) | "advisor_add" (additive typed-advisor assignment).
   const [bulkUndo, setBulkUndo] = useState(null);
-  // "תוכנית פגישות" grid editor: {schoolIds, bulk} — bulk when opened on a cell that is part of a
+  // "תוכנית עבודה" grid editor: {schoolIds, bulk} — bulk when opened on a cell that is part of a
   // multi-cell selection of that column.
   const [meetingPlanEdit, setMeetingPlanEdit] = useState(null);
   const [meetingPlanSaving, setMeetingPlanSaving] = useState(false);
@@ -2423,7 +2395,7 @@ export default function AdminPage() {
     meeting_plan: null,
   };
   const [yearAdminForm, setYearAdminForm] = useState(EMPTY_YEAR_ADMIN_FORM);
-  // "תוכנית פגישות" editor open in the school form for this service type, or null.
+  // "תוכנית עבודה" editor open in the school form for this service type, or null.
   const [formPlanType, setFormPlanType] = useState(null);
   // Edit mode only: the ליווי values exactly as loaded from the server, so save sends ONLY
   // the fields the user actually changed (never the whole form). Sending the whole form used
@@ -2463,11 +2435,10 @@ export default function AdminPage() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deletingSchool, setDeletingSchool] = useState(false);
   const [showSchoolFormDots, setShowSchoolFormDots] = useState(false);
-  const [recycleInfoSchoolName, setRecycleInfoSchoolName] = useState(null);
+  const [removedInfo, setRemovedInfo] = useState(null);
   const [restoreSuccessSchoolName, setRestoreSuccessSchoolName] = useState(null);
-  // Both recycle-bin groups are collapsed by default — rarely used.
+  // The recycle bin is collapsed by default — rarely used.
   const [recycleBinOpen, setRecycleBinOpen] = useState(false);
-  const [historicalSchoolsOpen, setHistoricalSchoolsOpen] = useState(false);
   const schoolFormDotsRef = useRef(null);
 
   // Users state
@@ -2535,10 +2506,26 @@ export default function AdminPage() {
   const [meetingGuardBusy, setMeetingGuardBusy] = useState(false);
 
   const isDirty = schoolFormDirty || editingUser !== null || !!(inviteForm.email || inviteForm.full_name) || meetingsGuardActive;
-  const blocker = useBlocker(isDirty);
+  // "הגדרות" / a meetings round being prepared with unsaved changes: the same question when leaving
+  // the page or the tab.
+  const settingsGuardRef = useRef(null);
+  const [pendingTab, setPendingTab] = useState(null);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const blocker = useBlocker(() => isDirty || !!settingsGuardRef.current?.hasUnsaved());
+  function changeTab(id) {
+    if (id !== activeTab && settingsGuardRef.current?.hasUnsaved()) { setPendingTab(id); return; }
+    setActiveTab(id);
+  }
   const blockSaving = savingSchool || savingUser || inviting;
 
   async function handleSaveAndProceed() {
+    if (settingsGuardRef.current?.hasUnsaved()) {
+      setSettingsSaving(true);
+      const ok = await settingsGuardRef.current.save();
+      setSettingsSaving(false);
+      if (!ok) { blocker.reset?.(); return; }
+      if (!isDirty) { blocker.proceed?.(); return; }
+    }
     if (showSchoolForm) {
       const saved = await saveSchool();
       if (saved) blocker.proceed?.();
@@ -2558,6 +2545,7 @@ export default function AdminPage() {
   }
 
   function handleDiscardAndProceed() {
+    settingsGuardRef.current?.discard();
     setShowSchoolForm(false);
     setEditingSchool(null);
     setSchoolForm(EMPTY_FORM);
@@ -3039,6 +3027,7 @@ export default function AdminPage() {
       const yad = yearAdminData[id] || {};
       const next = { ...(yad.meeting_plan || {}), physical: { ...(yad.meeting_plan?.physical || {}) } };
       for (const t of touchedTypes) {
+        if (t === "rules") { next.rules = plan?.rules || null; continue; }
         if (allocationTypes.includes(t)) {
           const alloc = yad[`meeting_allocation_${t}`];
           if (alloc) { next[t] = spreadPlan(alloc); next.physical[t] = []; }
@@ -3599,11 +3588,12 @@ export default function AdminPage() {
   }
 
   async function deleteSchool(id) {
-    if (!window.confirm("למחוק את בית הספר? פעולה זו תמחק גם את כל החטיבות הקשורות אליו.")) return;
+    if (!window.confirm("למחוק את בית הספר? בית הספר יוסר מרשימת הלקוחות. הפגישות והנתונים שלו לא נמחקים: הוא יחזור למאגר בתי הספר (או לסל המחזור, אם אינו במאגר), ואפשר להחזיר אותו.")) return;
     const school = schools.find(s => s.id === id);
-    await axios.delete(`/schools/${id}`);
+    const res = await axios.delete(`/schools/${id}`);
     await loadSchools();
-    if (school?.name) setRecycleInfoSchoolName(school.name);
+    const status = res.data?.status;
+    setRemovedInfo({ schoolName: school?.name || "", ...(status === "directory" ? { directoryCount: 1 } : { recycleCount: 1 }) });
   }
 
   function startEdit(school) {
@@ -3717,7 +3707,8 @@ export default function AdminPage() {
     setDeletingSchool(true);
     const schoolName = editingSchool.name;
     try {
-      await axios.delete(`/schools/${editingSchool.id}`);
+      const res = await axios.delete(`/schools/${editingSchool.id}`);
+      const status = res.data?.status;
       setShowDeleteConfirm(false);
       setShowSchoolForm(false);
       setEditingSchool(null);
@@ -3726,7 +3717,7 @@ export default function AdminPage() {
       setAccountsDraft([]);
       setOriginalAccountsDraft([]);
       await loadSchools();
-      setRecycleInfoSchoolName(schoolName);
+      setRemovedInfo({ schoolName, ...(status === "directory" ? { directoryCount: 1 } : { recycleCount: 1 }) });
     } finally {
       setDeletingSchool(false);
     }
@@ -4776,7 +4767,7 @@ export default function AdminPage() {
               <button
                 key={t.id}
                 ref={i === 0 ? firstTabRef : null}
-                onClick={() => setActiveTab(t.id)}
+                onClick={() => changeTab(t.id)}
                 className={`px-4 py-2.5 text-sm font-medium transition-all border-b-2 -mb-px whitespace-nowrap ${
                   activeTab === t.id
                     ? "border-blue-600 text-blue-600 font-semibold"
@@ -4834,7 +4825,7 @@ export default function AdminPage() {
                       district: firstYad.meeting_allocation_district,
                     }}
                     bulk={meetingPlanEdit.bulk}
-                    title={meetingPlanEdit.bulk ? `תוכנית פגישות — ${meetingPlanEdit.schoolIds.length} בתי ספר` : `תוכנית פגישות — ${firstName || ""}`}
+                    title={meetingPlanEdit.bulk ? `תוכנית עבודה — ${meetingPlanEdit.schoolIds.length} בתי ספר` : `תוכנית עבודה — ${firstName || ""}`}
                     academicYear={adminAcademicYear}
                     saving={meetingPlanSaving}
                     error={meetingPlanError}
@@ -5532,14 +5523,14 @@ export default function AdminPage() {
                                     }} />
                                 </div>
 
-                                <span className="text-sm text-slate-500 whitespace-nowrap flex-shrink-0 pt-[7px]">תוכנית פגישות:</span>
+                                <span className="text-sm text-slate-500 whitespace-nowrap flex-shrink-0 pt-[7px]">תוכנית עבודה:</span>
                                 <div className="py-0.5 flex items-center gap-2 min-w-0">
                                   <span className="text-sm text-slate-700 truncate" title={planTypeSummary(yearAdminForm.meeting_plan, key) || undefined}>
                                     {planTypeSummary(yearAdminForm.meeting_plan, key) || "—"}
                                   </span>
                                   <button type="button" disabled={yearAdminLocked} onClick={() => setFormPlanType(key)}
                                     className="shrink-0 text-xs px-2.5 py-1 rounded-lg border border-slate-300 hover:bg-white disabled:opacity-40"
-                                    aria-label={`עריכת תוכנית פגישות ${label}`}>עריכה</button>
+                                    aria-label={`עריכת תוכנית עבודה ${label}`}>עריכה</button>
                                 </div>
 
                                 <span className="text-sm text-slate-500 whitespace-nowrap flex-shrink-0 pt-[7px]">זמן לפגישה:</span>
@@ -5561,7 +5552,8 @@ export default function AdminPage() {
                       types={[formPlanType]}
                       plan={yearAdminForm.meeting_plan}
                       allocations={{ [formPlanType]: yearAdminForm[`meeting_allocation_${formPlanType}`] }}
-                      title={`תוכנית פגישות — ${PLAN_TYPE_LABELS[formPlanType]}`}
+                      saveLabel="אישור"
+                      title={`תוכנית עבודה — ${PLAN_TYPE_LABELS[formPlanType]}`}
                       academicYear={DEFAULT_ACADEMIC_YEAR}
                       onSave={plan => { setYearAdminForm(p => ({ ...p, meeting_plan: plan })); setFormPlanType(null); }}
                       onClose={() => setFormPlanType(null)}
@@ -5885,11 +5877,9 @@ export default function AdminPage() {
               </div>
 
               {(() => {
-                const deletedSchools = schools.filter(s => s.status === "pending_deletion");
-                // Stubs auto-created only to host imported past meetings — never a real org
-                // deletion, so they get their own clearly-labeled group, not "מיועד למחיקה".
-                const trueDeleted = deletedSchools.filter(s => s.created_via !== "import_historical");
-                const historical = deletedSchools.filter(s => s.created_via === "import_historical");
+                // Only schools the national directory doesn't know land here — deleting a
+                // directory school returns it to the directory (schools_router._soft_delete_school).
+                const trueDeleted = schools.filter(s => s.status === "pending_deletion");
 
                 const RestoreBtn = ({ school }) => myRole === "owner" && (
                   <button
@@ -5942,39 +5932,6 @@ export default function AdminPage() {
                               );
                             })}
                           </div>
-                        )}
-                      </div>
-                    )}
-
-                    {historical.length > 0 && (
-                      <div className="mt-8">
-                        <button type="button" onClick={() => setHistoricalSchoolsOpen(o => !o)}
-                          aria-expanded={historicalSchoolsOpen}
-                          className="text-sm font-semibold text-slate-500 mb-1 flex items-center gap-2 hover:text-slate-700">
-                          <Chevron open={historicalSchoolsOpen} />
-                          📎 בתי ספר לתיעוד פגישות עבר ({historical.length})
-                        </button>
-                        {historicalSchoolsOpen && (
-                          <>
-                            <p className="text-xs text-slate-400 mb-3">
-                              נוצרו אוטומטית בעת ייבוא פגישות עבר, כדי לשמור את היסטוריית הפגישות מולם. אינם מופיעים ברשימת בתי הספר הפעילים ואינם מיועדים למחיקה. ניתן לשחזר לכרטיס מלא אם הקשר מתחדש.
-                            </p>
-                            <div className="flex flex-col gap-3">
-                              {historical.map(school => (
-                                <div key={school.id} className="glass-card rounded-2xl overflow-hidden opacity-60">
-                                  <div className="flex items-center justify-between px-6 py-4 gap-4">
-                                    <div className="flex-1 min-w-0">
-                                      <div className="flex items-center gap-3 flex-wrap">
-                                        <IdentityRow school={school} />
-                                        <span className="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">רשומה היסטורית</span>
-                                      </div>
-                                    </div>
-                                    <RestoreBtn school={school} />
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          </>
                         )}
                       </div>
                     )}
@@ -6358,7 +6315,7 @@ export default function AdminPage() {
             </div>
           )}
 
-          {activeTab === "settings" && showSettingsTab && <OrgSettingsTab />}
+          {activeTab === "settings" && showSettingsTab && <OrgSettingsTab guardRef={settingsGuardRef} />}
 
           {/* Tasks Tab */}
           {activeTab === "connections" && (
@@ -6366,7 +6323,7 @@ export default function AdminPage() {
           )}
 
           {activeTab === "tasks" && (
-            <AdminTasksTab />
+            <AdminTasksTab guardRef={settingsGuardRef} />
           )}
 
           {/* Meetings Tab */}
@@ -6545,18 +6502,13 @@ export default function AdminPage() {
         <DeleteConfirmModal
           title="מחיקת בית ספר"
           subtitle={editingSchool.name}
-          message="מחיקת בית הספר תגרום למחיקת כלל הנתונים עליו."
+          message="בית הספר יוסר מרשימת הלקוחות. הפגישות והנתונים שלו לא נמחקים: הוא יחזור למאגר בתי הספר (או לסל המחזור, אם אינו במאגר), ואפשר להחזיר אותו."
           onConfirm={handleDeleteConfirmed}
           onCancel={() => setShowDeleteConfirm(false)}
           confirming={deletingSchool}
         />
       )}
-      {recycleInfoSchoolName && (
-        <RecycleBinInfoModal
-          schoolName={recycleInfoSchoolName}
-          onClose={() => setRecycleInfoSchoolName(null)}
-        />
-      )}
+      {removedInfo && <SchoolRemovedModal {...removedInfo} onClose={() => setRemovedInfo(null)} />}
       {restoreSuccessSchoolName && (
         <RestoreSuccessModal
           schoolName={restoreSuccessSchoolName}
@@ -6627,7 +6579,22 @@ export default function AdminPage() {
           onSave={handleSaveAndProceed}
           onDiscard={handleDiscardAndProceed}
           onCancel={() => blocker.reset?.()}
-          saving={blockSaving}
+          saving={blockSaving || settingsSaving}
+        />
+      )}
+
+      {pendingTab && (
+        <UnsavedChangesModal
+          saving={settingsSaving}
+          onSave={async () => {
+            setSettingsSaving(true);
+            const ok = await settingsGuardRef.current?.save();
+            setSettingsSaving(false);
+            if (ok) setActiveTab(pendingTab);
+            setPendingTab(null);
+          }}
+          onDiscard={() => { settingsGuardRef.current?.discard(); setActiveTab(pendingTab); setPendingTab(null); }}
+          onCancel={() => setPendingTab(null)}
         />
       )}
 

@@ -6,7 +6,8 @@ import { ColumnHeaderFilter, buildRowComparator, dateToNum, describeColumnFilter
 
 // Excel-style header filter/sort on every data column (the home screen's shared columnFilters
 // module). Each column's filter value is the text the row shows, so what the user searches for
-// is what they see. `advisorOnly` / `schoolOnly` columns follow hideAdvisorColumn / hideSchoolColumn.
+// is what they see. `advisorOnly` / `schoolOnly` columns follow hideAdvisorColumn / hideSchoolColumn,
+// `meetingOnly` follows showMeetingColumn.
 const CALL_COLUMNS = [
   { key: "date", label: "תאריך", fmt: "date" },
   { key: "start", label: "שעת התחלה", fmt: "time" },
@@ -19,6 +20,7 @@ const CALL_COLUMNS = [
   { key: "name", label: "שם צד שני", fmt: "text" },
   { key: "role", label: "תפקיד", fmt: "text" },
   { key: "school", label: "שם מוסד", fmt: "textMulti", schoolOnly: true },
+  { key: "meeting", label: "שיוך לפגישה", fmt: "text", meetingOnly: true },
 ];
 
 const PENDING_LABEL = "ממתין לשיוך";
@@ -50,6 +52,7 @@ function callFilterValues(call) {
     name: counterpart.name || null,
     role: pending ? PENDING_LABEL : (counterpart.role || null),
     school: cards.length ? cards : pending ? [PENDING_LABEL] : call.school_name ? [call.school_name] : [],
+    meeting: call.linked_meeting ? "כן" : "לא",
   };
 }
 
@@ -85,8 +88,9 @@ const TH_CLS = "py-3 px-2 text-xs font-semibold text-slate-500 whitespace-nowrap
 // cardNoun: what the card is called in row texts ("בית הספר" / "המחוז" / "הבעלות").
 // canLink: offer "שייך שיחה" in the row menu (defaults to canManage — see CallRow).
 // onLinked(callId, card): optional — lets the parent keep its own list in step after a link.
+// showMeetingColumn: "שיוך לפגישה" — the calls must carry linked_meeting (/calls/my-calls).
 // view: optional useCallsTableView() result held by the parent; otherwise the table keeps its own.
-export function CallsTable({ calls, hideSchoolColumn, hideAdvisorColumn, canManage = true, canLink = canManage, schoolId, cardNoun = "בית הספר", onLinked, view }) {
+export function CallsTable({ calls, hideSchoolColumn, hideAdvisorColumn, showMeetingColumn, canManage = true, canLink = canManage, schoolId, cardNoun = "בית הספר", onLinked, view }) {
   const ownView = useCallsTableView();
   const { columnFilters, setColumnFilters, sortSpecs, setSortSpecs } = view || ownView;
   const [openFilterKey, setOpenFilterKey] = useState(null);
@@ -94,9 +98,9 @@ export function CallsTable({ calls, hideSchoolColumn, hideAdvisorColumn, canMana
   // Cards linked from a row ("שייך שיחה") since the list was loaded: merged into the call here,
   // so the filters see them at once and a row scrolled out (unmounted) still shows them.
   const [linkedById, setLinkedById] = useState({});
-  const numColumns = 14 - (hideSchoolColumn ? 1 : 0) - (hideAdvisorColumn ? 1 : 0);
+  const numColumns = 14 - (hideSchoolColumn ? 1 : 0) - (hideAdvisorColumn ? 1 : 0) + (showMeetingColumn ? 1 : 0);
 
-  const columns = CALL_COLUMNS.filter(c => !(c.advisorOnly && hideAdvisorColumn) && !(c.schoolOnly && hideSchoolColumn));
+  const columns = CALL_COLUMNS.filter(c => !(c.advisorOnly && hideAdvisorColumn) && !(c.schoolOnly && hideSchoolColumn) && !(c.meetingOnly && !showMeetingColumn));
 
   const baseRows = useMemo(
     () => calls.filter(c => !removedIds.has(c.call_id)).map(c => {
@@ -203,7 +207,7 @@ export function CallsTable({ calls, hideSchoolColumn, hideAdvisorColumn, canMana
               rowKey={r => r.call.call_id}
             >
               {row => (
-                <CallRow call={row.call} hideSchoolColumn={hideSchoolColumn} hideAdvisorColumn={hideAdvisorColumn}
+                <CallRow call={row.call} hideSchoolColumn={hideSchoolColumn} hideAdvisorColumn={hideAdvisorColumn} showMeetingColumn={showMeetingColumn}
                   canManage={canManage} canLink={canLink} onLinked={handleLinked} schoolId={schoolId} cardNoun={cardNoun} onDelete={handleRowDelete} />
               )}
             </VirtualRows>

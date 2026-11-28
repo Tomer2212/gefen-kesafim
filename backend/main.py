@@ -27,6 +27,7 @@ from routers.meeting_upload_router import router as meeting_upload_router
 from routers.org_settings_router import router as org_settings_router
 from routers.performance_router import router as performance_router
 from routers.person_tasks_router import router as person_tasks_router
+from routers.round_setup_router import router as round_setup_router
 from routers.rounds_router import router as rounds_router
 from routers.schools_router import router as schools_router
 from routers.sessions_router import router as sessions_router
@@ -185,6 +186,7 @@ app.include_router(meeting_upload_router)
 app.include_router(org_settings_router, prefix="/org-settings")
 app.include_router(performance_router, prefix="/performance")
 app.include_router(person_tasks_router, prefix="/person-tasks")
+app.include_router(round_setup_router, prefix="/rounds")
 app.include_router(rounds_router, prefix="/rounds")
 # A school whose details no longer answer its round's filter leaves the round (round_membership.py).
 school_activity.change_listeners.append(round_membership.on_school_changed)

@@ -53,7 +53,7 @@ _SAME_PERSON_FLAG = {"principal": "principal_same_person", "secretary": "secreta
 # Screens allowed in the X-Client-Surface header (anything else is stored as None).
 CLIENT_SURFACES = {
     "school_card", "add_school", "admin_modal", "admin_grid", "admin_bulk", "admin_undo",
-    "import", "dashboard", "task_resolution", "collection", "client_card",
+    "import", "dashboard", "task_resolution", "collection", "client_card", "round_setup",
 }
 
 

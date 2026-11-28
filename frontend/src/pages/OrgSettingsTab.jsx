@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import axios from "axios";
 import { MultiSelectChips } from "../components/MultiSelectChips";
+import MeetingRulesEditor, { RulesIntro } from "../components/meetingPlan/MeetingRulesEditor";
+import { EMPTY_RULE, cleanRule, firstMissing, ruleSentences } from "../constants/meetingRules";
 
 // ניהול → "הגדרות": the org's details + office phones. Backend: routers/org_settings_router.py.
 // Owner-only fields stay read-only for managers even with edit permission (the API refuses them).
@@ -40,7 +42,109 @@ function detailsFrom(org) {
   return Object.fromEntries(DETAIL_FIELDS.map(f => [f.key, org?.[f.key] || ""]));
 }
 
-export default function OrgSettingsTab() {
+// "מה נחשב פגישה בתוכנית העבודה" — the org's rule. Opens for reading; nothing is saved until
+// "שמור שינויים", and leaving with unsaved changes asks first (guardRef, joined into AdminPage's
+// blocker). A change applies to rounds created from now on.
+function MeetingRulesSection({ canEdit, guardRef }) {
+  const [saved, setSaved] = useState(undefined); // undefined = loading, null = not set yet
+  const [draft, setDraft] = useState(null);      // null = reading
+  const [missing, setMissing] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [msg, setMsg] = useState({ type: "", text: "" });
+
+  useEffect(() => {
+    axios.get("/org-settings/meeting-rules")
+      .then(r => setSaved(r.data.rule))
+      .catch(() => setMsg({ type: "error", text: "הטעינה נכשלה — נסו לרענן את הדף" }));
+  }, []);
+
+  const dirty = !!draft && JSON.stringify(draft) !== JSON.stringify(saved || EMPTY_RULE);
+
+  async function put(rule, text) {
+    setSaving(true);
+    setMsg({ type: "", text: "" });
+    try {
+      const r = await axios.put("/org-settings/meeting-rules", { rule });
+      setSaved(r.data.rule);
+      setDraft(null);
+      setConfirmReset(false);
+      setMsg({ type: "ok", text });
+      return true;
+    } catch (err) {
+      setMsg({ type: "error", text: errorText(err, "השמירה נכשלה — נסו שוב. מה שבחרתם עדיין כאן.") });
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function save() {
+    const m = firstMissing(draft);
+    setMissing(m);
+    if (m) {
+      setMsg({ type: "error", text: "נשארה שאלה בלי תשובה — היא מסומנת באדום." });
+      return false;
+    }
+    return put(cleanRule(draft), "השינויים נשמרו. הם יחולו על סבבים חדשים.");
+  }
+  function cancel() { setDraft(null); setMissing(null); setMsg({ type: "", text: "" }); }
+
+  useEffect(() => {
+    if (!guardRef) return;
+    guardRef.current = { hasUnsaved: () => dirty, save, discard: cancel };
+    return () => { guardRef.current = null; };
+  });
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = e => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+
+  return (
+    <section aria-labelledby="org-rules-title">
+      <h2 id="org-rules-title" className="text-xl font-bold text-slate-800 mb-3">מה נחשב פגישה בתוכנית העבודה של בית הספר?</h2>
+      <div className="glass-card rounded-2xl p-5 flex flex-col gap-5">
+        <RulesIntro />
+        {saved === undefined ? (!msg.text && <div role="status" aria-label="טוען" className="text-sm text-slate-500">טוען...</div>)
+          : draft ? <MeetingRulesEditor value={draft} onChange={v => { setDraft(v); setMissing(null); }} idPrefix="org-rule" showPreview missing={missing} />
+          : saved ? (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-relaxed">
+              <b>מה קבעתם:</b>
+              <ul className="list-disc pr-5 mt-1">{ruleSentences(saved).map(x => <li key={x}>{x}</li>)}</ul>
+            </div>
+          ) : <p className="text-sm text-slate-800"><b>עדיין לא קבעתם.</b> תתבקשו לקבוע בפעם הראשונה שתיצרו סבב פגישות, או שאפשר לקבוע כבר עכשיו.</p>}
+
+        {canEdit && saved !== undefined && (
+          <div className={`flex flex-wrap items-center gap-3 ${draft ? "sticky bottom-0 bg-white border-t border-slate-200 -mx-5 -mb-5 px-5 py-3 rounded-b-2xl" : ""}`}>
+            {draft ? (
+              <>
+                <button type="button" onClick={save} disabled={saving || !dirty} className="btn-blue px-5 py-2 text-sm disabled:opacity-50">{saving ? "שומר..." : "שמור שינויים"}</button>
+                <button type="button" onClick={cancel} disabled={saving} className="btn-ghost px-4 py-2 text-sm">ביטול</button>
+                {dirty && !msg.text && <span role="status" className="text-sm text-amber-800">⚠ יש שינויים שלא נשמרו</span>}
+              </>
+            ) : confirmReset ? (
+              <>
+                <span className="text-sm">למחוק את מה שקבעתם? בסבב הבא תתבקשו לקבוע מחדש.</span>
+                <button type="button" onClick={() => put(null, "נמחק.")} disabled={saving} className="text-sm px-4 py-2 rounded-xl bg-red-600 text-white disabled:opacity-50">כן, למחוק</button>
+                <button type="button" onClick={() => setConfirmReset(false)} className="btn-ghost px-4 py-2 text-sm">לא</button>
+              </>
+            ) : (
+              <>
+                <button type="button" onClick={() => { setDraft(saved ? { ...saved } : { ...EMPTY_RULE }); setMsg({ type: "", text: "" }); }} className="btn-blue px-5 py-2 text-sm">{saved ? "עריכה" : "לקבוע עכשיו"}</button>
+                {saved && <button type="button" onClick={() => setConfirmReset(true)} className="text-sm text-red-600 hover:underline">מחיקה</button>}
+              </>
+            )}
+            {msg.text && <span role={msg.type === "error" ? "alert" : "status"} className={`text-sm ${msg.type === "error" ? "text-red-600" : "text-green-700"}`}>{msg.text}</span>}
+          </div>
+        )}
+        {!canEdit && msg.text && <p role="alert" className="text-sm text-red-600">{msg.text}</p>}
+      </div>
+    </section>
+  );
+}
+
+export default function OrgSettingsTab({ guardRef = null }) {
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState("");
   const [form, setForm] = useState({});
@@ -210,7 +314,7 @@ export default function OrgSettingsTab() {
         {canEdit && (
           <div className="flex items-center gap-3 mt-3">
             <button type="button" onClick={saveDetails} disabled={!dirtyKeys.length || savingDetails}
-              className="btn-primary px-5 py-2 text-sm disabled:opacity-50">
+              className="btn-blue px-5 py-2 text-sm disabled:opacity-50">
               {savingDetails ? "שומר..." : "שמור פרטים"}
             </button>
             {dirtyKeys.length > 0 && !savingDetails && (
@@ -225,6 +329,8 @@ export default function OrgSettingsTab() {
           </div>
         )}
       </section>
+
+      <MeetingRulesSection canEdit={canEdit} guardRef={guardRef} />
 
       {/* ---------------- Office phones ---------------- */}
       <section aria-labelledby="org-phones-title">
@@ -327,7 +433,7 @@ export default function OrgSettingsTab() {
                   {showCalls && <td className="px-4 py-2.5" />}
                   <td className="px-4 py-2.5 whitespace-nowrap text-left">
                     <span className="inline-flex items-center gap-2">
-                      <button type="button" onClick={() => createDraft(d)} className="btn-primary px-3 py-1.5 text-xs">שמור</button>
+                      <button type="button" onClick={() => createDraft(d)} className="btn-blue px-3 py-1.5 text-xs">שמור</button>
                       <button type="button" onClick={() => setDrafts(ds => ds.filter(x => x.tempId !== d.tempId))}
                         className="text-xs text-slate-500 hover:underline">ביטול</button>
                     </span>

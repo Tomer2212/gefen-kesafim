@@ -1,4 +1,4 @@
-// תוכנית פגישות — how many meetings a school needs in each month of the year, per service type.
+// תוכנית עבודה — how many meetings a school needs in each month of the year, per service type.
 // Mirrors backend/meeting_plan.py (stored as school_year_admin_data.meeting_plan =
 // {gefen: {"09": 1, ...}, current: {...}, district: {...}, physical: {gefen: ["12"]}}) — keep the
 // two in sync. `physical` = months in which one of that type's meetings must be in person —
@@ -46,6 +46,9 @@ export function normalizePlan(plan) {
     if (keep.length) physical[t] = keep;
   }
   if (Object.keys(physical).length) out.physical = physical;
+  // The school's own "what counts as a meeting" rule (constants/meetingRules.js).
+  // One saved in an older shape is dropped (the server ignores it, and refuses to save it again).
+  if (plan.rules?.count_by) out.rules = plan.rules;
   return Object.keys(out).length ? out : null;
 }
 

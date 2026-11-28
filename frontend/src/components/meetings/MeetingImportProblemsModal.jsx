@@ -374,11 +374,10 @@ export default function MeetingImportProblemsModal({ mode, durationPriority, adv
     !excludedRows.has(r.row_index) && r.problems.some(p => p.type === "school_not_found") && !isResolved("school_not_found", r.row_index)
   );
 
-  // "רישום ללא זיהוי, בפעולה מרוכזת" — for every currently-unresolved school_not_found row,
-  // auto-creates one minimal (name+symbol only, no form) historical school stub per UNIQUE
-  // symbol (rows sharing a symbol get the same stub, not duplicates), pre-marked as soft-
-  // deleted server-side — so it never clutters the org's active roster, but its meetings still
-  // show up in meeting-history screens (see backend fix). Resolves every matching row at once.
+  // "קח את בתי הספר מהמאגר" — every unresolved school_not_found row is matched by its symbol to
+  // the national school directory (the org's directory copy: off the client list, its meetings on
+  // its own card, open to everyone). A symbol the directory doesn't know stays a problem — pick a
+  // school for that row or skip it. Nothing "historical" is created.
   async function handleBulkCreateHistorical() {
     if (!unresolvedSchoolNotFoundRows.length) return;
     const bySymbol = new Map();
@@ -390,8 +389,10 @@ export default function MeetingImportProblemsModal({ mode, durationPriority, adv
     setBulkHistoricalError(null);
     try {
       const payload = { schools: [...bySymbol.entries()].map(([symbol, name]) => ({ symbol, name })) };
-      const res = await axios.post("/schools/meetings/import/historical-schools", payload);
+      // One directory adopt per new school — a long list takes longer than the default timeout.
+      const res = await axios.post("/schools/meetings/import/historical-schools", payload, { timeout: 180000 });
       const created = res.data.created || {};
+      const missing = res.data.not_in_directory || [];
       for (const r of unresolvedSchoolNotFoundRows) {
         const symbol = (r.data.school_symbol || "").trim();
         const schoolId = created[symbol];
@@ -400,7 +401,10 @@ export default function MeetingImportProblemsModal({ mode, durationPriority, adv
           markResolved("school_not_found", r.row_index);
         }
       }
-      if (res.data.errors?.length) setBulkHistoricalError(`חלק מהרישום נכשל: ${res.data.errors.join(", ")}`);
+      const notes = [];
+      if (missing.length) notes.push(`${missing.length === 1 ? "הסמל" : "הסמלים"} ${missing.join(", ")} לא ${missing.length === 1 ? "נמצא" : "נמצאו"} במאגר בתי הספר — יש לבחור את בית הספר הנכון בשורה או לדלג עליה.`);
+      if (res.data.errors?.length) notes.push(`חלק מהפעולה נכשל: ${res.data.errors.join(", ")}`);
+      if (notes.length) setBulkHistoricalError(notes.join(" "));
     } catch (e) {
       setBulkHistoricalError(e?.response?.data?.detail ? String(e.response.data.detail) : "הפעולה נכשלה — נסה שוב");
     } finally {
@@ -766,12 +770,12 @@ export default function MeetingImportProblemsModal({ mode, durationPriority, adv
           {unresolvedSchoolNotFoundRows.length > 0 && (
             <div className="border border-amber-200 bg-amber-50/60 rounded-xl p-3 space-y-2">
               <p className="text-xs text-amber-800">
-                {unresolvedSchoolNotFoundRows.length} שורות עם בית ספר לא-מזוהה — אפשר לטפל בכולן בבת אחת:
+                {unresolvedSchoolNotFoundRows.length} שורות עם בית ספר שאינו ברשימת הלקוחות. אפשר למצוא את כולם במאגר בתי הספר לפי הסמל, והפגישות יירשמו בכרטיס שלהם (בלי להוסיף אותם לרשימת הלקוחות):
               </p>
               <div className="flex items-center gap-2 flex-wrap">
                 <button type="button" onClick={handleBulkCreateHistorical} disabled={bulkHistoricalBusy}
                   className="text-xs px-2.5 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50">
-                  {bulkHistoricalBusy ? "רושם..." : `רשום את כל בתי הספר הלא-מזוהים (${unresolvedSchoolNotFoundRows.length})`}
+                  {bulkHistoricalBusy ? "מחפש במאגר..." : `קח את בתי הספר מהמאגר (${unresolvedSchoolNotFoundRows.length})`}
                 </button>
                 <button type="button" onClick={handleBulkSkipSchoolNotFound}
                   className="text-xs px-2.5 py-1.5 rounded-lg font-medium border border-slate-300 text-slate-600 hover:bg-slate-50">

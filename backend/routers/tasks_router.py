@@ -28,6 +28,7 @@ import booking_requests
 import cancel_review_alerts
 import meeting_rounds
 import round_conflicts
+import round_requests
 import overdue_status_alerts
 import rich_html
 import booking_token_logic
@@ -1093,12 +1094,14 @@ def _stamp_round_plan(db, org_id: str, round_id: str | None, success_criteria: d
 
 def _require_inside_round(db, org_id: str, round_id: str | None, success_criteria: dict | None, advisor_exclusions: dict | None) -> None:
     """A task never asks beyond its round (dates, meeting type, division, "קובעים לעצמם") — 422
-    with what goes beyond it. A closed round takes no new tasks."""
+    with what goes beyond it. A closed round takes no new tasks. The round's own division choice per
+    school is filled in first, where the task says nothing about it."""
     if not round_id:
         return
     rows = db.table("meeting_rounds").select("*").eq("id", round_id).eq("org_id", org_id).execute().data or []
     if not rows:
         raise HTTPException(status_code=404, detail="הסבב לא נמצא")
+    round_conflicts.fit_stage_scopes(rows[0], success_criteria)
     problems = [{"kind": "closed", "message": "הסבב סגור"}] if rows[0].get("status") == "closed" else []
     problems += round_conflicts.task_problems(rows[0], success_criteria, advisor_exclusions)
     if problems:
@@ -3438,6 +3441,12 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                 meeting_overrides.get(school["id"]), field_days, field_exempt, field_visitors.get(school["id"]),
                 _effective_advisor_choices(school["id"], meeting_overrides, round_choices),
             )
+            if ranges_data and round_ctx and ((task.get("round_exceptions") or {}).get(school["id"]) or {}).get("follow_location"):
+                # The round moved this school's meeting to in person / remote after it was asked here.
+                ranges_data = [r for r in ranges_data if r["meeting_type"] == round_requests.expected_location(
+                    round_ctx["round"], school["id"], r.get("advisor_ids"))]
+                if not ranges_data:
+                    continue
             ranges_data = ranges_data or None
             if ranges_data is None:
                 # Defensive hardening (round 6) — POST /tasks/meetings/check + the resolution

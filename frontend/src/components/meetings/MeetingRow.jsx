@@ -18,29 +18,8 @@ import BlockedDateConfirmModal from "./BlockedDateConfirmModal";
 import RequestedUploadYearsModal from "./RequestedUploadYearsModal";
 import BookingRequestResolutionModal from "./BookingRequestResolutionModal";
 import { getAcademicYearForDate, isAcademicYearSeam, DEFAULT_ACADEMIC_YEAR } from "../../constants/academicYears";
-import { MEETING_STATUS_OPTIONS, MEETING_SERVICE_TYPE_OPTIONS, STATUS_MAP, getStatusDisplay, formatMeetingDate } from "./constants";
-
-function formatActualDuration(seconds) {
-  if (!seconds) return "0:00";
-  const total = Math.round(seconds);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  return `${m}:${String(s).padStart(2, "0")}`;
-}
-
-function sumOfflineSeconds(entries) {
-  let total = 0;
-  for (const e of (entries || [])) {
-    if (!e.start_time || !e.end_time) continue;
-    const [sh, sm] = e.start_time.split(":").map(Number);
-    const [eh, em] = e.end_time.split(":").map(Number);
-    const diff = (eh * 60 + em) - (sh * 60 + sm);
-    if (diff > 0) total += diff * 60;
-  }
-  return total;
-}
+import RowActionsMenu from "../RowActionsMenu";
+import { MEETING_STATUS_OPTIONS, MEETING_SERVICE_TYPE_OPTIONS, STATUS_MAP, getStatusDisplay, formatMeetingDate, formatActualDuration, sumOfflineSeconds } from "./constants";
 
 // Resolves the deduplicated list of advisor profiles that "belong" to a given meeting service
 // type, from the school's three per-service-type advisor lists (gefen_current = union of both).
@@ -230,65 +209,6 @@ function ScheduleTooltip({ children, anchorRef }) {
     <div role="tooltip"
       className="fixed z-[9999] bg-white border border-slate-200 rounded-lg shadow-lg p-4 text-[18px]"
       style={{ top: pos.top, right: pos.right, width: "max-content", maxWidth: 640, minWidth: 320 }}>
-      {children}
-    </div>,
-    document.body,
-  );
-}
-
-// Same reasoning as ScheduleTooltip/DatePickerPopover above: a plain `position: absolute`
-// dropdown gets silently clipped by the table's scroll container (`overflow-auto` in
-// MeetingsTable.jsx), so this renders into <body> via a portal with `position: fixed`,
-// positioned from the anchor button's bounding rect.
-function ActionsMenu({ anchorRef, onClose, children }) {
-  const [pos, setPos] = useState(null);
-  const menuRef = useRef(null);
-
-  useLayoutEffect(() => {
-    if (!anchorRef?.current) { setPos(null); return; }
-    const rect = anchorRef.current.getBoundingClientRect();
-    setPos({ top: rect.bottom + 4, right: window.innerWidth - rect.right });
-  }, [anchorRef]);
-
-  // The menu is anchored to the button's right edge and grows leftward (its `min-w-[200px]`
-  // has no explicit right-side counterpart). When the button sits near the left edge of the
-  // screen (e.g. the trailing "..." column in a wide table), that growth pushes the menu's
-  // left edge off-screen and it renders partly clipped/hidden. Once the real width is known,
-  // pull the menu back in so its left edge never crosses a small margin from the viewport edge.
-  // Shifts at most ONCE, by the measured overflow: a fixed box positioned by `right` alone
-  // shrink-wraps to the space left of it, so its width changes as `right` moves — re-deriving
-  // the position from that width on every render fed back into itself ("Maximum update depth
-  // exceeded") once the items were wider than min-w. `w-max` below also pins the width.
-  const clampedRef = useRef(false);
-  useLayoutEffect(() => {
-    if (!pos || !menuRef.current || clampedRef.current) return;
-    const margin = 8;
-    const overflow = margin - menuRef.current.getBoundingClientRect().left;
-    if (overflow > 1) {
-      clampedRef.current = true;
-      setPos(p => ({ ...p, right: p.right - overflow }));
-    }
-  }, [pos]);
-
-  useEffect(() => {
-    function h(e) {
-      if (!menuRef.current?.contains(e.target) && !anchorRef?.current?.contains(e.target)) onClose();
-    }
-    document.addEventListener("mousedown", h);
-    return () => document.removeEventListener("mousedown", h);
-  }, [onClose, anchorRef]);
-
-  useEffect(() => {
-    const hide = () => onClose();
-    window.addEventListener("scroll", hide, { capture: true, passive: true });
-    return () => window.removeEventListener("scroll", hide, { capture: true });
-  }, [onClose]);
-
-  if (!pos) return null;
-  return createPortal(
-    <div ref={menuRef} dir="rtl"
-      className="fixed z-[9999] bg-white border border-slate-200 rounded-xl shadow-lg py-1 min-w-[200px] w-max"
-      style={{ top: pos.top, right: pos.right }}>
       {children}
     </div>,
     document.body,
@@ -1211,7 +1131,7 @@ function MeetingRowImpl({
                 </svg>
               </button>
               {showActionsMenu && (
-                <ActionsMenu anchorRef={actionsMenuRef} onClose={() => setShowActionsMenu(false)}>
+                <RowActionsMenu anchorRef={actionsMenuRef} onClose={() => setShowActionsMenu(false)}>
                   {onRequestActivity && meeting.id && meeting.school_id && (
                     <button type="button"
                       onMouseDown={e => e.preventDefault()}
@@ -1243,7 +1163,7 @@ function MeetingRowImpl({
                       מחק
                     </button>
                   )}
-                </ActionsMenu>
+                </RowActionsMenu>
               )}
             </div>
           </td>

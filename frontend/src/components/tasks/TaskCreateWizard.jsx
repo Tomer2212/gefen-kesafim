@@ -236,6 +236,7 @@ function roundMeetingGroup(roundContext) {
       meeting_service_type: req.meeting_service_type || "",
       gefen_current_split: req.gefen_current_split || null,
       stage_scope: req.stage_scope || null,
+      stage_scope_by_school: req.stage_scope_by_school || null,
       meeting_type: physical ? "physical" : "remote",
       // Physical meetings of a round are offered on each advisor's field days (RoundFieldDays).
       use_field_days: !!physical,
@@ -422,9 +423,12 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
       }
       const t = c.meeting_service_type;
       if (t && roundType !== BY_SERVICE && (t === BY_SERVICE || partsOf(t).some(p => !partsOf(roundType).includes(p)))) out.add("סוג הפגישה אינו נכלל בסבב");
-      const scope = round.requirement?.stage_scope;
-      if (["tichon", "chativa"].includes(scope) && t !== "current"
-        && [c.stage_scope, ...Object.values(c.stage_scope_by_school || {})].some(s => s && s !== scope)) out.add("החטיבה שנבחרה אינה נכללת בסבב");
+      const roundScope = round.requirement?.stage_scope;
+      const roundBy = round.requirement?.stage_scope_by_school || {};
+      const own = c.stage_scope_by_school || {};
+      const beyond = (r, mine) => ["tichon", "chativa"].includes(r) && mine && mine !== r;
+      if (t !== "current" && (beyond(roundScope, c.stage_scope)
+        || Object.keys(own).some(sid => beyond(roundBy[sid] || roundScope, own[sid])))) out.add("החטיבה שנבחרה אינה נכללת בסבב");
     }
     if (advisorExclusions !== undefined && !syncRoundExclusions) {
       const has = (id, t) => (advisorExclusions[id] || []).includes("all") || (advisorExclusions[id] || []).includes(t);

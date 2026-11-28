@@ -336,6 +336,12 @@ def entries_after_manual_change(rnd: dict, school_ids: list[str], rebuilt: bool)
     return out or None
 
 
+def manual_entries(criteria: dict | None, schools: list[dict], year_map: dict) -> dict:
+    """auto_removed entries of schools a manager added although they don't answer the filter: they
+    stay in the round until another detail of theirs stops answering it (e.g. no longer a client)."""
+    return {s["id"]: {"state": "kept", "reasons": mismatch_reasons(criteria, s, year_map.get(s["id"])) or []} for s in schools}
+
+
 def kept_ids(rnd: dict) -> set[str]:
     return {sid for sid, e in (rnd.get("auto_removed") or {}).items() if e.get("state") == "kept"}
 

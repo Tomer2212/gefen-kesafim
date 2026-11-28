@@ -5,7 +5,7 @@ import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { useTasks } from "../../context/TasksContext";
 import TaskCreateWizard from "../tasks/TaskCreateWizard";
 import RoundFieldDays from "./RoundFieldDays";
-import RoundCreateModal from "./RoundCreateModal";
+import RoundSetupScreen from "./RoundSetupScreen";
 import RoundConflictsModal, { EXCEPTION_KIND_LABELS, useRoundSave } from "./RoundConflictsModal";
 import { RoundMembershipList, membershipReasons } from "./RoundMembershipAlerts";
 import PartExclusionsModal, { partExclusionsSavedNotice } from "./PartExclusionsModal";
@@ -64,7 +64,7 @@ function ConfirmDialog({ title, children, actions, onClose }) {
 // missing when a meeting shows under "ללא יועץ בכרטיס" (meeting_rounds._ADVISOR_LISTS).
 const NO_ADVISOR_LISTS = { gefen: ["גפן"], current: ["שוטף"], district: ["מחוז"], takuma: ["גפן"], gefen_current: ["גפן", "שוטף"] };
 
-export default function RoundDashboard({ roundId, onBack, onChanged }) {
+export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = null }) {
   const { openTask } = useTasks();
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState(false);
@@ -338,13 +338,23 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
   // A round "לפי תוכנית": take these schools' numbers from their cards again (the card changed).
   async function refreshPlan(schoolIds) {
     setBusy(true);
+    await roundSave(
+      resolutions => axios.post(`/rounds/${roundId}/plan-refresh`, { school_ids: schoolIds, conflict_resolutions: resolutions }),
+      () => { load(); onChanged?.(); setNotice(`המספרים עודכנו מהכרטיס עבור ${schoolIds.length} בתי ספר.`); },
+      () => setNotice("העדכון מהכרטיס נכשל — נסו שוב."),
+    );
+    setBusy(false);
+  }
+
+  // The manager may always count a meeting the round's rule leaves out (nobody is asked to).
+  async function decideMeeting(meetingId, counts) {
+    setBusy(true);
     try {
-      await axios.post(`/rounds/${roundId}/plan-refresh`, { school_ids: schoolIds });
+      await axios.post(`/rounds/${roundId}/meeting-decision`, { meeting_id: meetingId, counts });
       load();
       onChanged?.();
-      setNotice(`המספרים עודכנו מהכרטיס עבור ${schoolIds.length} בתי ספר.`);
     } catch {
-      setNotice("העדכון מהכרטיס נכשל — נסו שוב.");
+      setNotice("שמירת ההחלטה נכשלה — נסו שוב.");
     } finally {
       setBusy(false);
     }
@@ -504,8 +514,8 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
       )}
       {taskConflicts.conflicts.length > 0 && (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800">
-          <span><b>בעיות: {taskConflicts.conflicts.length}</b> — במשימות של הסבב יש בתי ספר או פגישות שהסבב כבר לא כולל. עד שתחליטו, לא נשלחות עליהם תזכורות והקישורים שלהם חסומים.</span>
-          <button type="button" onClick={() => setConflictsOpen(true)} className="text-xs px-3 py-1.5 rounded-lg bg-red-600 text-white hover:bg-red-700">הצג והחלט</button>
+          <span><b>בעיות: {taskConflicts.conflicts.length}</b> — במשימות של הסבב יש בתי ספר או פגישות שהסבב כבר לא כולל. עד שתאשרו, לא נשלחות עליהם תזכורות והקישורים שלהם חסומים.</span>
+          <button type="button" onClick={() => setConflictsOpen(true)} className="text-xs px-3 py-1.5 rounded-lg bg-red-600 text-white hover:bg-red-700">להציג</button>
         </div>
       )}
       {taskConflicts.exceptions.length > 0 && (
@@ -528,7 +538,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
 
       {planChanged.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-          <span>תוכנית הפגישות בכרטיס השתנתה אחרי יצירת הסבב ב-{planChanged.length} בתי ספר ({planChanged.slice(0, 5).map(s => s.school_name).join(", ")}{planChanged.length > 5 ? "…" : ""}). הסבב עדיין סופר לפי המספרים הקודמים.</span>
+          <span>תוכנית העבודה בכרטיס השתנתה אחרי יצירת הסבב ב-{planChanged.length} בתי ספר ({planChanged.slice(0, 5).map(s => s.school_name).join(", ")}{planChanged.length > 5 ? "…" : ""}). הסבב עדיין סופר לפי המספרים הקודמים.</span>
           <button type="button" disabled={busy} onClick={() => refreshPlan(planChanged.map(s => s.school_id))}
             className="text-xs px-2.5 py-1 rounded-md border border-amber-400 bg-white hover:bg-amber-100 disabled:opacity-50">עדכן את כולם מהכרטיס</button>
         </div>
@@ -846,7 +856,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
                           {p.required} בסבב
                           {p.carried > 0 && (p.offer
                             ? <span className="text-amber-700"> · כולל {p.carried} שלא התקיימו</span>
-                            : <span className="text-slate-500"> · {p.carried} שלא התקיימו נדחו לסבב הבא</span>)}
+                            : <span className="text-slate-500"> · {p.carried} חסרות מלפני הסבב, לא נכללו</span>)}
                         </>}
                         {p.changed && (
                           <button type="button" disabled={busy} onClick={() => refreshPlan([s.school_id])}
@@ -862,6 +872,12 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
                         <span className="text-slate-400"> ({m.via_link ? "לינק" : "צוות"})</span>
                       </span>
                     )) : "—"}
+                    {(s.uncounted_meetings || []).map(m => (
+                      <span key={m.id} className="block text-slate-500">
+                        <bdi>{formatDateDMY(m.date)}</bdi>: {m.decided ? "החלטתם לא לספור" : "פגישה קצרה, לא נספרה"}{m.actual > 0 ? ` (${m.actual} דק׳)` : m.planned ? ` (${m.planned} דק׳)` : ""}{" "}
+                        <button type="button" disabled={busy} onClick={() => decideMeeting(m.id, true)} className="text-blue-700 hover:underline disabled:opacity-50">לספור בכל זאת</button>
+                      </span>
+                    ))}
                   </td>
                   <td className="px-3 py-2 text-xs">{s.advisor_ids.map(id => names[id]).filter(Boolean).join(", ") || <span className="text-red-600">אין</span>}</td>
                   <td className="px-3 py-2 text-xs">
@@ -957,13 +973,13 @@ export default function RoundDashboard({ roundId, onBack, onChanged }) {
       {conflictsModal}
       {conflictsOpen && (
         <RoundConflictsModal conflicts={taskConflicts.conflicts} busy={conflictsSaving} error={conflictsError}
-          intro="הדברים הבאים נמצאים במשימות של הסבב, אבל הסבב לא כולל אותם. בחרו מה לעשות עם כל אחד."
-          saveLabel="שמור החלטות" backLabel="סגור בלי לשמור" onSave={resolveConflicts} onClose={() => setConflictsOpen(false)} />
+          intro="המשימות של הסבב ביקשו את הדברים הבאים, והסבב לא כולל אותם. באישור הם יוסרו מהמשימות."
+          saveLabel="לאשר ולהסיר" backLabel="סגירה בלי לשנות" onSave={resolveConflicts} onClose={() => setConflictsOpen(false)} />
       )}
 
       {editing && (
-        <RoundCreateModal
-          round={rnd}
+        <RoundSetupScreen
+          round={rnd} guardRef={guardRef}
           onClose={() => setEditing(false)}
           onCreated={() => { setEditing(false); load(); onChanged?.(); }}
         />

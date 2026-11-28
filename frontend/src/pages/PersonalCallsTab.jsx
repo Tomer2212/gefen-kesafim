@@ -111,6 +111,7 @@ export default function PersonalCallsTab({ userId }) {
     exportCallsToExcel(exportedCalls, {
       fileName: `שיחות_${shortDate(loadedRange.from)}-${shortDate(loadedRange.to)}.xlsx`,
       sheetName: "השיחות שלי",
+      includeMeeting: true,
     });
   }
 
@@ -180,7 +181,7 @@ export default function PersonalCallsTab({ userId }) {
           <p className="text-slate-400 text-sm mb-4">נסה לשנות את טווח התאריכים או הסינון</p>
         </div>
       ) : (
-        <CallsTable calls={displayedCalls} hideAdvisorColumn canManage={false} canLink onLinked={handleLinked} view={tableView} />
+        <CallsTable calls={displayedCalls} hideAdvisorColumn showMeetingColumn canManage={false} canLink onLinked={handleLinked} view={tableView} />
       )}
     </div>
   );

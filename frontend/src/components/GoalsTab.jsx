@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import GoalAutomationsModal from "./GoalAutomationsModal";
 import { logAccountDivision } from "../constants/gefenAccounts";
@@ -14,7 +14,7 @@ function fmtPct(v, decimals = 2) {
   return (Number(v) * 100).toFixed(decimals) + "%";
 }
 
-export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academicYear, logs, canEditAutomations = false }) {
+export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academicYear, logs, logsLoading = false, canEditAutomations = false }) {
   // An archive tab (account removed for this year, still holding its checks) is view-only.
   const readOnly = accounts.length >= 2 && !!accounts.find(a => a.division_type === activeSubTab)?.archived;
   // accounts = the school's Gefen accounts (one tab each); activeSubTab = the active one's division_type.
@@ -49,7 +49,14 @@ export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academ
   // silently diverged from what every other screen assumes for a school with no real
   // check/budget history yet, which made the dashboard's goal columns unable to find a
   // status saved from this tab for such schools.
-  const [selectedBudget, setSelectedBudget] = useState("גפן");
+  // chosenBudget = the user's pick from the budget pills; selectedBudget is derived from it
+  // synchronously, so the first request already goes to a budget the checks actually have.
+  // A state default + correcting effect sent a "גפן" request first, and when its response
+  // arrived last it overwrote the real budget's goals (a school whose only budget is פל"ג
+  // showed "גפן" toggles next to פל"ג percentages).
+  const [chosenBudget, setSelectedBudget] = useState("גפן");
+  const selectedBudget = budgets.includes(chosenBudget) ? chosenBudget : (budgets[0] || "גפן");
+  const loadSeqRef = useRef(0);
   const [goals, setGoals] = useState([]);
   const [importantDates, setImportantDates] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -68,28 +75,25 @@ export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academ
     return null;
   }, [filteredLogs, selectedBudget]);
 
-  useEffect(() => {
-    if (budgets.length > 0 && !budgets.includes(selectedBudget)) {
-      setSelectedBudget(budgets[0]);
-    } else if (budgets.length === 0 && selectedBudget !== "גפן") {
-      setSelectedBudget("גפן");
-    }
-  }, [budgets, selectedBudget]);
-
   const loadGoals = useCallback(({ withSpinner = true } = {}) => {
-    if (!division || !academicYear) { setGoals([]); setImportantDates([]); return Promise.resolve(); }
+    const seq = ++loadSeqRef.current;
+    // The budget comes from the logs: until they're loaded (a deep link straight to this tab,
+    // or the previous year's logs right after switching year) it isn't known yet.
+    if (logsLoading) return Promise.resolve();
+    if (!division || !academicYear) { setGoals([]); setImportantDates([]); setLoading(false); return Promise.resolve(); }
     if (withSpinner) setLoading(true);
     setError("");
     return axios.get(`/schools/${schoolId}/goals`, {
       params: { division_type: division, budget_name: selectedBudget, academic_year: academicYear },
     })
       .then(r => {
+        if (seq !== loadSeqRef.current) return; // a newer request (other budget/year/division) owns the screen
         setGoals(r.data?.goals || []);
         setImportantDates(r.data?.important_dates || []);
       })
-      .catch(() => setError("שגיאה בטעינת היעדים"))
-      .finally(() => { if (withSpinner) setLoading(false); });
-  }, [schoolId, division, academicYear, selectedBudget]);
+      .catch(() => { if (seq === loadSeqRef.current) setError("שגיאה בטעינת היעדים"); })
+      .finally(() => { if (seq === loadSeqRef.current) setLoading(false); });
+  }, [schoolId, division, academicYear, selectedBudget, logsLoading]);
 
   useEffect(() => { loadGoals(); }, [loadGoals]);
 
@@ -157,7 +161,7 @@ export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academ
 
       {error && <p role="alert" className="text-sm text-red-600 mb-3">{error}</p>}
 
-      {loading ? (
+      {loading || logsLoading ? (
         <div role="status" aria-label="טוען יעדים" className="flex justify-center py-10">
           <div aria-hidden="true" className="spinner w-7 h-7" />
         </div>

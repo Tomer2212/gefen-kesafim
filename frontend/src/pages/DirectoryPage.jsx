@@ -89,20 +89,16 @@ function DirectoryPreviewModal({ item, onClose }) {
           </p>
         )}
         {error && <p role="alert" className="text-sm text-red-600 mb-3">{error}</p>}
-        {item.tag === "recycle" ? (
-          <p className="text-sm text-slate-600">בית הספר נמצא בסל המחזור של הארגון. אפשר לשחזר אותו מניהול → בתי ספר.</p>
-        ) : (
-          <div className="flex gap-2 justify-end">
-            <button type="button" disabled={busy} onClick={() => openCard("meetings")}
-              className="px-4 py-2 rounded-lg border border-slate-300 text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-50">
-              פגישות
-            </button>
-            <button type="button" disabled={busy} onClick={() => openCard(null)}
-              className="px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-50">
-              {busy ? "פותח…" : "פתח כרטיס"}
-            </button>
-          </div>
-        )}
+        <div className="flex gap-2 justify-end">
+          <button type="button" disabled={busy} onClick={() => openCard("meetings")}
+            className="px-4 py-2 rounded-lg border border-slate-300 text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+            פגישות
+          </button>
+          <button type="button" disabled={busy} onClick={() => openCard(null)}
+            className="px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-50">
+            {busy ? "פותח…" : "פתח כרטיס"}
+          </button>
+        </div>
       </div>
     </div>
   );

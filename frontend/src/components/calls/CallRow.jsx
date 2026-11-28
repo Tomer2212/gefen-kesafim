@@ -1,9 +1,11 @@
-import { memo, useState } from "react";
+import { memo, useCallback, useId, useRef, useState } from "react";
 import axios from "axios";
 import { Link } from "react-router-dom";
 import { useCallNoteWindows } from "../../context/CallNoteWindowsContext";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { SchoolPickerModal } from "../meetings/SchoolPickerCell";
+import RowActionsMenu from "../RowActionsMenu";
+import LinkedMeetingTooltip from "./LinkedMeetingTooltip";
 
 export const STATUS_LABELS = {
   ANSWER: { label: "נענתה", dot: "#22c55e" },
@@ -118,6 +120,27 @@ function buildWindowTitle(call, advisorLabel) {
   return parts.join(" - ");
 }
 
+// "שיוך לפגישה" (personal area): "כן" opens the meeting the call counts in on hover / focus.
+function LinkedMeetingCell({ meeting }) {
+  const anchorRef = useRef(null);
+  const [open, setOpen] = useState(false);
+  const tooltipId = useId();
+  if (!meeting) return <td className="py-2.5 px-2 text-sm text-slate-400 whitespace-nowrap">לא</td>;
+  return (
+    <td className="py-2.5 px-2 text-sm whitespace-nowrap">
+      <button ref={anchorRef} type="button"
+        onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}
+        onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}
+        onKeyDown={e => { if (e.key === "Escape") setOpen(false); }}
+        aria-describedby={open ? tooltipId : undefined}
+        className="text-blue-700 font-medium underline decoration-dotted underline-offset-2 hover:text-blue-900 cursor-default">
+        כן
+      </button>
+      {open && <LinkedMeetingTooltip meeting={meeting} anchorRef={anchorRef} id={tooltipId} />}
+    </td>
+  );
+}
+
 function AlreadyCountedModal({ note, onClose }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   return (
@@ -134,11 +157,14 @@ function AlreadyCountedModal({ note, onClose }) {
   );
 }
 
+// showMeetingColumn: "שיוך לפגישה" (personal area only — call.linked_meeting from /my-calls).
 // canLink: offer "שייך שיחה" (defaults to canManage). With canLink but not canManage the menu
 // has only that action — the personal area, where every call is the user's own.
-function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, canManage = true, canLink = canManage, schoolId, cardNoun = "בית הספר", onLinked }) {
+function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, showMeetingColumn, canManage = true, canLink = canManage, schoolId, cardNoun = "בית הספר", onLinked }) {
   const { openCallNote } = useCallNoteWindows();
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuAnchorRef = useRef(null);
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [linkModalOpen, setLinkModalOpen] = useState(false);
   const [linkSchools, setLinkSchools] = useState(null);
@@ -273,6 +299,7 @@ function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, canM
             : (call.school_name || "—")}
         </td>
       )}
+      {showMeetingColumn && <LinkedMeetingCell meeting={call.linked_meeting} />}
       <td className="py-2.5 px-2 text-center">
         {call.ai_summary ? (
           <button type="button"
@@ -295,17 +322,16 @@ function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, canM
           <span className="text-slate-300 text-xs">—</span>
         )}
       </td>
-      <td className="py-2.5 px-2 text-center relative">
+      <td className="py-2.5 px-2 text-center">
         {(canManage || canLinkHere) && (
-        <button type="button" onClick={() => setMenuOpen(v => !v)} aria-label="פעולות נוספות"
+        <button ref={menuAnchorRef} type="button" onClick={() => setMenuOpen(v => !v)} aria-label="פעולות נוספות"
+          aria-haspopup="menu" aria-expanded={menuOpen}
           className="text-slate-400 hover:text-slate-700 transition-colors text-base leading-none px-1.5">
           ⋮
         </button>
         )}
         {menuOpen && (
-          <>
-            <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
-            <div className="absolute left-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-xl shadow-lg py-1 min-w-[160px]" dir="rtl">
+            <RowActionsMenu anchorRef={menuAnchorRef} onClose={closeMenu} className="min-w-[160px]">
               {canLinkHere && (
                 <button type="button"
                   onClick={async () => {
@@ -331,8 +357,7 @@ function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, canM
                   {schoolId ? `הסר שיחה מכרטיס ${cardNoun}` : "מחק נתוני שיחה"}
                 </button>
               )}
-            </div>
-          </>
+            </RowActionsMenu>
         )}
       </td>
       </tr>

@@ -90,8 +90,7 @@ function useDirectoryResults(query, active) {
 async function resolveDirectoryChoice(choice) {
   const schoolId = choice.schoolId || await adoptDirectorySchool(choice.directoryId);
   const res = await axios.get("/schools/", { params: { ids: schoolId } });
-  // A copy in the recycle bin isn't returned by /schools/ — keep its real status, not "directory".
-  return (res.data || [])[0] || { id: schoolId, name: choice.name, symbol: choice.symbol, city: choice.city, status: choice.tag === "recycle" ? "pending_deletion" : "directory" };
+  return (res.data || [])[0] || { id: schoolId, name: choice.name, symbol: choice.symbol, city: choice.city, status: "directory" };
 }
 
 // One tab per client type: "בתי ספר" (the org's client schools, plus — once 2+ characters are
@@ -237,9 +236,7 @@ export function SchoolResultsList({ schools, query, setQuery, pendingId, setPend
                 <span className="text-sm text-slate-700">{schoolLabel(o)}</span>
                 {o.tag === "client"
                   ? <span className={`${badgeCls} text-emerald-700 bg-emerald-50 border-emerald-200`}>{addMode ? "כבר לקוח" : "לקוח"}</span>
-                  : o.tag === "recycle"
-                    ? <span className={`${badgeCls} text-slate-600 bg-slate-100 border-slate-200`}>בסל המחזור</span>
-                    : <span className={`${badgeCls} text-slate-500 bg-slate-50 border-slate-200`}>מהמאגר</span>}
+                  : <span className={`${badgeCls} text-slate-500 bg-slate-50 border-slate-200`}>מהמאגר</span>}
                 {(o.met || o.tag === "met") && <span className={`${badgeCls} text-blue-700 bg-blue-50 border-blue-200`}>היו פגישות</span>}
               </label>
             ))}

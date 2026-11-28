@@ -4,8 +4,10 @@ import {
   ACADEMIC_MONTHS, MAX_PER_MONTH, MONTH_SHORT, PLAN_TYPE_LABELS, RHYTHMS,
   allocationGap, normalizePlan, spreadPlan, typeTotal,
 } from "../../constants/meetingPlan";
+import { EMPTY_RULE, cleanRule, firstMissing, ruleSummary } from "../../constants/meetingRules";
+import MeetingRulesEditor from "./MeetingRulesEditor";
 
-// "תוכנית פגישות" editor — per service type, how many meetings in each month of the academic
+// "תוכנית עבודה" editor — per service type, how many meetings in each month of the academic
 // year, with one-click rhythms and "לפי ההקצאה". Used by the school card, the admin edit modal,
 // AddSchoolPage and the admin table's bulk edit.
 // types = which service types to edit (e.g. ["gefen"] from one card column).
@@ -15,7 +17,7 @@ import {
 // list, plus which types were changed at all (a bulk edit applies only those).
 // 🏫 under a chosen month = one of that month's meetings must be in person (plan.physical) — it only
 // informs the rounds, which pre-mark in-person schools for the manager to confirm; nothing is booked.
-export default function MeetingPlanModal({ types, plan, allocations = {}, title, academicYear, bulk = false, saving = false, error = "", onSave, onClose }) {
+export default function MeetingPlanModal({ types, plan, allocations = {}, title, academicYear, bulk = false, saving = false, error = "", saveLabel = "שמור", onSave, onClose }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [draft, setDraft] = useState(() => {
     const out = {};
@@ -29,6 +31,12 @@ export default function MeetingPlanModal({ types, plan, allocations = {}, title,
   });
   const [fromAllocation, setFromAllocation] = useState(() => new Set());
   const [touched, setTouched] = useState(() => new Set());
+  // null = follows the org's rule. One rule per school, for all its service types.
+  const [rules, setRules] = useState(plan?.rules?.count_by ? plan.rules : null);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [ruleMissing, setRuleMissing] = useState(null);
+
+  function changeRules(next) { touch("rules"); setRuleMissing(null); setRules(next); }
 
   function touch(type) { setTouched(s => new Set(s).add(type)); }
   function setMonths(type, months) {
@@ -50,12 +58,15 @@ export default function MeetingPlanModal({ types, plan, allocations = {}, title,
   }
 
   function save() {
+    const missing = rules && touched.has("rules") ? firstMissing(rules) : null;
+    if (missing) { setRuleMissing(missing); setRulesOpen(true); return; }
     // Types not edited here keep their months; edited ones are replaced.
     const merged = { ...(plan || {}), physical: { ...(plan?.physical || {}) } };
     for (const t of types) {
       merged[t] = fromAllocation.has(t) ? {} : draft[t];
       merged.physical[t] = fromAllocation.has(t) ? [] : [...physical[t]];
     }
+    merged.rules = rules && touched.has("rules") ? cleanRule(rules) : rules;
     onSave(normalizePlan(merged), [...fromAllocation], [...new Set([...touched, ...fromAllocation])]);
   }
 
@@ -64,13 +75,13 @@ export default function MeetingPlanModal({ types, plan, allocations = {}, title,
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="meeting-plan-title" onKeyDown={handleKeyDown}
         className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl flex flex-col max-h-[90vh]">
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100">
-          <h2 id="meeting-plan-title" className="font-bold text-slate-800">{title || "תוכנית פגישות"}{academicYear ? ` — ${academicYear}` : ""}</h2>
+          <h2 id="meeting-plan-title" className="font-bold text-slate-800">{title || "תוכנית עבודה"}{academicYear ? ` — ${academicYear}` : ""}</h2>
           <button type="button" onClick={onClose} aria-label="סגור" className="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>
         </div>
 
         <div className="px-6 py-4 space-y-5 text-sm overflow-y-auto">
           <p className="text-slate-600">
-            כמה פגישות בית הספר צריך בכל חודש. סבב פגישות סופר לפי התוכנית הזו: פגישה שלא התקיימה בחודש שלה לא הולכת לאיבוד, היא תופיע כחסרה בסבב הבא.
+            כמה פגישות בית הספר צריך בכל חודש. כשיוצרים סבב פגישות לפי תוכנית העבודה, המערכת מבקשת מבית הספר לקבוע את הפגישות שמסומנות כאן.
           </p>
           {bulk && (
             <p className="text-slate-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
@@ -167,6 +178,30 @@ export default function MeetingPlanModal({ types, plan, allocations = {}, title,
               </fieldset>
             );
           })}
+          <div className="border border-slate-200 rounded-xl">
+            <button type="button" aria-expanded={rulesOpen} aria-controls="plan-rules" onClick={() => setRulesOpen(o => !o)}
+              className="w-full flex items-center justify-between gap-2 px-3 py-2 text-right hover:bg-slate-50 rounded-xl">
+              <span><b className="text-slate-700">אילו פגישות המערכת סופרת לבית הספר הזה? </b>{bulk && !touched.has("rules") ? "ללא שינוי" : rules ? `נקבע אחרת: ${ruleSummary(rules)}` : "לפי מה שהארגון קבע"}</span>
+              <span aria-hidden="true">{rulesOpen ? "▴" : "▾"}</span>
+            </button>
+            {rulesOpen && (
+              <div id="plan-rules" className="border-t border-slate-200 p-3 flex flex-col gap-3">
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" aria-pressed={!rules && (!bulk || touched.has("rules"))} onClick={() => changeRules(null)}
+                    className={`text-xs px-3 py-1.5 rounded-lg border ${!rules && (!bulk || touched.has("rules")) ? "bg-blue-600 border-blue-600 text-white" : "border-slate-300"}`}>לפי מה שהארגון קבע</button>
+                  <button type="button" aria-pressed={!!rules} onClick={() => !rules && changeRules({ ...EMPTY_RULE })}
+                    className={`text-xs px-3 py-1.5 rounded-lg border ${rules ? "bg-blue-600 border-blue-600 text-white" : "border-slate-300"}`}>לקבוע אחרת לבית הספר הזה</button>
+                </div>
+                {rules && (
+                  <>
+                    <p className="text-sm text-slate-600">הבחירה חלה על כל סוגי הפגישות של בית הספר.</p>
+                    {ruleMissing && <p role="alert" className="text-sm text-red-600">נשארה שאלה בלי תשובה — היא מסומנת באדום.</p>}
+                    <MeetingRulesEditor value={rules} onChange={changeRules} idPrefix="plan-rule" missing={ruleMissing} />
+                  </>
+                )}
+              </div>
+            )}
+          </div>
           {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
         </div>
 
@@ -174,7 +209,7 @@ export default function MeetingPlanModal({ types, plan, allocations = {}, title,
           <button type="button" onClick={onClose} className="text-sm px-4 py-2 rounded-xl font-medium text-slate-500 hover:bg-slate-50">ביטול</button>
           <button type="button" onClick={save} disabled={saving}
             className="text-sm px-4 py-2 rounded-xl font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40">
-            {saving ? "שומר..." : "שמור"}
+            {saving ? "שומר..." : saveLabel}
           </button>
         </div>
       </div>

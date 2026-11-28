@@ -1405,7 +1405,9 @@ def _find_existing_school_by_symbol(db, org_id: str, symbol: str | None) -> dict
     if not symbol:
         return None
     res = db.table("schools").select("id, name, status").eq("org_id", org_id).eq("symbol", symbol).execute()
-    return res.data[0] if res.data else None
+    # A live school wins over a recycle-bin one sharing the symbol.
+    rows = sorted(res.data or [], key=lambda r: r.get("status") == "pending_deletion")
+    return rows[0] if rows else None
 
 
 def _notify_school_created(db, user: dict, school_id: str, school_name: str) -> None:
@@ -1674,6 +1676,51 @@ def update_school(
     return row.data[0]
 
 
+def _cancel_future_calendar_events(db, org_id: str, school_id: str) -> None:
+    """Marks a recycle-bin school's future scheduled meetings cancelled in Outlook. Non-fatal."""
+    try:
+        today = datetime.now(timezone.utc).date().isoformat()
+        future = db.table("meetings").select("*").eq("school_id", school_id).gte("meeting_date", today).eq("status", "scheduled").execute()
+        for m in (future.data or []):
+            if m.get("calendar_sync"):
+                with graph_client.calendar_sync_lock(db, m["id"]) as acquired:
+                    if acquired:
+                        subject = _build_meeting_subject(db, school_id, m.get("participants"), m.get("primary_contact_key"), m.get("meeting_service_type"))
+                        subject = f"[{MEETING_STATUS_LABELS.get('cancelled', 'בוטלה')}] {subject}"
+                        sync_map = graph_client.sync_meeting_update(
+                            db, org_id, m, m["calendar_sync"], subject,
+                            show_as="free", clear_attendees=True,
+                        )
+                        graph_client.persist_calendar_sync(db, m["id"], sync_map)
+    except Exception as exc:
+        logger.warning("calendar cancel-sync failed for deleted school %s (non-fatal): %s", school_id, exc)
+
+
+def _soft_delete_school(db, school_id: str, org_id: str, actor_id: str, source: str | None,
+                       request_id: str | None = None) -> str:
+    """Deleting a client school. A school in the national directory goes back to it (status
+    'directory': every meeting and detail kept, reachable by everyone, "add to the client list"
+    brings it back); only a school the directory doesn't know goes to the recycle bin.
+    Returns the new status."""
+    rows = db.table("schools").select("symbol, client_type").eq("id", school_id).eq("org_id", org_id).execute().data or []
+    school = rows[0] if rows else {}
+    if (school.get("client_type") or "school") == "school" and school_directory.ensure_linked(
+        db, org_id, school_id, school.get("symbol"), actor_id,
+    ):
+        school_directory.return_to_directory(db, school_id, org_id, actor_id, source)
+        return "directory"
+    db.table("schools").update({
+        "status": "pending_deletion",
+        "deleted_at": datetime.now(timezone.utc).isoformat(),
+        "deleted_by": actor_id,
+    }).eq("id", school_id).eq("org_id", org_id).execute()
+    school_activity.log_school_activity(
+        db, school_id=school_id, org_id=org_id, actor_id=actor_id,
+        source=source, action="deleted", request_id=request_id,
+    )
+    return "pending_deletion"
+
+
 @router.delete("/{school_id}")
 def delete_school(
     school_id: str,
@@ -1687,38 +1734,18 @@ def delete_school(
         if not assigned.data:
             raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
     school_row = db.table("schools").select("name").eq("id", school_id).eq("org_id", user["org_id"]).execute()
-    school_name = school_row.data[0]["name"] if school_row.data else "בית ספר"
+    if not school_row.data:
+        raise HTTPException(status_code=404, detail="בית ספר לא נמצא")
+    school_name = school_row.data[0]["name"]
     from datetime import datetime, timezone
-    db.table("schools").update({
-        "status": "pending_deletion",
-        "deleted_at": datetime.now(timezone.utc).isoformat(),
-        "deleted_by": user["id"],
-    }).eq("id", school_id).eq("org_id", user["org_id"]).execute()
-    if school_row.data:
-        school_activity.log_school_activity(
-            db, school_id=school_id, org_id=user["org_id"], actor_id=user["id"],
-            source=None, action="deleted",
-        )
+    new_status = _soft_delete_school(db, school_id, user["org_id"], user["id"], None)
 
-    # Cancel the Outlook events for this school's future meetings — a deleted school's
-    # meetings shouldn't keep sitting on advisors' calendars. Restoring the school
-    # (recycle-bin flow) re-creates them; the meeting DB rows themselves are untouched.
-    try:
-        today = datetime.now(timezone.utc).date().isoformat()
-        future = db.table("meetings").select("*").eq("school_id", school_id).gte("meeting_date", today).eq("status", "scheduled").execute()
-        for m in (future.data or []):
-            if m.get("calendar_sync"):
-                with graph_client.calendar_sync_lock(db, m["id"]) as acquired:
-                    if acquired:
-                        subject = _build_meeting_subject(db, school_id, m.get("participants"), m.get("primary_contact_key"), m.get("meeting_service_type"))
-                        subject = f"[{MEETING_STATUS_LABELS.get('cancelled', 'בוטלה')}] {subject}"
-                        sync_map = graph_client.sync_meeting_update(
-                            db, user["org_id"], m, m["calendar_sync"], subject,
-                            show_as="free", clear_attendees=True,
-                        )
-                        graph_client.persist_calendar_sync(db, m["id"], sync_map)
-    except Exception as exc:
-        logger.warning("calendar cancel-sync failed for deleted school %s (non-fatal): %s", school_id, exc)
+    # Cancel the Outlook events for a recycle-bin school's future meetings — they shouldn't keep
+    # sitting on advisors' calendars. Restoring the school re-creates them; the meeting DB rows are
+    # untouched. A school returned to the directory stays fully usable (its meetings show and
+    # work there, and "add to the client list" recreates nothing), so its events are left alone.
+    if new_status == "pending_deletion":
+        _cancel_future_calendar_events(db, user["org_id"], school_id)
 
     try:
         owner_ids = [r["id"] for r in (db.table("profiles").select("id").eq("role", "owner").eq("org_id", user["org_id"]).execute().data or [])]
@@ -1726,7 +1753,11 @@ def delete_school(
             "recipient_id": oid,
             "type": "school_deleted",
             "data": {
-                "title": f'{user.get("full_name", "מנהל")} העביר את בית הספר {school_name} לסל המחזור',
+                "title": (
+                    f'{user.get("full_name", "מנהל")} הסיר את בית הספר {school_name} מרשימת הלקוחות (הוחזר למאגר בתי הספר)'
+                    if new_status == "directory"
+                    else f'{user.get("full_name", "מנהל")} העביר את בית הספר {school_name} לסל המחזור'
+                ),
                 "school_name": school_name,
                 "sender_name": user.get("full_name", ""),
             }
@@ -1734,7 +1765,7 @@ def delete_school(
         _create_notifications(db, notif_rows, pref_key="notify_school_deleted")
     except Exception as exc:
         logger.warning("school_deleted notification failed (non-fatal): %s", exc)
-    return {"ok": True}
+    return {"ok": True, "status": new_status}
 
 
 
@@ -2112,7 +2143,7 @@ def bulk_upsert_year_admin_data(
                     ok_items = [BulkYearAdminFieldItem(school_id=i.school_id, value=meeting_plan.normalize_plan(i.value))
                                 for i in ok_items]
                 except (TypeError, ValueError):
-                    raise HTTPException(status_code=400, detail="תוכנית פגישות לא תקינה")
+                    raise HTTPException(status_code=400, detail="תוכנית העבודה לא תקינה")
 
             tracked = body.field in school_activity.TRACKED_YEAR_FIELDS
             before_by_school: dict = {}
@@ -4392,23 +4423,15 @@ def review_update_request(
 
     # Phase 2: apply changes (school deletion may cascade-delete many rows → may timeout)
     school_deleted = False
+    school_status = None
     if body.status == "approved" and req.get("proposed_changes"):
         changes = dict(req["proposed_changes"])
         if changes.get("_action") == "delete_school":
             for del_attempt in range(2):
                 try:
                     db = get_admin_client()
-                    from datetime import datetime, timezone
-                    db.table("schools").update({
-                        "status": "pending_deletion",
-                        "deleted_at": datetime.now(timezone.utc).isoformat(),
-                        "deleted_by": user["id"],
-                    }).eq("id", req["school_id"]).execute()
+                    school_status = _soft_delete_school(db, req["school_id"], user["org_id"], user["id"], "update_request", req_id)
                     school_deleted = True
-                    school_activity.log_school_activity(
-                        db, school_id=req["school_id"], org_id=user["org_id"], actor_id=user["id"],
-                        source="update_request", action="deleted", request_id=req_id,
-                    )
                     break
                 except Exception as del_exc:
                     if del_attempt == 0:
@@ -4595,7 +4618,7 @@ def review_update_request(
         except Exception as exc:
             logger.warning("owner review notification failed (non-fatal): %s", exc)
 
-    return {"ok": True}
+    return {"ok": True, "school_status": school_status}
 
 
 @router.get("/notifications")
@@ -11087,58 +11110,51 @@ def get_calendar_sync_status(batch_id: str, user: Annotated[dict, Depends(get_cu
 
 @router.post("/meetings/import/historical-schools")
 def create_historical_schools_for_import(body: MeetingImportHistoricalSchoolsIn, user: Annotated[dict, Depends(get_current_user)]):
-    """Bulk-creates minimal 'historical' school stubs for the meetings-import 'school_not_found'
-    problem — used when an org wants to document past meetings with a school that's no longer
-    in their active roster, without going through the full quick-add-school form (which asks
-    for stage/city/authority/district/contacts that make no sense for a defunct relationship).
-
-    Each stub is created via the same insert create_school() uses, then immediately soft-deleted
-    (status='pending_deletion' + deleted_at, same fields delete_school() sets) — so it behaves
-    exactly like a school the org already deleted: absent from the active roster/dashboard, but
-    (per the list_all_meetings/list_my_meetings fix) its meetings still show up in meeting-history
-    screens, and an owner can always restore it into a real active school later via the existing
-    recycle-bin restore flow if the relationship resumes.
-
-    Deliberately skips create_school()'s notification/advisor-auto-assign side effects (a stub
-    being born pre-deleted has no "new school" story worth notifying owners about) and doesn't
-    require can_add_school/can_delete_schools permissions — manager+ (already required to reach
-    this endpoint) is sufficient for an import-only action.
-    """
+    """The meetings import's "take the unrecognized schools from the directory": each symbol
+    resolves to the org's existing school with that symbol, else to the org's copy of the
+    national directory entry (school_directory.adopt — an ordinary 'directory' school, open to
+    everyone, its meetings on its card). A symbol the directory doesn't know is returned in
+    `not_in_directory` and nothing is created — the row stays a problem (pick a school or skip).
+    No separate "historical" school is created any more (they used to be born in the recycle bin,
+    which locked them in the directory)."""
     _require_manager(user)
     db = get_admin_client()
-    now_iso = datetime.now(timezone.utc).isoformat()
     created: dict[str, str] = {}
+    not_in_directory: list[str] = []
     errors: list[str] = []
-    for item in body.schools:
-        symbol = (item.symbol or "").strip()
-        if not symbol:
-            continue
-        try:
-            # Never create a duplicate — if a school with this symbol already exists (active
-            # or already a historical/deleted stub, e.g. from a previous run of this same
-            # import), just reuse it instead of inserting a second row.
-            existing = _find_existing_school_by_symbol(db, user["org_id"], symbol)
-            if existing:
-                created[symbol] = existing["id"]
-                continue
-            payload = {
-                "org_id": user["org_id"],
-                "name": (item.name or "").strip() or symbol,
-                "symbol": symbol,
-                "meeting_coordinator": "secretary",
-                "secretary_name": "מתאם פגישות (רשומה היסטורית)",
-                "status": "pending_deletion",
-                "deleted_at": now_iso,
-                # Marks this as a stub born only to host imported past meetings — the recycle-bin
-                # UI groups these separately from schools the org actually chose to delete.
-                "created_via": "import_historical",
+    org_rows = db.table("organizations").select("directory_enabled").eq("id", user["org_id"]).execute().data or []
+    directory_on = bool(org_rows and org_rows[0].get("directory_enabled"))
+    symbols = list(dict.fromkeys((item.symbol or "").strip() for item in body.schools if (item.symbol or "").strip()))
+    # Two lookups for the whole list; only a school the org doesn't have yet costs an adopt.
+    existing_by_symbol: dict[str, dict] = {}
+    entries: dict[str, str] = {}
+    if symbols:
+        rows = (
+            db.table("schools").select("id, symbol, status").eq("org_id", user["org_id"])
+            .in_("symbol", symbols).neq("status", "deleted").execute().data or []
+        )
+        for r in sorted(rows, key=lambda r: r["status"] == "pending_deletion"):  # a live school wins
+            existing_by_symbol.setdefault(r["symbol"], r)
+        if directory_on:
+            entries = {
+                r["symbol"]: r["id"]
+                for r in db.table("school_directory").select("id, symbol").in_("symbol", symbols).execute().data or []
             }
-            row = db.table("schools").insert(payload).execute()
-            created[symbol] = row.data[0]["id"]
+    for symbol in symbols:
+        try:
+            existing = existing_by_symbol.get(symbol)
+            if existing and existing["status"] != "pending_deletion":
+                created[symbol] = existing["id"]
+            elif symbol in entries:
+                created[symbol] = school_directory.adopt(db, user["org_id"], entries[symbol], user["id"])["school_id"]
+            elif existing:
+                created[symbol] = existing["id"]  # a recycle-bin school the directory doesn't know
+            else:
+                not_in_directory.append(symbol)
         except Exception as exc:
             logger.warning("create_historical_schools_for_import failed for symbol %s: %s", symbol, exc)
             errors.append(f"סמל {symbol}: {str(exc)}")
-    return {"created": created, "errors": errors}
+    return {"created": created, "not_in_directory": not_in_directory, "errors": errors}
 
 
 _IMPORT_LABEL_FIELDS = {

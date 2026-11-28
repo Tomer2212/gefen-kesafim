@@ -342,7 +342,7 @@ export default function AddSchoolPage() {
     meeting_duration_gefen: null, meeting_duration_current: null, meeting_duration_district: null,
     meeting_plan: null,
   });
-  // "תוכנית פגישות" editor open for this service type, or null.
+  // "תוכנית עבודה" editor open for this service type, or null.
   const [planType, setPlanType] = useState(null);
   const [accessLinkedToAdvisors, setAccessLinked]   = useState(false);
   const [triedSave, setTriedSave]   = useState(false);
@@ -1160,14 +1160,14 @@ export default function AddSchoolPage() {
                               }} />
                           </div>
 
-                          <span className="text-sm text-slate-500 whitespace-nowrap flex-shrink-0 pt-[7px]">תוכנית פגישות:</span>
+                          <span className="text-sm text-slate-500 whitespace-nowrap flex-shrink-0 pt-[7px]">תוכנית עבודה:</span>
                           <div className="py-0.5 flex items-center gap-2 min-w-0">
                             <span className="text-sm text-slate-700 truncate" title={planTypeSummary(yearAdminForm.meeting_plan, key) || undefined}>
                               {planTypeSummary(yearAdminForm.meeting_plan, key) || "—"}
                             </span>
                             <button type="button" onClick={() => setPlanType(key)}
                               className="shrink-0 text-xs px-2.5 py-1 rounded-lg border border-slate-300 hover:bg-white"
-                              aria-label={`עריכת תוכנית פגישות ${label}`}>עריכה</button>
+                              aria-label={`עריכת תוכנית עבודה ${label}`}>עריכה</button>
                           </div>
 
                           <span className="text-sm text-slate-500 whitespace-nowrap flex-shrink-0 pt-[7px]">זמן לפגישה:</span>
@@ -1190,7 +1190,8 @@ export default function AddSchoolPage() {
                 types={[planType]}
                 plan={yearAdminForm.meeting_plan}
                 allocations={{ [planType]: yearAdminForm[`meeting_allocation_${planType}`] }}
-                title={`תוכנית פגישות — ${PLAN_TYPE_LABELS[planType]}`}
+                saveLabel="אישור"
+                title={`תוכנית עבודה — ${PLAN_TYPE_LABELS[planType]}`}
                 academicYear={DEFAULT_ACADEMIC_YEAR}
                 onSave={plan => { setYearAdminForm(p => ({ ...p, meeting_plan: plan })); setPlanType(null); }}
                 onClose={() => setPlanType(null)}

@@ -1081,7 +1081,75 @@ def list_my_calls(
         c for c in result["calls"]
         if c["advisor_id"] == user["id"] or user["id"] in (c.get("handler_ids") or [])
     ]
+    calls = _with_linked_meetings(user["org_id"], calls, result["calls"])
     return {"calls": calls, "calls_enabled": True}
+
+
+_LINKED_MEETING_SELECT = (
+    "id, school_id, meeting_date, status, start_time, end_time, advisor_ids, advisor_id, "
+    "advisor_name_text, participants, meeting_type, meeting_service_type, stage_scope, "
+    "calls_start_time, calls_duration_seconds, offline_work_entries, schools!inner(name, org_id)"
+)
+
+
+def _with_linked_meetings(org_id: str, calls: list[dict], org_calls: list[dict]) -> list[dict]:
+    """Adds `linked_meeting` (the meeting a call counts in, or None) for the personal area's
+    "שיוך לפגישה" column. An internal call is two provider records and only one of them is
+    linked (meeting_call_links is unique per call), so a call whose own record isn't linked
+    shows its mirror's meeting (`via_mirror` + the colleague's name). Non-fatal."""
+    out = [{**c, "linked_meeting": None} for c in calls]
+    if not calls:
+        return out
+    try:
+        db = get_admin_client()
+        mirrors = {}
+        for c in calls:
+            if c.get("counterpart_user_id"):
+                twin = call_conversations.find_mirror(c, org_calls)
+                if twin:
+                    mirrors[c["call_id"]] = twin
+        ids = list({c["call_id"] for c in calls} | {t["call_id"] for t in mirrors.values()})
+        links = (
+            db.table("meeting_call_links").select("call_id, meeting_id")
+            .eq("org_id", org_id).in_("call_id", ids).execute()
+        ).data or []
+        meeting_by_call = {r["call_id"]: r["meeting_id"] for r in links}
+        if not meeting_by_call:
+            return out
+        meetings = (
+            db.table("meetings").select(_LINKED_MEETING_SELECT)
+            .in_("id", list(set(meeting_by_call.values()))).eq("schools.org_id", org_id).execute()
+        ).data or []
+        meetings_by_id = {m["id"]: m for m in meetings}
+
+        names = {}
+        advisor_ids = list({a for m in meetings for a in (m.get("advisor_ids") or [m.get("advisor_id")]) if a})
+        if advisor_ids:
+            try:
+                names = {
+                    p["id"]: p.get("full_name") or p.get("email")
+                    for p in db.table("profiles").select("id, full_name, email").in_("id", advisor_ids).execute().data or []
+                }
+            except Exception as exc:
+                logger.warning("my-calls: advisor names for linked meetings failed (non-fatal): %s", exc)
+
+        for c in out:
+            twin = mirrors.get(c["call_id"])
+            via_mirror = c["call_id"] not in meeting_by_call and twin is not None
+            m = meetings_by_id.get(meeting_by_call.get(twin["call_id"] if via_mirror else c["call_id"]))
+            if not m:
+                continue
+            ids_ = [a for a in (m.get("advisor_ids") or [m.get("advisor_id")]) if a]
+            c["linked_meeting"] = {
+                **{k: v for k, v in m.items() if k != "schools"},
+                "school_name": (m.get("schools") or {}).get("name"),
+                "advisor_names": [names[a] for a in ids_ if names.get(a)],
+                "via_mirror": via_mirror,
+                "mirror_advisor_name": ((twin or {}).get("advisor_profile") or {}).get("full_name") if via_mirror else None,
+            }
+    except Exception as exc:
+        logger.warning("my-calls: linked meetings enrichment failed (non-fatal): %s", exc)
+    return out
 
 
 class LinkCallSchoolIn(BaseModel):

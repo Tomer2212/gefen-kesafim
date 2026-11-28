@@ -15,6 +15,7 @@ import { formatUpdateDate } from "../components/SchoolNotesModal";
 import { NotificationMembershipPanel } from "../components/rounds/RoundMembershipAlerts";
 import OverdueMeetingsPanel from "../components/meetings/OverdueMeetingsPanel";
 import NotePreview from "../components/NotePreview";
+import SchoolRemovedModal from "../components/SchoolRemovedModal";
 
 const NOTIF_PAGE_SIZE = 25;
 const NOTIF_SCROLL_THRESHOLD = 300;
@@ -656,12 +657,12 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
       const endpoint = isProfileRequest
         ? `/schools/profile-update-requests/${notif.ref_id}`
         : `/schools/update-requests/${notif.ref_id}`;
-      await axios.patch(endpoint, body);
+      const res = await axios.patch(endpoint, body);
       setReviewed(status);
       setReviewedByViewer(true);
       onRead(notif.id);
       if (status === "approved" && data.is_delete_request && data.school_name) {
-        onDeleteApproved?.(data.school_name);
+        onDeleteApproved?.(data.school_name, res.data?.school_status);
       }
       setTimeout(() => {
         onToggle(notif.id);
@@ -906,35 +907,6 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
 // Recycle bin info modal
 // ---------------------------------------------------------------------------
 
-function RecycleBinInfoModal({ schoolName, onClose }) {
-  const { ref, handleKeyDown } = useFocusTrap(onClose);
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="recycle-modal-title">
-      <div ref={ref} onKeyDown={handleKeyDown} className="bg-white rounded-2xl shadow-2xl w-full max-w-md mx-4 p-6 flex flex-col gap-4 text-right" dir="rtl">
-        <div className="flex items-center gap-3">
-          <span className="text-2xl" aria-hidden="true">🗑️</span>
-          <h2 id="recycle-modal-title" className="text-lg font-bold text-slate-900">הועבר לסל המחזור</h2>
-        </div>
-        <p className="text-sm text-slate-700 leading-relaxed">
-          בית הספר <span className="font-semibold">{schoolName}</span> הועבר לסל המחזור ונתוניו יימחקו לחלוטין מהמערכת תוך 30 יום.
-        </p>
-        <p className="text-sm text-slate-700 leading-relaxed">
-          אם תרצו לשחזר את בית הספר, ניתן לבצע זאת בפרק הזמן הזה בלבד דרך אזור <span className="font-medium">ניהול ← בתי ספר ← סל מחזור</span>.
-        </p>
-        <div className="flex justify-end pt-1">
-          <button
-            onClick={onClose}
-            className="px-6 py-2 rounded-xl text-sm font-semibold bg-emerald-100 text-emerald-800 hover:bg-emerald-200 transition-colors"
-            autoFocus
-          >
-            אישור
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Main page
 // ---------------------------------------------------------------------------
@@ -949,7 +921,7 @@ export default function NotificationsPage() {
   const [expandedId, setExpandedId] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
   const [markingAll, setMarkingAll] = useState(false);
-  const [recycleInfoSchoolName, setRecycleInfoSchoolName] = useState(null);
+  const [removedInfo, setRemovedInfo] = useState(null);
   const headerRef = useRef(null);
   const listScrollRef = useRef(null);
   // Tracks how many rows have been consumed from the DB-side range window (offset+limit
@@ -1141,7 +1113,7 @@ export default function NotificationsPage() {
                       onToggle={handleToggle}
                       onRead={handleRead}
                       onReload={load}
-                      onDeleteApproved={setRecycleInfoSchoolName}
+                      onDeleteApproved={(schoolName, status) => setRemovedInfo({ schoolName, ...(status === "directory" ? { directoryCount: 1 } : { recycleCount: 1 }) })}
                       role={role}
                     />
                   </div>
@@ -1157,12 +1129,7 @@ export default function NotificationsPage() {
           )}
         </div>
       </div>
-      {recycleInfoSchoolName && (
-        <RecycleBinInfoModal
-          schoolName={recycleInfoSchoolName}
-          onClose={() => setRecycleInfoSchoolName(null)}
-        />
-      )}
+      {removedInfo && <SchoolRemovedModal {...removedInfo} onClose={() => setRemovedInfo(null)} />}
     </div>
   );
 }

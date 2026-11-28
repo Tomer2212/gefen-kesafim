@@ -1751,6 +1751,20 @@ def test_round_plan_same_org_works_and_ignores_foreign_schools(org_b_client, org
         admin_db.table("meeting_rounds").delete().eq("id", created.json()["id"]).execute()
 
 
+def test_meeting_rules_and_decision_cross_org(org_a_client, org_b_client, org_b_round, admin_db):
+    rid = org_b_round["id"]
+    foreign = admin_db.table("meetings").select("id").eq("school_id", ORG_A_SCHOOL_ID).limit(1).execute().data
+    mid = foreign[0]["id"] if foreign else str(uuid.uuid4())
+    assert org_a_client.post(f"/rounds/{rid}/meeting-decision", json={"meeting_id": mid, "counts": True}).status_code == 404
+    # A meeting of another org's school is never accepted in one's own round either.
+    assert org_b_client.post(f"/rounds/{rid}/meeting-decision", json={"meeting_id": mid, "counts": True}).status_code == 404
+    assert admin_db.table("meeting_rounds").select("counted_meetings").eq("id", rid).execute().data[0]["counted_meetings"] is None
+    assert org_b_client.get("/rounds/meeting-rules").status_code == 200
+    preview = org_b_client.post("/org-settings/meeting-rules/preview", json={"rule": None})
+    assert preview.status_code == 200 and set(preview.json()) == {"total", "counted", "not_counted", "ask", "by_time"}
+    assert org_b_client.patch(f"/rounds/{rid}", json={"meeting_rules": {"rule": {"min_minutes": -5}}}).status_code == 422
+
+
 def test_task_cannot_join_another_orgs_round(org_b_client, admin_db):
     foreign = _make_round(admin_db, org_id=str(uuid.uuid4()))  # a round of some other org
     try:
@@ -1868,6 +1882,24 @@ def test_physical_check_never_reads_another_orgs_school(org_b_client):
     })
     assert resp.status_code == 200, resp.text
     assert resp.json()["schools"] == []
+
+
+def test_physical_preview_never_reads_another_orgs_school(org_b_client):
+    resp = org_b_client.post("/rounds/physical-preview", json={
+        "school_ids": [ORG_A_SCHOOL_ID], "requirement": {"meeting_service_type": "by_service", "gefen_current_split": "separate"},
+        "start_date": "2026-12-01", "end_date": "2026-12-31",
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"schools": [], "conflicts": [], "advisors": {}}
+
+
+def test_physical_preview_own_org_school_works(org_b_client):
+    resp = org_b_client.post("/rounds/physical-preview", json={
+        "school_ids": [ORG_B_SCHOOL_ID], "requirement": {"meeting_service_type": "by_service", "gefen_current_split": "separate"},
+        "start_date": "2026-12-01", "end_date": "2026-12-31",
+    })
+    assert resp.status_code == 200, resp.text
+    assert [s["school_id"] for s in resp.json()["schools"]] == [ORG_B_SCHOOL_ID]
 
 
 def test_round_edit_rebuilds_list_only_from_own_org_schools(org_b_client, org_b_round):
@@ -2113,3 +2145,45 @@ def test_round_part_exclusions_same_org_works(org_b_client, org_b_round, admin_d
     # A school outside the round (here: another org's) is rejected.
     assert org_b_client.patch(f"/rounds/{rid}/part-exclusions/{ORG_A_SCHOOL_ID}", json={"parts": ["gefen"]}).status_code == 404
     assert org_b_client.patch(f"/rounds/{rid}/part-exclusions/{ORG_B_SCHOOL_ID}", json={"parts": []}).json()["part_exclusions"] == {}
+
+
+# Round drafts and the school-choice step (round_setup_router)
+
+def test_round_draft_cross_org_rejected_and_own_org_works(org_a_client, org_b_client, admin_db):
+    body = {"name": "בדיקת אבטחה", "academic_year": "תשפ\"ז", "payload": {"step": 1}}
+    created = org_b_client.post("/rounds/drafts", json=body)
+    assert created.status_code == 200
+    draft = created.json()
+    did = draft["id"]
+    try:
+        assert org_a_client.get(f"/rounds/drafts/{did}").status_code == 404
+        assert org_a_client.put(f"/rounds/drafts/{did}", json=body).status_code == 404
+        assert org_a_client.delete(f"/rounds/drafts/{did}").status_code == 404
+        assert did not in {d["id"] for d in org_a_client.get("/rounds/drafts", params={"academic_year": "תשפ\"ז"}).json()}
+        assert did in {d["id"] for d in org_b_client.get("/rounds/drafts", params={"academic_year": "תשפ\"ז"}).json()}
+        assert org_b_client.get(f"/rounds/drafts/{did}").json()["payload"] == {"step": 1}
+        saved = org_b_client.put(f"/rounds/drafts/{did}", json={**body, "expected_updated_at": draft["updated_at"]})
+        assert saved.status_code == 200
+        # Opened before that save → refused, unless explicitly saved over it.
+        stale = org_b_client.put(f"/rounds/drafts/{did}", json={**body, "expected_updated_at": draft["updated_at"]})
+        assert stale.status_code == 409 and stale.json()["detail"]["code"] == "draft_changed"
+        assert org_b_client.put(f"/rounds/drafts/{did}", json=body).status_code == 200
+        assert org_b_client.delete(f"/rounds/drafts/{did}").status_code == 200
+    finally:
+        admin_db.table("meeting_round_drafts").delete().eq("id", did).execute()
+
+
+def test_round_audience_and_plan_never_show_another_orgs_school(org_a_client, org_b_client):
+    criteria = {"groups": [{"conditions": [{"type": "field", "field": "client_status", "op": "eq", "value": "active"}]}]}
+    mine = org_b_client.post("/rounds/audience-explain", json={"criteria": criteria})
+    theirs = org_a_client.post("/rounds/audience-explain", json={"criteria": criteria})
+    assert mine.status_code == theirs.status_code == 200
+    ids = {s["school_id"] for s in mine.json()["schools"]}
+    assert ORG_B_SCHOOL_ID in ids and not ids & {s["school_id"] for s in theirs.json()["schools"]}
+    rule = {"rule": {"count_by": "all", "show_past": False,
+                     "past_status": {k: "skip" for k in ("scheduled", "postponed", "cancelled", "cancelled_reviewed", "other")}}, "override": False}
+    for key in ("manual_school_ids", "only_school_ids"):
+        res = org_a_client.post("/rounds/plan-preview", json={
+            "start_date": "2026-12-01", "end_date": "2026-12-31", "requirement": {"meeting_service_type": "gefen"},
+            "meeting_rules": rule, key: [ORG_B_SCHOOL_ID]})
+        assert res.status_code == 200 and res.json()["schools"] == []

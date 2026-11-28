@@ -18,10 +18,13 @@ import re
 import time
 from datetime import datetime, timezone
 from typing import Annotated
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+import meeting_rules
+from academic_years import DEFAULT_ACADEMIC_YEAR
 from auth import get_current_user
 from routers.signup_router import BUSINESS_TYPES
 from supabase_client import get_admin_client, reset_admin_client
@@ -402,3 +405,57 @@ def set_org_phone_lines(phone_id: str, body: OrgPhoneLinesIn, user: Annotated[di
         raise HTTPException(status_code=503, detail=_TEMP_ERROR)
     clear_unmapped_agent_alerts(org_id, provider, added)
     return {"lines": [{"agent_key": k, "agent_label": known.get(k)} for k in wanted]}
+
+
+# ---------------------------------------------------------------------------
+# כללי תוכנית פגישות (meeting_rules) — which recorded meetings count as a meeting
+# ---------------------------------------------------------------------------
+
+class MeetingRulesIn(BaseModel):
+    rule: dict | None = None
+
+
+def _clean_rule(raw: dict | None) -> dict | None:
+    try:
+        return meeting_rules.normalize_rule(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="יש לענות על כל השאלות לפני השמירה")
+
+
+@router.get("/meeting-rules")
+def get_meeting_rules(user: Annotated[dict, Depends(get_current_user)]):
+    db = get_admin_client()
+    _require_view(db, user)
+    rows = db.table("organizations").select("meeting_plan_rules").eq("id", user["org_id"]).execute().data or []
+    return {"rule": meeting_rules.clean_or_none((rows[0].get("meeting_plan_rules") if rows else None) or None)}
+
+
+@router.put("/meeting-rules")
+def save_meeting_rules(body: MeetingRulesIn, user: Annotated[dict, Depends(get_current_user)]):
+    db = get_admin_client()
+    _require_edit(db, user)
+    rule = _clean_rule(body.rule)
+    db.table("organizations").update({"meeting_plan_rules": rule}).eq("id", user["org_id"]).execute()
+    return {"rule": rule}
+
+
+@router.post("/meeting-rules/preview")
+def preview_meeting_rules(body: MeetingRulesIn, user: Annotated[dict, Depends(get_current_user)]):
+    """What a rule would mean for this year's meetings of the org's clients (nothing is saved)."""
+    if user.get("role") not in ("owner", "manager"):
+        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+    rule = _clean_rule(body.rule) or meeting_rules.LEGACY_RULE
+    db = get_admin_client()
+    today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    rows = (
+        db.table("meetings")
+        .select("id, school_id, status, meeting_date, booking_token_id, meeting_service_type, " + meeting_rules.MEETING_COLUMNS
+                + ", schools!inner(org_id, status)")
+        .eq("schools.org_id", user["org_id"]).eq("schools.status", "active").eq("academic_year", DEFAULT_ACADEMIC_YEAR)
+        .lt("meeting_date", today).execute().data or []
+    )
+    out = {"total": len(rows), "counted": 0, "not_counted": 0, "ask": 0, "by_time": rule["count_by"] == "time"}
+    for m in rows:
+        v = meeting_rules.check(m, rule, today)
+        out["counted" if v == "counted" else "ask" if v.startswith("ask") else "not_counted"] += 1
+    return out

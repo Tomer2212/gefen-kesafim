@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useRef, useState } from "react";
+import RowActionsMenu from "../RowActionsMenu";
 
-// 3-dot per-row actions menu for the redesigned Tasks table — same portaled/positioned pattern
-// as FieldPickerButton.jsx, sized for a short fixed list rather than a wide categorized panel.
+// 3-dot per-row actions menu for the redesigned Tasks table — positioned by RowActionsMenu
+// (opens above the button when there is no room below it).
 // `onEdit` is optional — only PersonTaskRow.jsx passes it (and only when the current user is
 // the task's creator), opening a full edit form (not just the name) for the person-tasks
 // feature. School-tasks' TaskRow.jsx never passes it, so this menu is unchanged there.
@@ -14,34 +14,8 @@ import { createPortal } from "react-dom";
 // "display_name"/"has_name_override" — a purely personal override, never the real task name).
 export default function TaskRowMenu({ pinned, onRename, onEdit, onTogglePin, onDelete, onRestoreName }) {
   const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState(null);
   const buttonRef = useRef(null);
-  const panelRef = useRef(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const rect = buttonRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const width = 190;
-    const left = Math.min(Math.max(8, rect.left), window.innerWidth - width - 8);
-    const top = Math.min(rect.bottom + 4, window.innerHeight - 140);
-    setPos({ left, top, width });
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    function onDocClick(e) {
-      if (panelRef.current?.contains(e.target) || buttonRef.current?.contains(e.target)) return;
-      setOpen(false);
-    }
-    function onKeyDown(e) { if (e.key === "Escape") setOpen(false); }
-    document.addEventListener("mousedown", onDocClick);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onDocClick);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open]);
+  const close = useCallback(() => setOpen(false), []);
 
   return (
     <>
@@ -58,14 +32,8 @@ export default function TaskRowMenu({ pinned, onRename, onEdit, onTogglePin, onD
           <circle cx="5" cy="12" r="2" /><circle cx="12" cy="12" r="2" /><circle cx="19" cy="12" r="2" />
         </svg>
       </button>
-      {open && pos && createPortal(
-        <div
-          ref={panelRef}
-          role="menu"
-          dir="rtl"
-          style={{ position: "fixed", left: pos.left, top: pos.top, width: pos.width, zIndex: 80 }}
-          className="bg-white border border-slate-200 rounded-xl shadow-xl py-1 text-sm"
-        >
+      {open && (
+        <RowActionsMenu anchorRef={buttonRef} onClose={close} className="min-w-[190px] text-sm">
           {onRename && (
             <button
               type="button"
@@ -114,8 +82,7 @@ export default function TaskRowMenu({ pinned, onRename, onEdit, onTogglePin, onD
               מחק משימה
             </button>
           )}
-        </div>,
-        document.body,
+        </RowActionsMenu>
       )}
     </>
   );

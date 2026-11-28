@@ -114,6 +114,29 @@ export function formatMeetingMinutes(totalMinutes) {
 
 export const HEBREW_MONTHS = ["ינואר","פברואר","מרץ","אפריל","מאי","יוני","יולי","אוגוסט","ספטמבר","אוקטובר","נובמבר","דצמבר"];
 
+// "בפועל" columns of a meeting row (MeetingRow, and the calls table's linked-meeting tooltip).
+export function formatActualDuration(seconds) {
+  if (!seconds) return "0:00";
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function sumOfflineSeconds(entries) {
+  let total = 0;
+  for (const e of (entries || [])) {
+    if (!e.start_time || !e.end_time) continue;
+    const [sh, sm] = e.start_time.split(":").map(Number);
+    const [eh, em] = e.end_time.split(":").map(Number);
+    const diff = (eh * 60 + em) - (sh * 60 + sm);
+    if (diff > 0) total += diff * 60;
+  }
+  return total;
+}
+
 export function formatMeetingDate(iso) {
   if (!iso) return "—";
   const d = new Date(iso);

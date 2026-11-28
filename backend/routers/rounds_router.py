@@ -6,6 +6,7 @@ import logging
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -13,10 +14,11 @@ from pydantic import BaseModel
 import booking_lock
 import meeting_plan
 import meeting_rounds
+import meeting_rules
 import round_conflicts
 import round_membership
 import task_logic
-from academic_years import DEFAULT_ACADEMIC_YEAR, resolve_inherited_year_admin
+from academic_years import DEFAULT_ACADEMIC_YEAR, get_academic_year_date_range, resolve_inherited_year_admin
 from auth import get_current_user
 from routers import tasks_router as _tasks_router
 from supabase_client import get_admin_client, reset_admin_client
@@ -39,14 +41,19 @@ class RequirementIn(BaseModel):
     gefen_current_split: str | None = None
     count_per_school: int = 1
     stage_scope: str | None = None
+    # "התאמה אישית" — {school_id: scope}: six-year schools whose choice differs from stage_scope
+    # (read through task_logic.effective_stage_scope, like a task condition's).
+    stage_scope_by_school: dict[str, str] | None = None
 
 
 class PlanPartIn(BaseModel):
     """The manager's answer for one school + part in the "מי צריך כמה" table. planned_in = the
     meetings asked inside the round (None = what the card's plan says; required when the card has
-    no plan for the part); offer = ask now the meetings missing from before the round."""
+    no plan for the part); months = the same per month of the round ({"MM": n}; wins over
+    planned_in, which is then their sum); offer = ask now the meetings missing from before the round."""
     planned_in: int | None = None
-    offer: bool = True
+    months: dict[str, int] | None = None
+    offer: bool = False
 
 
 class RoundCreateIn(BaseModel):
@@ -70,6 +77,14 @@ class RoundCreateIn(BaseModel):
     school_plan: dict[str, dict[str, PlanPartIn]] | None = None
     # Schools left out at creation (e.g. already covered by an overlapping round).
     excluded_school_ids: list[str] = []
+    # Schools added by hand although they don't answer the filter (criteria).
+    manual_add_ids: list[str] = []
+    draft_id: str | None = None  # the draft it was prepared in — deleted once the round exists
+    # {"rule": ..., "override": bool} — what counts as a meeting in this round (meeting_rules);
+    # None = the org's rule as it is now.
+    meeting_rules: dict | None = None
+    # {meeting_id: bool} - the manager's answers about meetings whose length is unclear.
+    counted_meetings: dict[str, bool] = {}
 
 
 class PlanPreviewIn(BaseModel):
@@ -78,13 +93,22 @@ class PlanPreviewIn(BaseModel):
     end_date: str
     criteria: dict | None = None
     manual_school_ids: list[str] | None = None
+    only_school_ids: list[str] | None = None  # just these rows (after an answer about one school)
     requirement: RequirementIn
     advisor_exclusions: dict | None = None
     round_id: str | None = None  # editing a round: its own answers are shown, and it isn't an overlap
+    meeting_rules: dict | None = None
+    counted_meetings: dict[str, bool] = {}
+
+
+class MeetingDecisionIn(BaseModel):
+    meeting_id: str
+    counts: bool | None = None  # None = back to what the rule says
 
 
 class PlanRefreshIn(BaseModel):
     school_ids: list[str]
+    conflict_resolutions: dict[str, str] | None = None
 
 
 class PhysicalCheckIn(BaseModel):
@@ -92,6 +116,11 @@ class PhysicalCheckIn(BaseModel):
     school_ids: list[str]
     requirement: RequirementIn
     advisor_exclusions: dict = {}
+
+
+class PhysicalPreviewIn(PhysicalCheckIn):
+    start_date: str
+    end_date: str
 
 
 class RoundPatchIn(BaseModel):
@@ -109,12 +138,14 @@ class RoundPatchIn(BaseModel):
     # changed: the list is rebuilt from it (manual_school_ids set = a hand-picked list).
     criteria: dict | None = None
     manual_school_ids: list[str] | None = None
+    manual_add_ids: list[str] = []
     physical_visitors: dict[str, list[str]] | None = None
     advisor_exclusions: dict | None = None
     # A round "לפי תוכנית": the manager's answers from the "מי צריך כמה" table (replaces them).
     school_plan: dict[str, dict[str, PlanPartIn]] | None = None
-    # {conflict id: "align" | "keep"} — the manager's decisions in the "בעיות" window (_save_round).
+    # {conflict id: "align"} — the manager's approval in the "בעיות" window (_save_round).
     conflict_resolutions: dict[str, str] | None = None
+    meeting_rules: dict | None = None
 
 
 class AudienceApplyIn(BaseModel):
@@ -156,7 +187,7 @@ def _save_round(db, user: dict, rnd: dict, patch: dict, resolutions: dict | None
             })
         saved = db.table("meeting_rounds").update(patch).eq("id", rnd["id"]).eq("org_id", user["org_id"]).execute().data[0]
         if data:
-            round_conflicts.apply_decisions(db, saved, data["tasks"], conflicts, resolutions or {}, user["id"], current)
+            round_conflicts.apply_decisions(db, saved, data["tasks"], conflicts, resolutions or {}, user["id"], current, data["schools"])
     if data:
         _refresh_round_tasks(db, user["org_id"], rnd["id"])
     return saved
@@ -181,7 +212,7 @@ def _validate_dates(start: str, end: str) -> None:
         raise HTTPException(status_code=422, detail="תאריך הסיום של הסבב מוקדם מתאריך ההתחלה")
 
 
-def _validate_requirement(req: RequirementIn) -> dict:
+def _validate_requirement(req: RequirementIn, db=None, org_id: str | None = None) -> dict:
     if req.meeting_service_type not in _TYPES:
         raise HTTPException(status_code=422, detail="סוג פגישה לא תקין")
     if req.meeting_service_type == task_logic.BY_SERVICE and req.gefen_current_split not in task_logic.GEFEN_CURRENT_SPLIT_VALUES:
@@ -193,6 +224,16 @@ def _validate_requirement(req: RequirementIn) -> dict:
     out = req.model_dump()
     if out["meeting_service_type"] != task_logic.BY_SERVICE:
         out["gefen_current_split"] = None
+    by_school = out.pop("stage_scope_by_school", None) if out["meeting_service_type"] != "current" else None
+    out.pop("stage_scope_by_school", None)
+    if by_school:
+        if out["stage_scope"] is None or not set(by_school.values()) <= _STAGE_SCOPES:
+            raise HTTPException(status_code=422, detail="בחירת חטיבה לא תקינה בהתאמה האישית")
+        allowed = {r["id"] for r in db.table("schools").select("id").in_("id", list(by_school)).eq("org_id", org_id)
+                   .eq("stage", "sheshshnati").eq("status", "active").execute().data or []}
+        by_school = {sid: s for sid, s in by_school.items() if sid in allowed and s != out["stage_scope"]}
+        if by_school:
+            out["stage_scope_by_school"] = by_school
     return out
 
 
@@ -228,10 +269,95 @@ def _clean_exclusions(db, org_id: str, raw: dict | None) -> dict:
     return task_logic.clean_advisor_exclusions(raw, allowed)
 
 
+def _org_rule(db, org_id: str) -> dict | None:
+    rows = db.table("organizations").select("meeting_plan_rules").eq("id", org_id).execute().data or []
+    return meeting_rules.clean_or_none((rows[0].get("meeting_plan_rules") if rows else None) or None)
+
+
+def _round_rules(db, org_id: str, raw: dict | None) -> dict | None:
+    """A new round's rules: its own, or the org's as they are now (a later change of the org's rule
+    never changes an existing round). None when the org has none yet."""
+    try:
+        own = meeting_rules.normalize_round_rules(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="כלל הפגישות לא תקין")
+    if own:
+        return own
+    rule = _org_rule(db, org_id)
+    return {"rule": rule, "override": False} if rule else None
+
+
+def _audience(org_id: str, criteria: dict | None, academic_year: str, manual_school_ids: list[str] | None,
+              manual_add_ids: list[str]) -> tuple[list[str], dict | None]:
+    """(the round's schools, auto_removed entries of the ones added by hand to a filter)."""
+    ids = [m["school_id"] for m in task_logic.find_matching_schools(
+        org_id, criteria or {}, academic_year, manual_school_ids=manual_school_ids)]
+    extra = [sid for sid in dict.fromkeys(manual_add_ids) if sid not in set(ids)] if manual_school_ids is None else []
+    if not extra:
+        return ids, None
+    schools, _m, year_map, _g, _c = task_logic._fetch_schools_and_meetings(
+        org_id, academic_year, only_school_ids=extra, details_only=True)
+    entries = round_membership.manual_entries(criteria, schools, year_map)
+    return ids + list(entries), entries or None
+
+
+def _year_start(academic_year: str) -> str:
+    return get_academic_year_date_range(academic_year)[0].isoformat()
+
+
+def _today() -> str:
+    return datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+
+
+def _check_meetings(db, schools: list[dict], by_school: dict[str, list[dict]], year_map: dict, academic_year: str) -> dict[str, list[dict]]:
+    """The schools' meetings for the check before creation: the live ones, plus this year's cancelled /
+    postponed / other ones — what they mean is the org's decision (meeting_rules past_status)."""
+    out = {sid: list(ms) for sid, ms in by_school.items()}
+    ids = [s["id"] for s in schools]
+    if ids:
+        dead = (
+            db.table("meetings")
+            .select("id, school_id, meeting_date, meeting_service_type, status, booking_token_id, " + meeting_rules.MEETING_COLUMNS)
+            .in_("school_id", ids).in_("status", list(meeting_rules.DEAD_STATUSES))
+            .gte("meeting_date", get_academic_year_date_range(academic_year)[0].isoformat()).lt("meeting_date", _today())
+            .execute().data or []
+        )
+        for m in dead:
+            row = year_map.get(m["school_id"]) or {}
+            m["plan_rule"] = meeting_rules.clean_or_none((row.get("meeting_plan") or {}).get("rules"))
+            m["card_minutes"] = {p: row.get(f"meeting_duration_{'gefen' if p == 'takuma' else p}") for p in meeting_rules.PARTS}
+            out.setdefault(m["school_id"], []).append(m)
+    return out
+
+
+def _fix_decisions(db, school_ids: list[str], rules: dict | None, start: str, end: str, academic_year: str, org_id: str,
+                   answers: dict | None) -> dict | None:
+    """The answers given before creation plus what the rule decides about the round's own past meetings
+    nobody marked as held — fixed now, so nothing about them is asked later."""
+    decisions = dict(answers or {})
+    if rules:
+        _s, meetings, _y, _g, _c = task_logic._fetch_schools_and_meetings(
+            org_id, academic_year, only_school_ids=school_ids, meetings_from=start)
+        decisions.update(meeting_rules.auto_decisions(
+            [m for m in meetings if start <= (m.get("meeting_date") or "")[:10] <= end], rules, _today(), decisions))
+    return decisions or None
+
+
+def _clean_decisions(db, school_ids: list[str], raw: dict[str, bool]) -> dict | None:
+    """Only meetings of the round's own schools. "No" about a meeting nobody marked as held lasts
+    until it is marked completed."""
+    if not raw:
+        return None
+    rows = db.table("meetings").select("id, school_id, status").in_("id", list(raw)).execute().data or []
+    mine = set(school_ids)
+    return {m["id"]: (True if raw[m["id"]] else False if m["status"] == "completed" else "not_held")
+            for m in rows if m["school_id"] in mine} or None
+
+
 def _plan_inputs(org_id: str, rnd: dict, school_ids: list[str]):
     """(schools, meetings by school, year rows, the round's condition) for the plan numbers."""
     schools, meetings, year_map, _goals, _cl = task_logic._fetch_schools_and_meetings(
-        org_id, rnd["academic_year"], only_school_ids=school_ids,
+        org_id, rnd["academic_year"], only_school_ids=school_ids, meetings_from=_year_start(rnd["academic_year"]),
     )
     by_school: dict[str, list[dict]] = {}
     for m in meetings:
@@ -245,15 +371,31 @@ def _school_parts(cond: dict, school: dict, year_row: dict | None) -> list[str]:
     return meeting_plan.parts_for_types([c["meeting_service_type"] for c in expanded])
 
 
+def _separate_part_advisors(school: dict, card_parts: list[str], asked: set[str], exclusions: dict | None) -> dict[str, list[str]]:
+    """{part: advisor ids} — the card's parts the round doesn't ask because their advisors book
+    them on their own ("יועצים שקובעים לעצמם"), so the table can say "נקבע בנפרד מול ..."."""
+    out: dict[str, list[str]] = {}
+    lists = task_logic.school_advisor_lists(school)
+    for part in card_parts:
+        if part in asked:
+            continue
+        ids = [a for a in lists.get("gefen" if part == "takuma" else part) or []
+               if task_logic._excluded_from(exclusions or {}, a, part)]
+        if ids:
+            out[part] = ids
+    return out
+
+
 def _build_school_plan(org_id: str, rnd: dict, school_ids: list[str], client: dict | None,
-                       previous: dict | None, keep_previous_numbers: bool) -> tuple[dict, list[dict]]:
+                       previous: dict | None, keep_previous_numbers: bool, keep_carried: bool = False) -> tuple[dict, list[dict]]:
     """The round's school_plan for its schools (meeting_plan.py), and the schools still missing a
     number. Per school + part: the card's plan for the round's dates, then the manager's answer
     from the table (client) or — for a rebuild with no answers (e.g. new schools, a card refresh) —
     the earlier answer: its offer/defer always, its numbers only when keep_previous_numbers (same
-    dates and parts). A part the card has no plan for needs a number typed in by the manager."""
+    dates and parts). What's missing from before the round is fixed here (carried). A part the card has no plan for needs a number typed in by the manager."""
     start, end = date.fromisoformat(rnd["start_date"]), date.fromisoformat(rnd["end_date"])
-    schools, _meetings, year_map, cond = _plan_inputs(org_id, rnd, school_ids)
+    schools, by_school, year_map, cond = _plan_inputs(org_id, rnd, school_ids)
+    checked = _check_meetings(get_admin_client(), schools, by_school, year_map, rnd["academic_year"])
     out: dict = {}
     missing: list[dict] = []
     for school in schools:
@@ -267,17 +409,33 @@ def _build_school_plan(org_id: str, rnd: dict, school_ids: list[str], client: di
             ans = answers.get(part)
             prev = before.get(part) if isinstance(before.get(part), dict) else None
             snap = meeting_plan.snapshot_part(card, part, rnd["academic_year"], start, end)
-            planned = ans.planned_in if ans is not None else (
-                prev.get("planned_in") if prev and (keep_previous_numbers or prev.get("manual")) else None)
+            keep_prev = bool(prev and (keep_previous_numbers or prev.get("manual")))
+            if ans is not None:
+                try:
+                    months = meeting_plan.clean_round_months(ans.months, rnd["academic_year"], start, end)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"{school.get('name')}: {exc}")
+            else:
+                months = prev.get("months") if keep_prev and isinstance(prev.get("months"), dict) else None
+            planned = sum(months.values()) if months is not None else (
+                ans.planned_in if ans is not None else (prev.get("planned_in") if keep_prev else None))
             if snap is None:
                 if planned is None:
                     missing_parts.append(part)
                     continue
-                snap = {"planned_before": 0, "offer": True, "manual": True,
+                snap = {"planned_before": 0, "offer": False, "manual": True,
                         "source": meeting_plan.plan_source(card, part)}
             if planned is not None:
                 snap["planned_in"] = max(0, min(int(planned), meeting_plan.MAX_PER_ROUND))
-            snap["offer"] = ans.offer if ans is not None else (prev.get("offer", True) if prev else True)
+            if months is not None:
+                snap["months"] = months
+            snap["offer"] = ans.offer if ans is not None else bool(prev and prev.get("offer"))
+            if keep_carried and prev and "carried" in prev:
+                snap["carried"] = prev["carried"]
+            else:
+                snap["carried"] = meeting_plan.held_before(
+                    checked.get(sid, []), part, rnd["academic_year"], start, None if snap.get("manual") else snap["planned_before"],
+                    rnd.get("meeting_rules"), year_map.get(sid), _today(), rnd.get("counted_meetings"))["gap"]
             entry[part] = snap
         if entry:
             out[sid] = entry
@@ -366,11 +524,9 @@ def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_
     if not name:
         raise HTTPException(status_code=422, detail="יש לתת שם לסבב")
     _validate_dates(body.start_date, body.end_date)
-    requirement = _validate_requirement(body.requirement)
-    matched = task_logic.find_matching_schools(
-        user["org_id"], body.criteria or {}, body.academic_year, manual_school_ids=body.manual_school_ids,
-    )
-    school_ids = [m["school_id"] for m in matched]
+    requirement = _validate_requirement(body.requirement, get_admin_client(), user["org_id"])
+    school_ids, manual_entries = _audience(
+        user["org_id"], body.criteria, body.academic_year, body.manual_school_ids, body.manual_add_ids)
     if not school_ids:
         raise HTTPException(status_code=422, detail="אין בתי ספר שעונים על הסינון")
     if body.plan_mode not in (None, "plan"):
@@ -378,10 +534,14 @@ def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_
     db = get_admin_client()
     excluded = [sid for sid in dict.fromkeys(body.excluded_school_ids) if sid in set(school_ids)]
     exclusions = _clean_exclusions(db, user["org_id"], body.advisor_exclusions) or None
+    rules = _round_rules(db, user["org_id"], body.meeting_rules)
+    decisions = _fix_decisions(db, school_ids, rules, body.start_date, body.end_date, body.academic_year, user["org_id"],
+                               _clean_decisions(db, school_ids, body.counted_meetings))
     school_plan = None
     if body.plan_mode == "plan":
         rnd_like = {"academic_year": body.academic_year, "start_date": body.start_date, "end_date": body.end_date,
-                    "requirement": requirement, "advisor_exclusions": exclusions, "plan_mode": "plan"}
+                    "requirement": requirement, "advisor_exclusions": exclusions, "plan_mode": "plan",
+                    "meeting_rules": rules, "counted_meetings": decisions}
         # Excluded schools get their card numbers too (so returning one to the round just works),
         # but only the round's active schools must have a number before it is saved.
         school_plan, missing = _build_school_plan(user["org_id"], rnd_like, school_ids, body.school_plan, None, False)
@@ -389,7 +549,7 @@ def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_
         if missing:
             raise HTTPException(status_code=422, detail={
                 "code": "missing_plan",
-                "message": "יש בתי ספר בלי תוכנית פגישות — יש למלא להם מספר פגישות בטבלה",
+                "message": "יש בתי ספר בלי תוכנית עבודה — יש למלא להם מספר פגישות בטבלה",
                 "schools": missing,
             })
     row = {
@@ -402,9 +562,70 @@ def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_
         "advisor_exclusions": exclusions,
         "excluded_school_ids": excluded,
         "plan_mode": body.plan_mode, "school_plan": school_plan,
+        "meeting_rules": rules, "counted_meetings": decisions,
         "cached_total_schools": len(school_ids), "created_by": user["id"],
     }
-    return db.table("meeting_rounds").insert(row).execute().data[0]
+    if manual_entries:
+        row["auto_removed"] = manual_entries
+    created = db.table("meeting_rounds").insert(row).execute().data[0]
+    if body.draft_id:
+        try:
+            db.table("meeting_round_drafts").delete().eq("id", body.draft_id).eq("org_id", user["org_id"]).execute()
+        except Exception as exc:
+            logger.warning("create_round: deleting the draft failed (non-fatal): %s", exc)
+    return created
+
+
+@router.post("/physical-preview")
+def physical_preview(body: PhysicalPreviewIn, user: Annotated[dict, Depends(get_current_user)]):
+    """The round setup's "פיזי או מרחוק" step, before the round exists: per school, the meetings
+    the round asks of it with their advisors (after "יועצים שקובעים לעצמם"; none = nothing is asked,
+    so it can't be physical), the schools that must say who goes out to the school (physical-check),
+    and each of those advisors' field days inside the round's dates."""
+    _require_manager(user)
+    _validate_dates(body.start_date, body.end_date)
+    db = get_admin_client()
+    requirement = _validate_requirement(body.requirement, db, user["org_id"])
+    ids = list(_org_school_ids(db, user["org_id"], list(dict.fromkeys(body.school_ids))))
+    exclusions = _clean_exclusions(db, user["org_id"], body.advisor_exclusions) or None
+    rnd_like = {"academic_year": body.academic_year, "start_date": body.start_date, "end_date": body.end_date,
+                "requirement": requirement, "advisor_exclusions": exclusions}
+    cond = meeting_rounds.round_condition(rnd_like)
+    schools, _m, year_map, _g, _c = task_logic._fetch_schools_and_meetings(
+        user["org_id"], body.academic_year, only_school_ids=ids, details_only=True) if ids else ([], [], {}, {}, {})
+    out = []
+    advisor_ids: set[str] = set()
+    for school in schools:
+        expanded, _nothing = task_logic.expand_for_school_detail(cond, school, year_map.get(school["id"]))
+        parts: list[dict] = []
+        for c in expanded:
+            removed = set(c.get("exclude_advisor_ids") or [])
+            for part in task_logic.meeting_parts(c.get("meeting_service_type")):
+                if part in [p["part"] for p in parts]:
+                    continue
+                aids = [a for a in meeting_rounds._advisor_ids_for(school, [part]) if a not in removed]
+                parts.append({"part": part, "advisor_ids": aids})
+                advisor_ids.update(aids)
+        out.append({"school_id": school["id"], "parts": parts})
+    conflicts = physical_check(PhysicalCheckIn(
+        academic_year=body.academic_year, school_ids=ids, requirement=body.requirement,
+        advisor_exclusions=body.advisor_exclusions), user)["schools"] if ids else []
+    advisors: dict[str, dict] = {}
+    if advisor_ids:
+        try:
+            for p in db.table("profiles").select("id, full_name, email").in_("id", list(advisor_ids)).execute().data or []:
+                advisors[p["id"]] = {"name": p.get("full_name") or p.get("email") or "", "field_days": 0}
+            days = (
+                db.table("advisor_field_days").select("advisor_id, day").eq("org_id", user["org_id"])
+                .in_("advisor_id", list(advisor_ids)).gte("day", body.start_date).lte("day", body.end_date)
+                .execute().data or []
+            )
+            for d in days:
+                advisors.setdefault(d["advisor_id"], {"name": "", "field_days": 0})["field_days"] += 1
+        except Exception as exc:
+            logger.warning("physical_preview advisor enrichment failed (non-fatal): %s", exc)
+            advisors = {}
+    return {"schools": out, "conflicts": conflicts, "advisors": advisors}
 
 
 @router.post("/physical-check")
@@ -463,22 +684,27 @@ def plan_preview(body: PlanPreviewIn, user: Annotated[dict, Depends(get_current_
     its allocation and in-person months — plus active rounds that overlap. Nothing is saved."""
     _require_manager(user)
     _validate_dates(body.start_date, body.end_date)
-    requirement = _validate_requirement(body.requirement)
+    requirement = _validate_requirement(body.requirement, get_admin_client(), user["org_id"])
     db = get_admin_client()
     existing = None
     if body.round_id:
         existing = _get_round(db, user, body.round_id)
-    matched = task_logic.find_matching_schools(
-        user["org_id"], body.criteria or {}, body.academic_year, manual_school_ids=body.manual_school_ids,
-    )
-    school_ids = [m["school_id"] for m in matched]
+    # The fetch below keeps only this org's active schools.
+    school_ids = body.only_school_ids if body.only_school_ids is not None else body.manual_school_ids
+    if school_ids is None:
+        school_ids, _entries = _audience(user["org_id"], body.criteria, body.academic_year, None, [])
     exclusions = _clean_exclusions(db, user["org_id"], body.advisor_exclusions) or None
     rnd_like = {"academic_year": body.academic_year, "start_date": body.start_date, "end_date": body.end_date,
                 "requirement": requirement, "advisor_exclusions": exclusions, "plan_mode": "plan"}
     start, end = date.fromisoformat(body.start_date), date.fromisoformat(body.end_date)
     same_dates = bool(existing) and existing["start_date"] == body.start_date and existing["end_date"] == body.end_date
     saved = (existing or {}).get("school_plan") or {}
+    rules = _round_rules(db, user["org_id"], body.meeting_rules)
+    decisions = {**((existing or {}).get("counted_meetings") or {}), **body.counted_meetings}
     schools, meetings_by_school, year_map, cond = _plan_inputs(user["org_id"], rnd_like, school_ids)
+    checked = _check_meetings(db, schools, meetings_by_school, year_map, body.academic_year)
+    if existing:
+        rules = meeting_rules.normalize_round_rules(body.meeting_rules) or existing.get("meeting_rules")
     rows = []
     for school in schools:
         sid = school["id"]
@@ -486,35 +712,74 @@ def plan_preview(body: PlanPreviewIn, user: Annotated[dict, Depends(get_current_
         card = year_row.get("meeting_plan")
         parts = {}
         for part in _school_parts(cond, school, year_row):
-            held = meeting_plan.meetings_before(meetings_by_school.get(sid, []), part, body.academic_year, start)
             snap = meeting_plan.snapshot_part(card, part, body.academic_year, start, end)
             prev = (saved.get(sid) or {}).get(part)
-            entry = dict(snap or {"planned_before": 0, "planned_in": None, "offer": True, "manual": True})
+            entry = dict(snap or {"planned_before": 0, "planned_in": None, "offer": False, "manual": True})
+            card_months = meeting_plan.months_in(card, part, body.academic_year, start, end) if snap is not None else None
+            entry["months"] = card_months
             if isinstance(prev, dict):
-                entry["offer"] = prev.get("offer", True)
+                entry["offer"] = bool(prev.get("offer"))
                 if same_dates or prev.get("manual"):
                     entry["planned_in"] = prev.get("planned_in")
-            need = meeting_plan.part_need({**entry, "planned_in": entry.get("planned_in") or 0}, held)
+                    # A round from before the months has a number only: no months to show.
+                    entry["months"] = prev.get("months") if isinstance(prev.get("months"), dict) else (
+                        card_months if prev.get("planned_in") == (snap or {}).get("planned_in") else None)
+            held = meeting_plan.held_before(
+                checked.get(sid, []), part, body.academic_year, start, None if snap is None else entry["planned_before"],
+                rules, year_row, _today(), decisions)
+            # The round's own meetings whose date already passed and that nobody marked as held.
+            rule = meeting_rules.rule_for(rules, meeting_rules.clean_or_none((card or {}).get("rules")))
+            in_round_questions = []
+            for m in meetings_by_school.get(sid, []):
+                if (m.get("meeting_service_type") in meeting_plan.PART_MEETING_TYPES[part] and m.get("status") == "scheduled"
+                        and body.start_date <= (m.get("meeting_date") or "")[:10] <= body.end_date
+                        and meeting_rules.check(m, rule, _today(), decisions) == "ask_status"):
+                    in_round_questions.append(meeting_rules.question(m, "ask_status"))
             parts[part] = {
                 "has_card_plan": snap is not None,
                 "card_planned_in": (snap or {}).get("planned_in"),
+                "card_months": card_months, "months": entry.get("months"),
+                # Booked for after the round (the "נשארו לשאר השנה" of the table counts them as used).
+                "after_round": sum(1 for m in meetings_by_school.get(sid, [])
+                                   if m.get("meeting_service_type") in meeting_plan.PART_MEETING_TYPES[part]
+                                   and m.get("status") in ("scheduled", "completed") and (m.get("meeting_date") or "")[:10] > body.end_date),
                 "planned_before": entry.get("planned_before") or 0, "planned_in": entry.get("planned_in"),
-                "offer": entry.get("offer", True), "held_before": held,
-                "carried": need["carried"], "ahead": need["ahead"],
+                "offer": bool(entry.get("offer")), "held": held,
+                "carried": held["gap"], "ahead": held["surplus"], "questions": held["questions"] + in_round_questions,
                 "allocation": year_row.get(f"meeting_allocation_{part}") if part in meeting_plan.PLAN_TYPES else None,
                 "physical_months": meeting_plan.physical_in(card, part, body.academic_year, start, end),
             }
+        card_parts = meeting_plan.MEETING_TYPE_PARTS.get(year_row.get("service_type") or "", [])
         rows.append({"school_id": sid, "school_name": school.get("name"), "city": school.get("city"),
                      "symbol": school.get("symbol"), "authority": school.get("authority"),
-                     "card_service_type": year_row.get("service_type"), "parts": parts})
+                     "card_service_type": year_row.get("service_type"), "parts": parts,
+                     # Every part of the card's service type, also those the round doesn't ask (shown greyed).
+                     "card_parts": card_parts,
+                     "separate_parts": _separate_part_advisors(school, card_parts, set(parts), exclusions),
+                     "allocations": {p: year_row.get(f"meeting_allocation_{p}") for p in meeting_plan.PLAN_TYPES}})
     rows.sort(key=lambda r: r["school_name"] or "")
+    advisor_ids = list({a for r in rows for ids in r["separate_parts"].values() for a in ids})
+    names: dict[str, str] = {}
+    if advisor_ids:
+        try:
+            names = {p["id"]: p.get("full_name") or p.get("email") or ""
+                     for p in db.table("profiles").select("id, full_name, email").in_("id", advisor_ids).execute().data or []}
+        except Exception as exc:
+            logger.warning("plan_preview advisor names failed (non-fatal): %s", exc)
+    for r in rows:
+        r["separate_parts"] = {part: [names.get(a, "") for a in ids] for part, ids in r["separate_parts"].items()}
     overlaps = []
+    months = [{"month": m, "start": max(meeting_plan.month_date(body.academic_year, m), start).isoformat(),
+               "end": min(meeting_plan.month_end(body.academic_year, m), end).isoformat()}
+              for m in meeting_plan.round_months(body.academic_year, start, end)]
+    if body.only_school_ids is not None:
+        return {"schools": rows, "overlaps": overlaps, "months": months}
     try:
         overlaps = _overlapping_rounds(db, user["org_id"], body.academic_year, body.start_date, body.end_date,
                                        school_ids, body.round_id, requirement["meeting_service_type"])
     except Exception as exc:
         logger.warning("plan_preview overlap check failed (non-fatal): %s", exc)
-    return {"schools": rows, "overlaps": overlaps}
+    return {"schools": rows, "overlaps": overlaps, "months": months}
 
 
 @router.post("/{round_id}/plan-refresh")
@@ -525,7 +790,7 @@ def refresh_round_plan(round_id: str, body: PlanRefreshIn, user: Annotated[dict,
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     if rnd.get("plan_mode") != "plan":
-        raise HTTPException(status_code=422, detail="הסבב אינו לפי תוכנית פגישות")
+        raise HTTPException(status_code=422, detail="הסבב אינו לפי תוכנית העבודה")
     ids = [sid for sid in dict.fromkeys(body.school_ids) if sid in set(rnd.get("school_ids") or [])]
     if not ids:
         return rnd
@@ -538,9 +803,40 @@ def refresh_round_plan(round_id: str, body: PlanRefreshIn, user: Annotated[dict,
             school_plan[sid] = fresh[sid]
         else:
             school_plan.pop(sid, None)
-    return db.table("meeting_rounds").update({
+    return _save_round(db, user, rnd, {
         "school_plan": school_plan, "updated_at": datetime.now(timezone.utc).isoformat(),
-    }).eq("id", round_id).execute().data[0]
+    }, body.conflict_resolutions)
+
+
+@router.get("/meeting-rules")
+def get_round_meeting_rules(user: Annotated[dict, Depends(get_current_user)]):
+    """The org's rule a new round starts from (null = none yet), and whether the caller may save it."""
+    _require_manager(user)
+    from routers.org_settings_router import _access
+    db = get_admin_client()
+    return {"rule": _org_rule(db, user["org_id"]), "can_edit": _access(db, user)[1]}
+
+
+@router.post("/{round_id}/meeting-decision")
+def decide_meeting(round_id: str, body: MeetingDecisionIn, user: Annotated[dict, Depends(get_current_user)]):
+    """"להחשיב?" — whether one recorded meeting of a school of the round counts, whatever its length."""
+    _require_manager(user)
+    with booking_lock.booking_locks([f"round-save:{round_id}"]):
+        db = get_admin_client()
+        rnd = _get_round(db, user, round_id)
+        rows = db.table("meetings").select("id, school_id").eq("id", body.meeting_id).execute().data or []
+        if not rows or rows[0]["school_id"] not in set(rnd.get("school_ids") or []):
+            raise HTTPException(status_code=404, detail="הפגישה לא נמצאה")
+        decisions = dict(rnd.get("counted_meetings") or {})
+        if body.counts is None:
+            decisions.pop(body.meeting_id, None)
+        else:
+            decisions.update(_clean_decisions(db, rnd.get("school_ids") or [], {body.meeting_id: body.counts}) or {})
+        saved = db.table("meeting_rounds").update({
+            "counted_meetings": decisions, "updated_at": datetime.now(timezone.utc).isoformat(),
+        }).eq("id", round_id).eq("org_id", user["org_id"]).execute().data[0]
+    _refresh_round_tasks(db, user["org_id"], round_id)
+    return {"counted_meetings": saved.get("counted_meetings") or {}}
 
 
 @router.get("/membership-alerts")
@@ -667,19 +963,22 @@ def update_round(round_id: str, body: RoundPatchIn, user: Annotated[dict, Depend
         if body.status not in ("active", "closed"):
             raise HTTPException(status_code=422, detail="סטטוס לא תקין")
         patch["status"] = body.status
+    if body.meeting_rules is not None:
+        try:
+            patch["meeting_rules"] = meeting_rules.normalize_round_rules(body.meeting_rules)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="כלל הפגישות לא תקין")
     if body.requirement is not None:
-        patch["requirement"] = _validate_requirement(body.requirement)
+        patch["requirement"] = _validate_requirement(body.requirement, get_admin_client(), user["org_id"])
     members = set(rnd.get("school_ids") or [])
     if body.criteria is not None or body.manual_school_ids is not None:
-        matched = task_logic.find_matching_schools(
-            user["org_id"], body.criteria or {}, rnd["academic_year"], manual_school_ids=body.manual_school_ids,
-        )
-        if not matched:
+        school_ids, manual_entries = _audience(
+            user["org_id"], body.criteria, rnd["academic_year"], body.manual_school_ids, body.manual_add_ids)
+        if not school_ids:
             raise HTTPException(status_code=422, detail="אין בתי ספר שעונים על הסינון")
-        school_ids = [m["school_id"] for m in matched]
         members = set(school_ids)
         patch["school_ids"] = school_ids
-        patch["auto_removed"] = round_membership.entries_after_manual_change(rnd, school_ids, rebuilt=True)
+        patch["auto_removed"] = round_membership.entries_after_manual_change(rnd, school_ids, rebuilt=True) or manual_entries
         patch["criteria"] = None if body.manual_school_ids is not None else (body.criteria or {})
         # Kept only for schools still in the round.
         patch["excluded_school_ids"] = [sid for sid in rnd.get("excluded_school_ids") or [] if sid in members]
@@ -711,6 +1010,8 @@ def update_round(round_id: str, body: RoundPatchIn, user: Annotated[dict, Depend
             plan, _missing = _build_school_plan(
                 user["org_id"], merged, merged.get("school_ids") or [], body.school_plan,
                 rnd.get("school_plan") or {}, dates_same and "requirement" not in patch,
+                # The manager just went through the check again; otherwise what was fixed stays.
+                keep_carried=body.school_plan is None and dates_same,
             )
             # Schools still without numbers show as "חסרה תוכנית" on the dashboard.
             patch["school_plan"] = plan
@@ -968,15 +1269,17 @@ def get_round_field_days(round_id: str, user: Annotated[dict, Depends(get_curren
     advisors: dict[str, dict] = {}
     for s in physical:
         row = durations.get(s["school_id"], {})
-        minutes = sum(row.get(f) or 60 for t in s["required_types"] for f in _DURATION_FIELDS.get(t, [])) or 60
-        minutes *= max(1, (rnd.get("requirement") or {}).get("count_per_school") or 1)
+        # The in-person meetings this school still lacks (each school's own count in a round by plan).
+        lacking = [p for p in s["parts"] if p["physical"] and p["booked"] < p["required"]]
+        minutes_of = [(p["advisor_ids"], (p["required"] - p["booked"]) * (sum(row.get(f) or 60 for f in _DURATION_FIELDS.get(p["type"], [])) or 60))
+                      for p in lacking]
         # Only the advisors who actually go to this school (when the round recorded who does).
         visiting = [aid for aid in s["advisor_ids"] if aid in visitors[s["school_id"]]] if s["school_id"] in visitors else s["advisor_ids"]
         for aid in visiting or ["__none__"]:
             a = advisors.setdefault(aid, {"advisor_id": aid, "schools": [], "minutes": 0, "days": []})
             a["schools"].append({"school_id": s["school_id"], "school_name": s["school_name"], "city": s.get("city"), "status": s["status"]})
-            if s["status"] not in ("done", "booked"):
-                a["minutes"] += minutes
+            # Only the meetings this advisor takes part in (a meeting with no advisor yet: whoever visits).
+            a["minutes"] += sum(n for ids, n in minutes_of if aid in ids or not ids or aid == "__none__")
     real_ids = [aid for aid in advisors if aid != "__none__"]
     if real_ids:
         days = (

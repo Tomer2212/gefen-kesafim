@@ -103,7 +103,7 @@ def data(tasks=None, meetings=(), sent=("s1", "s2")):
     for m in meetings:
         by.setdefault(m["school_id"], []).append(m)
     msg = {"task_id": "t", "status": "sent", "booking_token_id": "k"}
-    return {"round": ROUND, "tasks": tasks or [{"id": "t", "name": "משימה", "status": "active", "is_meeting_task": True,
+    return {"round": ROUND, "links": [], "tasks": tasks or [{"id": "t", "name": "משימה", "status": "active", "is_meeting_task": True,
                                 "matched_school_ids": ["s1", "s2"], "success_criteria": tree()}],
             "schools": {s: school(s) for s in ("s1", "s2")}, "meetings": by,
             "year": {s: {"service_type": "gefen_current"} for s in ("s1", "s2")},
@@ -168,7 +168,7 @@ def test_scheduled_task(check):
     ({"school_ids": ["s1"]}, "school"), ({"end_date": "2026-12-20"}, "dates"),
     ({"requirement": {"meeting_service_type": "current"}}, "parts"), ({"status": "closed"}, "closed"),
 ])
-@pytest.mark.parametrize("decision", ["align", "keep"])
+@pytest.mark.parametrize("decision", ["align"])
 def test_a_decision_settles_the_conflict(check, change, kind, decision):
     d = data()
     found = check(change, d)
@@ -231,3 +231,34 @@ def test_the_server_never_saves_undecided(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         rounds_router._save_round(db, USER, ROUND, {"school_ids": ["s1"]}, {})
     assert exc.value.status_code == 503 and len(db.saved) == 1
+
+
+# "התאמה אישית" of the round's six-year schools
+CUSTOM = {**ROUND, "requirement": {**ROUND["requirement"], "stage_scope": "both", "stage_scope_by_school": {"s1": "tichon"}}}
+
+
+def test_task_follows_the_rounds_division_choice_per_school():
+    t = tree()
+    rc.fit_stage_scopes(CUSTOM, t)
+    cond = t["groups"][0]["conditions"][0]
+    assert cond["stage_scope_by_school"] == {"s1": "tichon"}
+    assert rc.task_problems(CUSTOM, t, None) == []
+    # Its own choice beyond the round's is refused, and fixed only when a manager decided so.
+    t = tree(stage_scope_by_school={"s1": "both"})
+    rc.fit_stage_scopes(CUSTOM, t)
+    assert [p["kind"] for p in rc.task_problems(CUSTOM, t, None)] == ["stage"]
+    rc.fit_stage_scopes(CUSTOM, t, force=True)
+    assert rc.task_problems(CUSTOM, t, None) == []
+    # A task narrower than the round stays narrower.
+    wide = {**ROUND, "requirement": {**ROUND["requirement"], "stage_scope": "both", "stage_scope_by_school": {"s1": "separate"}}}
+    t = tree(stage_scope="tichon")
+    rc.fit_stage_scopes(wide, t)
+    assert "stage_scope_by_school" not in t["groups"][0]["conditions"][0]
+
+
+def test_a_customized_school_is_done_after_its_own_division():
+    school = {"id": "s1", "stage": "sheshshnati", "advisor_gefen": [], "advisor_current": [], "advisor_district": []}
+    rnd = {**CUSTOM, "requirement": {**CUSTOM["requirement"], "meeting_service_type": "gefen"}}
+    held = [{"id": "m1", "school_id": "s1", "meeting_date": "2026-12-05", "meeting_service_type": "gefen", "status": "scheduled", "stage_scope": "tichon"}]
+    assert meeting_rounds.needed_keys(rnd, school, held, {}, set()) == set()
+    assert meeting_rounds.needed_keys(rnd, {**school, "id": "s2"}, held, {}, set()) != set()

@@ -3,6 +3,7 @@ meeting_rounds.plan_detail). The examples are the ones agreed with the product o
 גפן): a round for Dec–Feb; a missed meeting from before is offered now or deferred, never dropped.
 Fully offline."""
 import sys
+import pytest
 from datetime import date
 from pathlib import Path
 
@@ -46,6 +47,10 @@ def snapshot(card, parts, offer=True):
 
 
 def row(rnd, sch, year_row, meetings=()):
+    # What's missing from before the round is fixed when it is saved (rounds_router._build_school_plan).
+    for part, e in ((rnd.get("school_plan") or {}).get("s1") or {}).items():
+        e.setdefault("carried", meeting_plan.held_before(
+            list(meetings), part, YEAR, date.fromisoformat(START), None if e.get("manual") else e["planned_before"], None, None, START)["gap"])
     cond = meeting_rounds.round_condition(rnd)
     plan = meeting_rounds.plan_detail(rnd, cond, sch, list(meetings), year_row)
     return meeting_rounds.school_status(cond, sch, list(meetings), year_row, set(), None, None, None, NOW, None, plan)
@@ -58,7 +63,7 @@ def test_alon_missed_september_is_offered_with_the_quarter_meeting():
     r = row(rnd, school(), year_row)
     assert r["required_count"] == 2
     part = r["plan"]["parts"]["gefen"]
-    assert (part["planned_before"], part["planned_in"], part["held_before"], part["carried"]) == (1, 1, 0, 1)
+    assert (part["planned_before"], part["planned_in"], part["carried"]) == (1, 1, 1)
     assert r["status"] == "untouched"
 
 
@@ -87,7 +92,7 @@ def test_a_cancelled_meeting_does_not_count():
     rnd = make_round({"s1": snapshot(card, ["gefen"])})
     # The fetch only returns scheduled/completed meetings; a cancelled one must not count either way.
     r = row(rnd, school(), year_row, [meeting("2026-09-10", status="cancelled")])
-    assert r["plan"]["parts"]["gefen"]["held_before"] == 0
+    assert r["plan"]["parts"]["gefen"]["carried"] == 1
     assert r["required_count"] == 2
 
 
@@ -97,7 +102,7 @@ def test_brosh_every_two_months_missed_november():
     rnd = make_round({"s1": snapshot(card, ["gefen"])})
     r = row(rnd, school(), year_row, [meeting("2026-09-20")])
     part = r["plan"]["parts"]["gefen"]
-    assert (part["planned_before"], part["held_before"], part["carried"], part["planned_in"]) == (2, 1, 1, 1)
+    assert (part["planned_before"], part["carried"], part["planned_in"]) == (2, 1, 1)
     assert r["required_count"] == 2
 
 
@@ -115,22 +120,22 @@ def test_gefen_school_two_parts_each_counted_on_its_own():
 
 def test_combined_meeting_counts_for_both_parts():
     card = {"gefen": {"09": 1}, "current": {"09": 1}}
-    assert meeting_plan.meetings_before([meeting("2026-09-05", "gefen_current")], "gefen", YEAR, date(2026, 12, 1)) == 1
-    assert meeting_plan.meetings_before([meeting("2026-09-05", "gefen_current")], "current", YEAR, date(2026, 12, 1)) == 1
+    assert len(meeting_plan.meetings_before([meeting("2026-09-05", "gefen_current")], "gefen", YEAR, date(2026, 12, 1))) == 1
+    assert len(meeting_plan.meetings_before([meeting("2026-09-05", "gefen_current")], "current", YEAR, date(2026, 12, 1))) == 1
     # Same advisors → one combined meeting asks as many as the larger part.
     by_type = meeting_plan.required_by_meeting_type(
-        {"gefen": {"planned_before": 0, "planned_in": 1}, "current": {"planned_before": 0, "planned_in": 3}}, {})
+        {"gefen": {"planned_before": 0, "planned_in": 1}, "current": {"planned_before": 0, "planned_in": 3}})
     assert by_type["gefen_current"] == 3
     assert card  # (fixture kept for readability)
 
 
-def test_meetings_ahead_of_the_plan_reduce_the_round():
+def test_meetings_beyond_the_plan_never_reduce_the_round():
     card = {"gefen": meeting_plan.spread(4)}
     year_row = {"service_type": "gefen", "meeting_plan": card}
     rnd = make_round({"s1": snapshot(card, ["gefen"])})
     r = row(rnd, school(), year_row, [meeting("2026-09-10"), meeting("2026-11-10")])
-    assert r["required_count"] == 0
-    assert r["status"] == "not_needed"
+    assert r["required_count"] == 1
+    assert r["status"] == "untouched"
 
 
 def test_school_without_numbers_is_a_problem_and_adds_nothing():
@@ -200,9 +205,10 @@ D = date.fromisoformat
 def windows_for(card, part="gefen", meetings=(), today=START, offer=True, entry=None):
     s, e = D(START), D(END)
     entry = entry or {**meeting_plan.snapshot_part(card, part, YEAR, s, e), "offer": offer}
-    held = meeting_plan.meetings_before(list(meetings), part, YEAR, s)
+    gap = meeting_plan.held_before(list(meetings), part, YEAR, s, None if entry.get("manual") else entry["planned_before"], None, None, START)["gap"]
+    entry = {**entry, "carried": gap}
     in_round = [m["meeting_date"] for m in meetings if START <= m["meeting_date"] <= END]
-    return meeting_plan.request_windows(card, entry, part, YEAR, s, e, held, in_round, D(today))
+    return meeting_plan.request_windows(card, entry, part, YEAR, s, e, in_round, D(today))
 
 
 def test_alon_gets_a_december_request_and_a_whole_round_one():
@@ -237,9 +243,19 @@ def test_nothing_is_sent_after_the_round_ended():
     assert windows_for({"gefen": meeting_plan.spread(4)}, today="2027-03-01") == []
 
 
-def test_meetings_ahead_of_the_plan_drop_requests():
+def test_meetings_beyond_the_plan_drop_no_request():
     card = {"gefen": meeting_plan.spread(4)}
-    assert windows_for(card, meetings=[meeting("2026-09-10"), meeting("2026-11-10")]) == []
+    assert windows_for(card, meetings=[meeting("2026-09-10"), meeting("2026-11-10")]) == [(D("2026-12-01"), D("2026-12-31"))]
+
+
+def test_a_missed_meeting_is_only_asked_when_the_manager_chose_to():
+    card = {"gefen": meeting_plan.spread(4)}
+    entry = meeting_plan.snapshot_part(card, "gefen", YEAR, D(START), D(END))
+    assert entry["offer"] is False
+    entry["carried"] = 1
+    need = meeting_plan.part_need(entry)
+    assert (need["carried"], need["required"]) == (1, 1)
+    assert meeting_plan.part_need({**entry, "offer": True})["required"] == 2
 
 
 def test_typed_in_number_is_spread_over_the_round():
@@ -252,7 +268,7 @@ def test_card_changed_after_the_snapshot_spreads_evenly():
     card = {"gefen": meeting_plan.spread(4)}
     s, e = D(START), D(END)
     entry = {**meeting_plan.snapshot_part(card, "gefen", YEAR, s, e), "planned_in": 2}  # manager raised it
-    w = meeting_plan.request_windows(card, entry, "gefen", YEAR, s, e, 1, [], s)
+    w = meeting_plan.request_windows(card, entry, "gefen", YEAR, s, e, [], s)
     assert len(w) == 2
 
 
@@ -267,6 +283,7 @@ def test_task_send_expands_a_round_plan_condition_into_requests():
     card = {"gefen": meeting_plan.spread(4)}
     year_row = {"service_type": "gefen", "meeting_plan": card}
     rnd = make_round({"s1": snapshot(card, ["gefen"])})
+    rnd["school_plan"]["s1"]["gefen"]["carried"] = 1
     cond = {"type": "meeting", "meeting_service_type": "gefen", "round_plan": True,
             "date_segments": [{"date_from": START, "date_to": END}]}
     out = _round_plan_requests(rnd, [cond], school(), [], year_row, D(START))
@@ -284,6 +301,7 @@ def test_task_progress_uses_the_schools_own_count():
     card = {"gefen": meeting_plan.spread(4)}
     year_row = {"service_type": "gefen", "meeting_plan": card}
     rnd = make_round({"s1": snapshot(card, ["gefen"])})
+    rnd["school_plan"]["s1"]["gefen"]["carried"] = 1
     cond = {"type": "meeting", "meeting_service_type": "gefen", "round_plan": True,
             "date_segments": [{"date_from": START, "date_to": END}]}
     c = meeting_rounds.with_round_plan(rnd, cond, school(), [], year_row)
@@ -298,6 +316,7 @@ def test_remaining_need_closes_requests_once_the_school_has_enough(monkeypatch):
     import task_logic
     card = {"gefen": meeting_plan.spread(4)}
     rnd = make_round({"s1": snapshot(card, ["gefen"])})
+    rnd["school_plan"]["s1"]["gefen"]["carried"] = 1
     sch = school()
     state = {"meetings": []}
     monkeypatch.setattr(task_logic, "_fetch_schools_and_meetings", lambda *a, **k: (
@@ -354,3 +373,36 @@ def test_physical_request_without_field_days_in_its_month_uses_the_rest_of_the_r
     assert ranges[0]["segments"][0]["start_date"] == "2027-01-12"
     assert ranges[0]["label"].endswith("עד 28/02")
     assert ranges[0]["round_plan_request"] is True
+
+
+# --- The round's own numbers per month (the "כמה פגישות" table by month) ---------------------
+
+def test_round_months_are_the_months_the_round_touches():
+    assert meeting_plan.round_months(YEAR, D("2026-12-10"), D("2027-01-31")) == ["12", "01"]
+    assert meeting_plan.round_months(YEAR, D(START), D(END)) == ["12", "01", "02"]
+    assert meeting_plan.months_in({"gefen": {"12": 1, "03": 1}}, "gefen", YEAR, D(START), D(END)) == {"12": 1}
+
+
+def test_clean_round_months():
+    s, e = D(START), D(END)
+    assert meeting_plan.clean_round_months({"01": 2, "12": 0, "02": 99}, YEAR, s, e) == {"01": 2, "02": meeting_plan.MAX_PER_MONTH}
+    assert meeting_plan.clean_round_months(None, YEAR, s, e) is None
+    with pytest.raises(ValueError):
+        meeting_plan.clean_round_months({"03": 1}, YEAR, s, e)
+
+
+def test_a_month_changed_in_the_round_sends_its_own_window():
+    card = {"gefen": {"12": 1}}
+    entry = {**meeting_plan.snapshot_part(card, "gefen", YEAR, D(START), D(END)), "planned_in": 2, "months": {"01": 1, "02": 1}}
+    assert windows_for(card, entry={**entry, "offer": False}) == [(D("2027-01-01"), D("2027-01-31")), (D("2027-02-01"), D("2027-02-28"))]
+
+
+def test_months_of_a_school_with_no_plan():
+    entry = {"planned_before": 0, "planned_in": 1, "offer": False, "manual": True, "source": "|", "months": {"02": 1}}
+    assert windows_for(None, entry=entry) == [(D("2027-02-01"), D("2027-02-28"))]
+
+
+def test_months_clip_to_a_round_that_starts_mid_month():
+    s, e = D("2026-12-10"), D("2027-01-31")
+    entry = {"planned_before": 0, "planned_in": 1, "offer": False, "manual": True, "source": "|", "months": {"12": 1}, "carried": 0}
+    assert meeting_plan.request_windows(None, entry, "gefen", YEAR, s, e, [], s) == [(s, D("2026-12-31"))]

@@ -17,7 +17,7 @@ const TASKS_REFRESH_MS = 60000;
 // bar above the table, and inline-expanding rows. "+ יצירת משימה" opens TaskTypeChooser, which
 // can route to either this track's wizard OR the person-tasks wizard (kept reachable from both
 // sub-tabs since the chooser is the single shared entry point).
-export default function AdminSchoolTasksTab() {
+export default function AdminSchoolTasksTab({ guardRef = null }) {
   const { openTask } = useTasks();
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -115,7 +115,7 @@ export default function AdminSchoolTasksTab() {
       </div>
 
       {view === "rounds" ? (
-        <RoundsView
+        <RoundsView guardRef={guardRef}
           academicYear={academicYear} openRoundId={openRoundId} setOpenRoundId={setOpenRoundId}
           onRoundsChanged={(list) => setRoundNames(Object.fromEntries(list.map(x => [x.id, x.name])))}
         />

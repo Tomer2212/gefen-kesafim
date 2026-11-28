@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useBlocker } from "react-router-dom";
 import axios from "axios";
 import { useCallNoteWindows } from "../../context/CallNoteWindowsContext";
@@ -7,6 +7,7 @@ import { UserMultiSelect } from "./UserMultiSelect";
 import { NotesPopover } from "./NotesPopover";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { counterpartLabels } from "../calls/CallRow";
+import RowActionsMenu from "../RowActionsMenu";
 
 function formatDuration(seconds) {
   if (!seconds) return "0:00";
@@ -112,6 +113,8 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
   const [draft, setDraft] = useState({ start_time: "", end_time: "", notes: "" });
   const [savingDraft, setSavingDraft] = useState(false);
   const [reassignOpenFor, setReassignOpenFor] = useState(null);
+  const reassignAnchorRef = useRef(null);
+  const closeReassignMenu = useCallback(() => setReassignOpenFor(null), []);
 
   async function load() {
     setLoading(true);
@@ -272,18 +275,20 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
                       className="text-slate-400 hover:text-blue-600 transition-colors" aria-label="הצג תמלול שיחה">📝</button>
                   ) : <span className="text-slate-300 text-xs">—</span>}
                   {otherMeetings.length > 0 && (
-                    <div className="relative">
-                      <button type="button" onClick={() => setReassignOpenFor(reassignOpenFor === c.call_id ? null : c.call_id)}
+                    <div>
+                      <button type="button" ref={reassignOpenFor === c.call_id ? reassignAnchorRef : undefined}
+                        onClick={() => setReassignOpenFor(reassignOpenFor === c.call_id ? null : c.call_id)}
+                        aria-haspopup="menu" aria-expanded={reassignOpenFor === c.call_id}
                         className="text-slate-400 hover:text-slate-700 text-xs" aria-label="העבר שיחה לפגישה אחרת" title="העבר לפגישה אחרת">↔</button>
                       {reassignOpenFor === c.call_id && (
-                        <div className="absolute left-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-xl shadow-lg py-1 min-w-[170px]" dir="rtl">
+                        <RowActionsMenu anchorRef={reassignAnchorRef} onClose={closeReassignMenu} className="min-w-[170px]">
                           {otherMeetings.map(om => (
                             <button key={om.id} type="button" onClick={() => reassignCall(c.call_id, om.id)}
                               className="w-full text-right px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 whitespace-nowrap">
                               העבר לפגישה {om.start_time || "—"}-{om.end_time || "—"}
                             </button>
                           ))}
-                        </div>
+                        </RowActionsMenu>
                       )}
                     </div>
                   )}

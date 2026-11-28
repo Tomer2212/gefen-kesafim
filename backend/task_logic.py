@@ -46,6 +46,7 @@ from academic_years import (
     resolve_inherited_year_admin,
 )
 import client_entities
+import meeting_rules
 from routers.schools_router import GOAL_DEFINITIONS, DIVISION_LABELS
 from supabase_client import get_admin_client, reset_admin_client
 
@@ -327,6 +328,7 @@ _ADVISOR_TABLES = {"gefen": "school_advisors_gefen", "current": "school_advisors
 
 def _fetch_schools_and_meetings(
     org_id: str, academic_year: str, only_school_ids: list[str] | None = None,
+    details_only: bool = False, meetings_from: str | None = None,
 ) -> tuple[list[dict], list[dict], dict[str, dict], dict[str, list[dict]], dict[str, list[dict]]]:
     """One bounded query for active schools, one for their year-admin-data rows, one for their
     meetings, one per advisor-type table (attached directly onto each school dict), one for
@@ -335,7 +337,9 @@ def _fetch_schools_and_meetings(
     schools_router.list_schools' enrichment queries. Returns
     (schools, meetings, year_map, goal_map, control_letter_map) — goal_map/control_letter_map
     are {school_id: [rows]}, same shape as _meetings_for_school expects for meetings.
-    only_school_ids narrows everything to those schools, for callers that know their audience."""
+    only_school_ids narrows everything to those schools, for callers that know their audience.
+    details_only skips the meetings, goals and letters (most of the time of a whole-org fetch);
+    meetings_from leaves out the meetings before that date, and the goals and letters."""
     if only_school_ids is not None and not only_school_ids:
         return [], [], {}, {}, {}
     for attempt in range(2):
@@ -376,14 +380,24 @@ def _fetch_schools_and_meetings(
                 year_map, resolve_inherited_year_admin(db, school_ids, academic_year), academic_year
             )
 
-            meetings = (
-                db.table("meetings")
-                .select("id, school_id, meeting_date, meeting_service_type, status, stage_scope, meeting_type, booking_token_id")
-                .in_("school_id", school_ids)
-                .in_("status", ["scheduled", "completed"])
-                .execute()
-                .data or []
-            )
+            meetings: list[dict] = []
+            if not details_only:
+                meetings_query = (
+                    db.table("meetings")
+                    .select("id, school_id, meeting_date, meeting_service_type, status, stage_scope, meeting_type, booking_token_id, "
+                            + meeting_rules.MEETING_COLUMNS)
+                    .in_("school_id", school_ids)
+                    .in_("status", ["scheduled", "completed"])
+                )
+                if meetings_from:
+                    meetings_query = meetings_query.gte("meeting_date", meetings_from)
+                meetings = meetings_query.execute().data or []
+            # A school's own "what counts as a meeting" rule travels with its meetings (meeting_rules).
+            for m in meetings:
+                meeting_rules_row = year_map.get(m["school_id"]) or {}
+                m["plan_rule"] = meeting_rules.clean_or_none((meeting_rules_row.get("meeting_plan") or {}).get("rules"))
+                m["card_minutes"] = {p: meeting_rules_row.get(f"meeting_duration_{'gefen' if p == 'takuma' else p}")
+                                     for p in meeting_rules.PARTS}
             # "מחליפה או נוספת?" answers (booking_requests.py) — read by _matching_meetings when a
             # task's progress is computed. Non-fatal: without them progress is exactly as before.
             try:
@@ -438,6 +452,9 @@ def _fetch_schools_and_meetings(
                 stats = stats_by_school.get(s["id"])
                 s["meetings_completed"] = stats["completed"] if stats else 0
                 s["meetings_hours"] = round((stats["total_minutes"] or 0) / 60, 1) if stats else 0
+
+            if details_only or meetings_from:
+                return schools, meetings, year_map, {}, {}
 
             goal_rows = (
                 db.table("school_goals")
@@ -566,6 +583,9 @@ def _matching_meetings(cond: dict, school_meetings: list[dict], task_token_ids: 
                 and not cond.get("count_any_meeting_type")):
             continue
         if require_additional and m.get("booking_token_id") not in task_token_ids:
+            continue
+        # A round with rules of what counts as a meeting (set by meeting_rounds, for its tasks too).
+        if cond.get("counting") and not meeting_rules.counts_in_round(m, cond["counting"]):
             continue
         out.append(m)
     return out
@@ -1253,6 +1273,14 @@ def invert_criteria(criteria: dict) -> dict | None:
     return {"groups": [{"conditions": inverted}]}
 
 
+def only_field_conditions(criteria: dict | None) -> bool:
+    """The filter reads only the school's details — no meetings, goals or letters needed."""
+    return all(
+        c.get("type") not in ("meeting", "goal", "control_letter")
+        for g in (criteria or {}).get("groups") or [] for c in g.get("conditions") or []
+    )
+
+
 def find_matching_schools(
     org_id: str, criteria: dict, academic_year: str = DEFAULT_ACADEMIC_YEAR,
     manual_school_ids: list[str] | None = None,
@@ -1261,7 +1289,8 @@ def find_matching_schools(
     manual_school_ids is given, in which case that explicit list IS the audience (bypasses
     criteria evaluation entirely) — the meeting-task wizard fast-path's "pick schools
     manually" mode."""
-    schools, meetings, year_map, goal_map, cl_map = _fetch_schools_and_meetings(org_id, academic_year)
+    details_only = manual_school_ids is not None or only_field_conditions(criteria)
+    schools, meetings, year_map, goal_map, cl_map = _fetch_schools_and_meetings(org_id, academic_year, details_only=details_only)
     if manual_school_ids is not None:
         wanted = set(manual_school_ids)
         return [

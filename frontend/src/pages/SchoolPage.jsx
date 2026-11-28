@@ -66,6 +66,7 @@ import DirectoryOnboardingPanel from "../components/DirectoryOnboardingPanel";
 import { DISTRICT_OPTIONS, isEntityClientType } from "../constants/clientEntities";
 import MeetingPlanModal from "../components/meetingPlan/MeetingPlanModal";
 import { planTypeSummary, allocationGap } from "../constants/meetingPlan";
+import SchoolRemovedModal from "../components/SchoolRemovedModal";
 
 const DIVISION_LABEL = {
   tikkon: "חטיבה עליונה",
@@ -531,35 +532,6 @@ function UnsavedChangesModal({ onSave, onDiscard, onCancel, saving }) {
   );
 }
 
-function RecycleBinInfoModal({ schoolName, onClose }) {
-  const { ref, handleKeyDown } = useFocusTrap(onClose);
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="recycle-modal-title">
-      <div ref={ref} onKeyDown={handleKeyDown} className="bg-white rounded-2xl shadow-2xl w-full max-w-md mx-4 p-6 flex flex-col gap-4 text-right" dir="rtl">
-        <div className="flex items-center gap-3">
-          <span className="text-2xl" aria-hidden="true">🗑️</span>
-          <h2 id="recycle-modal-title" className="text-lg font-bold text-slate-900">הועבר לסל המחזור</h2>
-        </div>
-        <p className="text-sm text-slate-700 leading-relaxed">
-          בית הספר <span className="font-semibold">{schoolName}</span> הועבר לסל המחזור ונתוניו יימחקו לחלוטין מהמערכת תוך 30 יום.
-        </p>
-        <p className="text-sm text-slate-700 leading-relaxed">
-          אם תרצו לשחזר את בית הספר, ניתן לבצע זאת בפרק הזמן הזה בלבד דרך אזור <span className="font-medium">ניהול ← בתי ספר ← סל מחזור</span>.
-        </p>
-        <div className="flex justify-end pt-1">
-          <button
-            onClick={onClose}
-            className="px-6 py-2 rounded-xl text-sm font-semibold bg-emerald-100 text-emerald-800 hover:bg-emerald-200 transition-colors"
-            autoFocus
-          >
-            אישור
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function SchoolDeleteConfirmModal({ schoolName, confirming, onConfirm, onCancel }) {
   const { ref, handleKeyDown } = useFocusTrap(onCancel);
   return (
@@ -571,7 +543,7 @@ function SchoolDeleteConfirmModal({ schoolName, confirming, onConfirm, onCancel 
           <h2 id="school-del-title" className="font-bold text-slate-900 text-lg">מחיקת בית ספר</h2>
           {schoolName && <p className="text-sm text-slate-500 mt-0.5">{schoolName}</p>}
         </div>
-        <p className="text-sm text-slate-600 leading-relaxed">מחיקת בית הספר תגרום למחיקת כלל הנתונים עליו לצמיתות.</p>
+        <p className="text-sm text-slate-600 leading-relaxed">בית הספר יוסר מרשימת הלקוחות. הפגישות והנתונים שלו לא נמחקים: הוא יחזור למאגר בתי הספר (או לסל המחזור, אם אינו במאגר), ואפשר להחזיר אותו.</p>
         <div className="flex gap-3">
           <button onClick={onConfirm} disabled={confirming}
             className="text-sm px-5 py-2 rounded-xl font-semibold text-white transition-colors disabled:opacity-60"
@@ -2981,8 +2953,11 @@ export default function SchoolPage() {
   // "מחיר כולל מע"מ" — synced with the same admin-table field on AdminPage's schools table
   // (both read/write the school_year_admin_data row for this school_id+academic_year).
   const [yearAdminData, setYearAdminData] = useState({});
-  // "תוכנית פגישות" editor open for this service type (gefen/current/district), or null.
+  // "תוכנית עבודה" editor open for this service type (gefen/current/district), or null.
   const [planModalType, setPlanModalType] = useState(null);
+  // Edit mode: plan, allocation and meeting length as edited, per year — saved only with "שמור
+  // שינויים" ({academic_year: {field: value}}).
+  const [meetingDrafts, setMeetingDrafts] = useState({});
   // Bumped when this school+year's row arrives — part of the `key` of the uncontrolled
   // (defaultValue) ליווי inputs, so they remount with the loaded value instead of keeping
   // an empty default and then saving it back on blur.
@@ -3209,7 +3184,7 @@ export default function SchoolPage() {
   const editDotsRef = useRef(null);
   const [showSchoolDeleteConfirm, setShowSchoolDeleteConfirm] = useState(false);
   const [deletingSchool, setDeletingSchool] = useState(false);
-  const [recycleInfoSchoolName, setRecycleInfoSchoolName] = useState(null);
+  const [removedInfo, setRemovedInfo] = useState(null);
   const [pendingStageScopeChoice, setPendingStageScopeChoice] = useState(false);
   // "חשבונות במערכת גפן" while editing — saved with PUT /schools/{id}/accounts, which also
   // re-derives schools.stage; editForm.stage follows the draft so the six-year contact rows
@@ -3265,7 +3240,20 @@ export default function SchoolPage() {
   const [requestSubmitting, setRequestSubmitting] = useState(false);
   const [requestMsg, setRequestMsg] = useState("");
 
+  const yearDraft = meetingDrafts[academicYear] || {};
+  const meetingField = f => (f in yearDraft ? yearDraft[f] : yearAdminData[f]);
+  function setMeetingField(f, v) {
+    setMeetingDrafts(p => ({ ...p, [academicYear]: { ...(p[academicYear] || {}), [f]: v } }));
+  }
+  const sameValue = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  // Another year's draft can't be compared with what's on screen — having one is enough.
+  const meetingDraftsDirty = Object.entries(meetingDrafts).some(([y, d]) =>
+    Object.keys(d).some(f => y !== academicYear || !sameValue(d[f], yearAdminData[f])));
+  useEffect(() => { if (!isEditing) setMeetingDrafts({}); }, [isEditing]);
+  useEffect(() => { setMeetingDrafts({}); }, [schoolId]);
+
   const isDirty = isEditing && originalForm !== null && (
+    meetingDraftsDirty ||
     JSON.stringify(editForm) !== JSON.stringify(originalForm)
     // Onboarding drafts count too — leaving with only them filled would drop them silently.
     || !!(onboarding && (onboarding.client_status || onboarding.service_type !== undefined))
@@ -3778,9 +3766,10 @@ export default function SchoolPage() {
   async function handleSchoolDelete() {
     setDeletingSchool(true);
     try {
-      await axios.delete(`/schools/${schoolId}`);
+      const res = await axios.delete(`/schools/${schoolId}`);
+      const status = res.data?.status;
       setShowSchoolDeleteConfirm(false);
-      setRecycleInfoSchoolName(school?.name || "");
+      setRemovedInfo({ schoolName: school?.name || "", ...(status === "directory" ? { directoryCount: 1 } : { recycleCount: 1 }) });
     } catch {
       setDeletingSchool(false);
     }
@@ -4062,6 +4051,15 @@ export default function SchoolPage() {
         ? null
         : parseInt(editForm.student_count, 10);
       await axios.put(`/schools/${schoolId}`, { ...editForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue }, SCHOOL_CARD_SURFACE);
+      if (managingAdvisors && meetingDraftsDirty) {
+        for (const [year, d] of Object.entries(meetingDrafts)) {
+          const changed = year === academicYear
+            ? Object.fromEntries(Object.entries(d).filter(([f, v]) => !sameValue(v, yearAdminData[f]))) : d;
+          if (!Object.keys(changed).length) continue;
+          await axios.put(`/schools/${schoolId}/year-admin-data`, changed, { params: { academic_year: year }, ...SCHOOL_CARD_SURFACE });
+          if (year === academicYear) setYearAdminData(prev => ({ ...prev, ...changed }));
+        }
+      }
       if (onboarding) {
         try {
           await axios.post(`/directory/client-list/${schoolId}`, {
@@ -4466,12 +4464,7 @@ export default function SchoolPage() {
         />
       )}
 
-      {recycleInfoSchoolName && (
-        <RecycleBinInfoModal
-          schoolName={recycleInfoSchoolName}
-          onClose={() => navigate("/", { replace: true })}
-        />
-      )}
+      {removedInfo && <SchoolRemovedModal {...removedInfo} onClose={() => navigate("/", { replace: true })} />}
 
       {uploadComparisonMeetingId && (
         <MeetingUploadComparisonModal
@@ -5259,32 +5252,28 @@ export default function SchoolPage() {
                                 <div className="min-w-0">
                                   <label htmlFor={`meeting-allocation-${key}`} className={stackedLabelCls}>הקצאת פגישות:</label>
                                   <input id={`meeting-allocation-${key}`} type="number" min="0"
-                                    key={`${schoolId}-${academicYear}-${yearAdminLoadVersion}-allocation-${key}`}
                                     className={editFieldCls(false, false)}
-                                    defaultValue={yearAdminData[`meeting_allocation_${key}`] ?? ""}
-                                    onBlur={e => {
-                                      const v = e.target.value === "" ? null : Number(e.target.value);
-                                      if (v !== (yearAdminData[`meeting_allocation_${key}`] ?? null)) saveYearAdminField(`meeting_allocation_${key}`, v);
-                                    }} />
+                                    value={meetingField(`meeting_allocation_${key}`) ?? ""}
+                                    onChange={e => setMeetingField(`meeting_allocation_${key}`, e.target.value === "" ? null : Number(e.target.value))} />
                                 </div>
 
                                 <div className="min-w-0">
-                                  <span className={stackedLabelCls}>תוכנית פגישות:</span>
+                                  <span className={stackedLabelCls}>תוכנית עבודה:</span>
                                   <div className="flex items-center gap-2 min-w-0">
-                                    <span className="text-sm text-slate-700 truncate" title={planTypeSummary(yearAdminData.meeting_plan, key) || undefined}>
-                                      {planTypeSummary(yearAdminData.meeting_plan, key) || "—"}
+                                    <span className="text-sm text-slate-700 truncate" title={planTypeSummary(meetingField("meeting_plan"), key) || undefined}>
+                                      {planTypeSummary(meetingField("meeting_plan"), key) || "—"}
                                     </span>
                                     <button type="button" onClick={() => setPlanModalType(key)}
                                       className="shrink-0 text-xs px-2.5 py-1 rounded-lg border border-slate-300 hover:bg-slate-50"
-                                      aria-label={`עריכת תוכנית פגישות ${label}`}>עריכה</button>
+                                      aria-label={`עריכת תוכנית עבודה ${label}`}>עריכה</button>
                                   </div>
                                 </div>
 
                                 <div className="min-w-0">
                                   <span className={stackedLabelCls}>זמן לפגישה:</span>
                                   <HourMinuteInput idPrefix={`meeting-duration-${key}`} label={`זמן לפגישה [${label}]`}
-                                    minutes={yearAdminData[`meeting_duration_${key}`] ?? null}
-                                    onChange={v => saveYearAdminField(`meeting_duration_${key}`, v)}
+                                    minutes={meetingField(`meeting_duration_${key}`) ?? null}
+                                    onChange={v => setMeetingField(`meeting_duration_${key}`, v)}
                                     inputClassName="w-11 text-sm text-center border rounded-md px-0.5 py-0.5 bg-transparent border-slate-300 focus:outline-none focus:ring-1 focus:border-blue-400 focus:ring-blue-100" />
                                 </div>
                               </div>
@@ -5300,11 +5289,12 @@ export default function SchoolPage() {
                   {planModalType && (
                     <MeetingPlanModal
                       types={[planModalType]}
-                      plan={yearAdminData.meeting_plan}
-                      allocations={{ [planModalType]: yearAdminData[`meeting_allocation_${planModalType}`] }}
-                      title={`תוכנית פגישות — ${TYPED_SERVICE_TYPES.find(t => t.key === planModalType)?.label}`}
+                      plan={meetingField("meeting_plan")}
+                      allocations={{ [planModalType]: meetingField(`meeting_allocation_${planModalType}`) }}
+                      saveLabel="אישור"
+                      title={`תוכנית עבודה — ${TYPED_SERVICE_TYPES.find(t => t.key === planModalType)?.label}`}
                       academicYear={academicYear}
-                      onSave={plan => { saveYearAdminField("meeting_plan", plan); setPlanModalType(null); }}
+                      onSave={plan => { setMeetingField("meeting_plan", plan); setPlanModalType(null); }}
                       onClose={() => setPlanModalType(null)}
                     />
                   )}
@@ -5681,7 +5671,7 @@ export default function SchoolPage() {
                               {yearAdminData[`meeting_allocation_${key}`] ?? "—"}
                             </span>
 
-                            <span className={labelCls}>תוכנית פגישות:</span>
+                            <span className={labelCls}>תוכנית עבודה:</span>
                             <span className={valCls(planTypeSummary(yearAdminData.meeting_plan, key))} style={valStyle(planTypeSummary(yearAdminData.meeting_plan, key))}>
                               {planTypeSummary(yearAdminData.meeting_plan, key) || "—"}
                               {(allocationGap(yearAdminData.meeting_plan, key, yearAdminData[`meeting_allocation_${key}`]) || 0) !== 0 && (
@@ -5914,6 +5904,7 @@ export default function SchoolPage() {
               activeSubTab={activeSubTab}
               academicYear={academicYear}
               logs={logs}
+              logsLoading={logsLoading}
               canEditAutomations={role === "owner" || role === "manager"}
             />
           )}

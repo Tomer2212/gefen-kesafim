@@ -1,5 +1,19 @@
 // "סבבי פגישות" — shared labels (backend/meeting_rounds.py STATUSES, in funnel order).
+import { useEffect, useState } from "react";
 import { MEETING_SERVICE_TYPE_LABELS } from "../tasks/taskShared";
+
+// Below 1024px the setup screen's side-by-side panels become tabs. One layout at a time: the
+// panels hold form fields, so they can't be in the page twice.
+export function useNarrow() {
+  const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 1023px)").matches);
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 1023px)");
+    const onChange = () => setNarrow(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return narrow;
+}
 
 export const ROUND_STATUS_META = {
   done: { label: "התקיימה", chip: "bg-emerald-100 text-emerald-800", bar: "bg-emerald-600" },
@@ -23,11 +37,16 @@ export const ROUND_PROBLEM_LABELS = {
   missing_contact: "חסר איש קשר",
   incomplete_meeting_config: "חסר יועץ או משך פגישה בכרטיס",
   opted_out: "הוסר/ה מרשימת התפוצה",
-  missing_plan: "חסרה תוכנית פגישות — יש למלא כמה פגישות",
+  missing_plan: "חסרה תוכנית עבודה — יש למלא כמה פגישות",
 };
 
 // A round "לפי תוכנית" — the parts a school's need is made of (backend/meeting_plan.py PART_LABELS).
 export const PLAN_PART_LABELS = { gefen: "גפן", current: "שוטף", district: "מחוז", takuma: "תקומה" };
+
+// "סמל 123456 · עירייה" — under a school's name wherever a round window names it.
+export function schoolTitle(school) {
+  return [school.symbol && `סמל ${school.symbol}`, school.authority].filter(Boolean).join(" · ");
+}
 
 // "Opened/received but did nothing" for this many days → suggested reminder.
 export const STALE_REQUEST_DAYS = 7;
@@ -72,7 +91,7 @@ export function requirementLabel(req, planMode = null) {
   const type = req.meeting_service_type === "by_service"
     ? `לפי סוג השירות בכרטיס${req.gefen_current_split === "separate" ? " (גפן+שוטף עם יועצים שונים: נפרדות)" : req.gefen_current_split === "combined" ? " (גפן+שוטף עם יועצים שונים: פגישה אחת)" : ""}`
     : `פגישת ${MEETING_SERVICE_TYPE_LABELS[req.meeting_service_type] || req.meeting_service_type}`;
-  const count = planMode === "plan" ? " · כמות לפי תוכנית הפגישות של כל בית ספר"
+  const count = planMode === "plan" ? " · כמות לפי תוכנית העבודה של כל בית ספר"
     : (req.count_per_school || 1) > 1 ? ` · ${req.count_per_school} פגישות לכל בית ספר` : "";
   return `${type}${count}`;
 }

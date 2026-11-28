@@ -22,6 +22,7 @@ import { CLIENT_TYPE_TABS, ENTITY_TYPE_LABELS } from "../constants/clientEntitie
 import ClientEntitiesTable from "../components/clients/ClientEntitiesTable";
 import { SegmentedControl } from "../components/common/SegmentedControl";
 import { TEXT_FMTS, CONTROL_LETTER_STATUS_FILTER_ORDER, dateToNum, numToISO, NUMBER_FILTER_OPERATORS, OPERATOR_LABEL, TEXT_FILTER_OPERATORS, fmtMoney, fmtPct2, fmtInt, formatMeetingHours, formatFilterValueLabel, describeColumnFilter, parseFilterInput, evalCond, evalTextCond, passesOneColumnFilter, passesAllColumnFilters, buildRowComparator, ColumnHeaderFilter, formatDDMMYY } from "../components/table/columnFilters";
+import SchoolRemovedModal from "../components/SchoolRemovedModal";
 
 // Tags school-data writes for the school card's "תיעוד פעולות" log (backend school_activity.py).
 const SURFACE_HEADERS = { headers: { "X-Client-Surface": "dashboard" } };
@@ -345,7 +346,7 @@ const ALLOCATION_COLUMNS = [
   { key: "meeting_duration_gefen",      label: "הקצאת זמן פגישה [גפן]" },
   { key: "meeting_duration_current",    label: "הקצאת זמן פגישה [שוטף]" },
   { key: "meeting_duration_district",   label: "הקצאת זמן פגישה [מחוז]" },
-  { key: "meeting_plan",                label: "תוכנית פגישות" },
+  { key: "meeting_plan",                label: "תוכנית עבודה" },
 ];
 const MEETINGS_DONE_COLUMNS = [
   { key: "meetings_completed",  label: 'סה"כ פגישות שבוצעו' },
@@ -472,7 +473,7 @@ const FILTER_COLUMN_META = [
   { key: "meeting_duration_gefen",      label: "הקצאת זמן פגישה [גפן]",   fmt: "hours" },
   { key: "meeting_duration_current",    label: "הקצאת זמן פגישה [שוטף]",  fmt: "hours" },
   { key: "meeting_duration_district",   label: "הקצאת זמן פגישה [מחוז]",  fmt: "hours" },
-  { key: "meeting_plan",                label: "תוכנית פגישות",           fmt: "text" },
+  { key: "meeting_plan",                label: "תוכנית עבודה",           fmt: "text" },
   { key: "control_letter_received_date",  label: "מכתב בקרה - תאריך קבלה",  fmt: "date" },
   { key: "control_letter_target_date",    label: "מכתב בקרה - תאריך יעד",   fmt: "date" },
   { key: "control_letter_days_to_answer", label: "מכתב בקרה - ימים לתשובה", fmt: "int"  },
@@ -1060,36 +1061,6 @@ function renderCellText(school, key, meetingsStats = {}, combo = null, activeSum
   }
 }
 
-function RecycleBinInfoModal({ count, onClose }) {
-  const { ref, handleKeyDown } = useFocusTrap(onClose);
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm"
-         role="dialog" aria-modal="true" aria-labelledby="recycle-modal-title">
-      <div ref={ref} onKeyDown={handleKeyDown}
-           className="bg-white rounded-2xl shadow-2xl w-full max-w-md mx-4 p-6 flex flex-col gap-4 text-right" dir="rtl">
-        <div className="flex items-center gap-3">
-          <span className="text-2xl" aria-hidden="true">🗑️</span>
-          <h2 id="recycle-modal-title" className="text-lg font-bold text-slate-900">הועברו לסל המחזור</h2>
-        </div>
-        <p className="text-sm text-slate-700 leading-relaxed">
-          {count === 1 ? "בית הספר הועבר לסל המחזור" : `${count} בתי ספר הועברו לסל המחזור`}
-          {" "}ונתוניהם יימחקו לחלוטין מהמערכת תוך 30 יום.
-        </p>
-        <p className="text-sm text-slate-700 leading-relaxed">
-          לשחזור ניתן לבצע זאת בפרק הזמן הזה בלבד דרך אזור{" "}
-          <span className="font-medium">ניהול ← בתי ספר ← סל מחזור</span>.
-        </p>
-        <div className="flex justify-end pt-1">
-          <button onClick={onClose} autoFocus
-            className="px-6 py-2 rounded-xl text-sm font-semibold bg-emerald-100 text-emerald-800 hover:bg-emerald-200 transition-colors">
-            אישור
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function DeleteConfirmModal({ title, subtitle, message, onConfirm, onCancel, confirming }) {
   const { ref, handleKeyDown } = useFocusTrap(onCancel);
   return (
@@ -1466,7 +1437,7 @@ export default function DashboardPage() {
   const [deletingSchool, setDeletingSchool] = useState(false);
   const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
-  const [recycleInfoCount, setRecycleInfoCount] = useState(0);
+  const [removedInfo, setRemovedInfo] = useState(null);
   const [trialInfo, setTrialInfo] = useState(null);
   const [onboardingDismissed, setOnboardingDismissed] = useState(null);
   const [isOwner, setIsOwner] = useState(false);
@@ -1585,9 +1556,11 @@ export default function DashboardPage() {
     // client singleton per process, and firing many deletes at once made them all fail
     // together (same root cause found and fixed for the bulk access-edit modal).
     const failedIds = [];
+    const removed = { directoryCount: 0, recycleCount: 0 };
     for (const id of ids) {
       try {
-        await axios.delete(`/schools/${id}`);
+        const res = await axios.delete(`/schools/${id}`);
+        removed[res.data?.status === "directory" ? "directoryCount" : "recycleCount"] += 1;
       } catch {
         failedIds.push(id);
       }
@@ -1600,8 +1573,10 @@ export default function DashboardPage() {
     });
     if (failedIds.length === 0) setSelectMode(false);
     await loadSchools();
-    const succeeded = ids.length - failedIds.length;
-    if (succeeded > 0) setRecycleInfoCount(succeeded);
+    if (ids.length > failedIds.length) {
+      const only = ids.length === 1 ? schools.find(sc => sc.id === ids[0]) : null;
+      setRemovedInfo({ ...removed, schoolName: only?.name || "" });
+    }
     setBulkDeleting(false);
   }
 
@@ -2647,19 +2622,14 @@ export default function DashboardPage() {
         <DeleteConfirmModal
           title="מחיקת בתי ספר"
           subtitle={`${selectedSchools.length} בתי ספר מסומנים`}
-          message="מחיקת בתי הספר תגרום למחיקת כלל הנתונים עליהם לצמיתות."
+          message="בתי הספר יוסרו מרשימת הלקוחות. הפגישות והנתונים שלהם לא נמחקים: הם יחזרו למאגר בתי הספר (או לסל המחזור, אם אינם במאגר), ואפשר להחזיר אותם."
           onConfirm={handleBulkDeleteConfirmed}
           onCancel={() => setShowBulkDeleteConfirm(false)}
           confirming={bulkDeleting}
         />
       )}
 
-      {recycleInfoCount > 0 && (
-        <RecycleBinInfoModal
-          count={recycleInfoCount}
-          onClose={() => setRecycleInfoCount(0)}
-        />
-      )}
+      {removedInfo && <SchoolRemovedModal {...removedInfo} onClose={() => setRemovedInfo(null)} />}
 
       {showBulkAccessModal && (
         <BulkAccessModal

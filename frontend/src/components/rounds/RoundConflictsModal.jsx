@@ -17,6 +17,7 @@ const KINDS = [
   { kind: "school", title: "בתי ספר שהוצאו מהסבב ועדיין נמצאים במשימה" },
   { kind: "parts", title: "פגישות שהמשימה ביקשה והסבב כבר לא כולל" },
   { kind: "dates", title: "תאריכים שמחוץ לסבב" },
+  { kind: "requests", title: "בקשות שנשלחו והסבב כבר לא צריך" },
   { kind: "scheduled", title: "משימות מתוזמנות שחורגות מהסבב" },
   { kind: "closed", title: "משימות פעילות בסבב שנסגר" },
 ];
@@ -27,10 +28,11 @@ export const EXCEPTION_KIND_LABELS = {
 };
 
 const ALIGN_EFFECT = {
-  school: "לא יקבל תזכורות, לא ייספר במשימה, והקישור ששלחנו ייחסם",
-  parts: "הפגישה לא תיספר כחסרה, לא תישלח עליה תזכורת, והקישור יפסיק להציע אותה",
+  school: "הם לא יקבלו תזכורות, לא ייספרו במשימה, והקישור שנשלח אליהם ייחסם",
+  parts: "הבקשה לפגישה תוסר מהמשימה ומהקישור",
   dates: "הקישור יציע רק תאריכים שבתוך הסבב",
-  scheduled: "התאריכים והיועצים הקובעים לעצמם יותאמו לסבב; אם סוג הפגישה אינו בסבב — המשימה לא תישלח",
+  requests: "הבקשה תוסר מהמשימה ומהקישור. בית ספר שעדיין צריך פגישה יופיע בסבב כ\"חסרה פגישה ולא נשלחה בקשה\", ותוכלו לשלוח לו בקשה חדשה",
+  scheduled: "התאריכים, החטיבות והיועצים הקובעים לעצמם יותאמו לסבב. אם סוג הפגישה אינו בסבב, המשימה לא תישלח",
   closed: "לא יישלחו תזכורות והקישורים ייחסמו, עד שהסבב ייפתח מחדש",
 };
 
@@ -49,8 +51,7 @@ function meetingText(m) {
 
 export default function RoundConflictsModal({ conflicts, intro, saveLabel, backLabel, busy, error, onSave, onClose }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
-  const [decisions, setDecisions] = useState({});
-  const [query, setQuery] = useState("");
+    const [query, setQuery] = useState("");
 
   const groups = useMemo(() => {
     const out = [];
@@ -64,12 +65,6 @@ export default function RoundConflictsModal({ conflicts, intro, saveLabel, backL
 
   const q = query.trim();
   const matches = c => !q || `${c.school_name || ""} ${c.symbol || ""} ${c.task_name || ""}`.includes(q);
-  const left = conflicts.filter(c => !decisions[c.id]).length;
-
-  function decide(items, value) {
-    setDecisions(prev => ({ ...prev, ...Object.fromEntries(items.map(c => [c.id, value])) }));
-  }
-
   function exportExcel() {
     const ws = XLSX.utils.json_to_sheet(conflicts.map(c => ({
       "משימה": c.task_name, "סוג": KINDS.find(k => k.kind === c.kind)?.title, "בית ספר": c.school_name || "", "סמל": c.symbol || "",
@@ -86,9 +81,9 @@ export default function RoundConflictsModal({ conflicts, intro, saveLabel, backL
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="round-conflicts-title" onKeyDown={handleKeyDown}
         className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col text-sm">
         <div className="px-6 py-4 border-b border-slate-100 flex flex-col gap-1">
-          <h2 id="round-conflicts-title" className="text-lg font-bold text-slate-800">בעיות — המשימות והסבב לא תואמים ({conflicts.length})</h2>
+          <h2 id="round-conflicts-title" className="text-lg font-bold text-slate-800">השינוי בסבב ישפיע על המשימות שלו</h2>
           <p className="text-slate-600">{intro}</p>
-          <p className="text-xs text-slate-500">פגישות שכבר נקבעו לא נמחקות ולא מבוטלות, בכל בחירה.</p>
+          <p className="text-sm text-slate-500">פגישות שכבר נקבעו לא נמחקות, והן מופיעות כאן רק לידיעה. לבתי הספר לא יישלח מייל על השינוי.</p>
         </div>
         <div className="px-6 pt-3 flex flex-wrap items-center gap-2">
           <label htmlFor="round-conflicts-search" className="sr-only">חיפוש בית ספר או משימה</label>
@@ -105,12 +100,8 @@ export default function RoundConflictsModal({ conflicts, intro, saveLabel, backL
                 <div className="bg-slate-50 rounded-t-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <span className="font-bold text-slate-800">{g.title}</span>
-                    <span className="block text-xs text-slate-600">משימה: {g.taskName} · {g.items.length} {g.items[0].school_id ? "בתי ספר" : ""}</span>
-                    <span className="block text-xs text-slate-500">"התאם לסבב": {ALIGN_EFFECT[g.kind]}.</span>
-                  </div>
-                  <div className="flex gap-1.5">
-                    <button type="button" onClick={() => decide(items, "align")} className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100">התאם את כולם לסבב</button>
-                    <button type="button" onClick={() => decide(items, "keep")} className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100">השאר את כולם כחריגים</button>
+                    <span className="block text-sm text-slate-600">משימה: {g.taskName} · {g.items[0].school_id ? (g.items.length === 1 ? "בית ספר אחד" : `${g.items.length} בתי ספר`) : ""}</span>
+                    <span className="block text-slate-700">מה יקרה: {ALIGN_EFFECT[g.kind]}.</span>
                   </div>
                 </div>
                 <ul className="divide-y divide-slate-100">
@@ -118,21 +109,12 @@ export default function RoundConflictsModal({ conflicts, intro, saveLabel, backL
                     <li key={c.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0">
                         {c.school_name && <span className="font-medium text-slate-800">{c.school_name}{c.symbol ? ` (${c.symbol})` : ""}</span>}
-                        {describe(c) && <span className="block text-xs text-slate-600">{describe(c)}</span>}
+                        {describe(c) && <span className="block text-sm text-slate-600">{describe(c)}</span>}
                         {c.meetings.map(m => (
                           <a key={m.id} href={`/school/${c.school_id}?tab=meetings`} target="_blank" rel="noreferrer"
-                            className="block text-xs text-blue-700 hover:underline">{meetingText(m)}</a>
+                            className="block text-sm text-blue-700 hover:underline">{meetingText(m)}</a>
                         ))}
                       </div>
-                      <fieldset className="flex gap-3 shrink-0">
-                        <legend className="sr-only">מה לעשות עם {c.school_name || c.task_name}</legend>
-                        {[["align", "התאם לסבב"], ["keep", "השאר במשימה כחריג"]].map(([v, l]) => (
-                          <label key={v} htmlFor={`${c.id}-${v}`} className="flex items-center gap-1 text-xs cursor-pointer">
-                            <input id={`${c.id}-${v}`} type="radio" name={c.id} checked={decisions[c.id] === v} onChange={() => decide([c], v)} className="accent-blue-600" />
-                            {l}
-                          </label>
-                        ))}
-                      </fieldset>
                     </li>
                   ))}
                 </ul>
@@ -141,10 +123,9 @@ export default function RoundConflictsModal({ conflicts, intro, saveLabel, backL
           })}
         </div>
         <div className="px-6 py-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-          <span role="status" className="text-xs text-slate-600">{left ? `נשארו ${left} להחלטה` : "הכול הוחלט"}</span>
-          {error && <span role="alert" className="text-xs text-red-600">{error}</span>}
+          {error && <span role="alert" className="text-sm text-red-600">{error}</span>}
           <div className="flex gap-2">
-            <button type="button" disabled={busy || left > 0} onClick={() => onSave(decisions)}
+            <button type="button" disabled={busy} onClick={() => onSave(Object.fromEntries(conflicts.map(x => [x.id, "align"])))}
               className="px-4 py-2 rounded-xl bg-blue-600 text-white disabled:opacity-40">{busy ? "שומר…" : saveLabel}</button>
             <button type="button" disabled={busy} onClick={onClose} className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-50">{backLabel}</button>
           </div>
@@ -154,7 +135,7 @@ export default function RoundConflictsModal({ conflicts, intro, saveLabel, backL
   );
 }
 
-export const CHANGE_INTRO = "השינוי עוד לא נשמר. הדברים הבאים נמצאים במשימות של הסבב, אבל ההגדרות החדשות של הסבב כבר לא כוללות אותם. בחרו מה לעשות עם כל אחד.";
+export const CHANGE_INTRO = "השינוי עוד לא נשמר. המשימות של הסבב כבר ביקשו את הדברים הבאים, והסבב לא יכלול אותם יותר. אם תאשרו, הם יוסרו מהמשימות מיד.";
 
 // A save of the round that may be refused over its tasks: run(resolutions) sends it; when refused,
 // the window opens and sends it again with the decisions (or with newly found conflicts asked too).
@@ -170,7 +151,7 @@ export function useRoundSave() {
     } catch (err) {
       const conflicts = roundConflictsOf(err);
       if (conflicts) {
-        setPending({ ...p, conflicts, decided: resolutions || {}, busy: false, error: resolutions ? "נוספו בעיות חדשות מאז — יש להחליט גם עליהן." : "" });
+        setPending({ ...p, conflicts, decided: resolutions || {}, busy: false, error: resolutions ? "בינתיים נוספו דברים לרשימה. בדקו אותה ואשרו שוב." : "" });
       } else if (p.conflicts) {
         setPending({ ...p, busy: false, error: "השמירה נכשלה — נסו שוב." });
       } else {
@@ -181,7 +162,7 @@ export function useRoundSave() {
 
   const modal = pending?.conflicts ? (
     <RoundConflictsModal key={pending.conflicts.map(c => c.id).join()} conflicts={pending.conflicts} intro={CHANGE_INTRO}
-      saveLabel="שמור את הסבב" backLabel="חזור לעריכת הסבב בלי לשמור" busy={pending.busy} error={pending.error}
+      saveLabel="לאשר ולשמור" backLabel="לחזור לעריכת הסבב" busy={pending.busy} error={pending.error}
       onSave={decisions => { const p = { ...pending, busy: true, error: "" }; setPending(p); attempt(p, { ...pending.decided, ...decisions }); }}
       onClose={() => { const p = pending; setPending(null); p.onCancel?.(); }} />
   ) : null;

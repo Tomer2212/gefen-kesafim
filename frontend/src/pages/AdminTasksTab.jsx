@@ -11,7 +11,7 @@ const SUB_TABS = [
 // 'משימות' tab (ניהול → משימות) — thin container with 2 sub-tabs: school-targeted tasks
 // (existing, AdminSchoolTasksTab.jsx) and person-targeted tasks (new, AdminPersonTasksTab.jsx).
 // Each sub-tab owns its own data/table/creation-wizard entry point independently.
-export default function AdminTasksTab() {
+export default function AdminTasksTab({ guardRef = null }) {
   // ?subtab= (alongside AdminPage.jsx's own ?tab=tasks) — a page refresh must land back on
   // whichever of "בתי ספר"/"אנשי הארגון" was open, same principle as ProfilePage.jsx's tabs.
   const [searchParams, setSearchParams] = useSearchParams();
@@ -42,7 +42,7 @@ export default function AdminTasksTab() {
         ))}
       </div>
 
-      {subTab === "schools" ? <AdminSchoolTasksTab /> : <AdminPersonTasksTab />}
+      {subTab === "schools" ? <AdminSchoolTasksTab guardRef={guardRef} /> : <AdminPersonTasksTab />}
     </div>
   );
 }

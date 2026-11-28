@@ -14,6 +14,7 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 
 import meeting_plan
+import meeting_rules
 import task_logic
 
 _log = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ def round_condition(rnd: dict) -> dict:
         "gefen_current_split": req.get("gefen_current_split"),
         "date_segments": [{"date_from": rnd["start_date"], "date_to": rnd["end_date"]}],
         "stage_scope": req.get("stage_scope"),
+        "stage_scope_by_school": req.get("stage_scope_by_school") or None,
         "explicit_stage_scope_only": True,
     }
     count = int(req.get("count_per_school") or 1)
@@ -45,7 +47,17 @@ def round_condition(rnd: dict) -> dict:
         cond["advisor_exclusions"] = rnd["advisor_exclusions"]
     if rnd.get("part_exclusions"):
         cond["school_part_exclusions"] = rnd["part_exclusions"]
+    counting = round_counting(rnd)
+    if counting:
+        cond["counting"] = counting
     return cond
+
+
+def round_counting(rnd: dict) -> dict | None:
+    """Which meetings fill the round's needs (meeting_rules); None = all of them (older rounds)."""
+    if not (rnd.get("meeting_rules") or {}).get("rule"):
+        return None
+    return {"rules": rnd["meeting_rules"], "decisions": rnd.get("counted_meetings") or {}}
 
 
 def round_school_ids(rnd: dict) -> list[str]:
@@ -82,7 +94,7 @@ def _fetch_round_requests(db, round_id: str) -> tuple[list[dict], dict[str, dict
                       if m.get("booking_token_id")})
     if token_ids:
         rows = (
-            db.table("meeting_booking_tokens").select("id, first_viewed_at, expires_at, closed_message")
+            db.table("meeting_booking_tokens").select("id, first_viewed_at, expires_at, closed_message, dropped_keys")
             .in_("id", token_ids).execute().data or []
         )
         tokens = {t["id"]: t for t in rows}
@@ -245,6 +257,7 @@ def school_rule(ctx: dict | None, task: dict, school: dict, school_meetings: lis
         "exception": kept_school or bool(keep_parts) or bool(ex.get("dates")),
         "needed": None if kept_school else needed_keys(rnd, school, school_meetings, year_row, ctx["token_ids"]),
         "keep_parts": keep_parts,
+        "counting": None if kept_school else round_counting(rnd),
         "window": None if kept_school or ex.get("dates") else (rnd["start_date"], rnd["end_date"]),
     }
 
@@ -274,6 +287,8 @@ def apply_round_rule(rule: dict | None, cond: dict) -> dict:
     if not rule or cond.get("type") != "meeting":
         return cond
     out = {**cond, "_round": {"needed": rule["needed"], "keep_parts": rule["keep_parts"]}}
+    if rule.get("counting"):
+        out["counting"] = rule["counting"]
     if cond.get("date_segments"):
         out["date_segments"] = trim_segments(cond["date_segments"], rule["window"], "date_from", "date_to")
     return out
@@ -316,9 +331,7 @@ def plan_detail(rnd: dict, cond: dict, school: dict, school_meetings: list[dict]
     expanded, _self = task_logic.expand_for_school_detail(cond, school, year_row)
     parts = meeting_plan.parts_for_types([c["meeting_service_type"] for c in expanded])
     entry = (rnd.get("school_plan") or {}).get(school["id"]) or {}
-    start = date.fromisoformat(rnd["start_date"])
     card_plan = (year_row or {}).get("meeting_plan")
-    held = {p: meeting_plan.meetings_before(school_meetings, p, rnd["academic_year"], start) for p in parts}
     out_parts: dict[str, dict] = {}
     missing = False
     changed = False
@@ -328,7 +341,7 @@ def plan_detail(rnd: dict, cond: dict, school: dict, school_meetings: list[dict]
             missing = True
             out_parts[p] = {"missing": True, "has_card_plan": bool(meeting_plan.type_total(card_plan, p))}
             continue
-        need = meeting_plan.part_need(e, held[p])
+        need = meeting_plan.part_need(e)
         has_card = p in meeting_plan.PLAN_TYPES and bool(meeting_plan.type_total(card_plan, p))
         if e.get("manual"):
             part_changed = has_card  # a plan was added to the card since the number was typed in
@@ -337,10 +350,10 @@ def plan_detail(rnd: dict, cond: dict, school: dict, school_meetings: list[dict]
         changed = changed or part_changed
         out_parts[p] = {
             "planned_before": e.get("planned_before") or 0, "planned_in": e.get("planned_in") or 0,
-            "offer": e.get("offer", True), "manual": bool(e.get("manual")), "held_before": held[p],
+            "offer": bool(e.get("offer")), "manual": bool(e.get("manual")),
             **need, "changed": part_changed,
         }
-    by_type = None if missing else meeting_plan.required_by_meeting_type({p: entry[p] for p in parts}, held)
+    by_type = None if missing else meeting_plan.required_by_meeting_type({p: entry[p] for p in parts})
     return {"cond": {**cond, "required_count_by_type": by_type} if by_type is not None else cond,
             "parts": out_parts, "missing": missing, "changed": changed}
 
@@ -417,6 +430,20 @@ def school_status(
         for p in parts:
             p["required"] = p["booked"] = 0
     missing_parts = [p for p in parts if p["booked"] < p["required"]]
+    # Meetings in the round's dates that don't count under its rule (short ones, or decided so).
+    counting = cond.get("counting")
+    uncounted = []
+    if counting and types:
+        types_asked = set().union(*(set(task_logic.meeting_parts(t)) for t in types))
+        uncounted = [
+            {"id": m["id"], "date": m["meeting_date"], "service_type": m.get("meeting_service_type"),
+             "planned": meeting_rules.planned_minutes(m), "actual": round(meeting_rules.actual_minutes(m)),
+             "decided": str(m["id"]) in counting["decisions"]}
+            for m in school_meetings
+            if m.get("meeting_date") and task_logic._date_in_cond_window(m["meeting_date"], cond)
+            and types_asked & set(task_logic.meeting_parts(m.get("meeting_service_type")))
+            and not meeting_rules.counts_in_round(m, counting)
+        ]
 
     if not_needed:
         status = "not_needed"  # the round needs none of its meetings ("פגישה לא נדרשת בסבב")
@@ -455,6 +482,7 @@ def school_status(
         "card_service_type": (year_row or {}).get("service_type"),
         "gefen_current_same": bool(school.get("advisor_gefen_current_same")),
         "required_count": required, "booked_count": have,
+        "uncounted_meetings": uncounted,
         # A round "לפי תוכנית": per part — planned before/in the round, held before it, missing from
         # before (carried, asked now only when offer), and whether the card's plan changed since.
         "plan": None if plan is None else {"parts": plan["parts"], "missing": plan["missing"], "changed": plan["changed"]},
@@ -497,7 +525,9 @@ def _needed_and_asked(rnd: dict, school: dict, school_meetings: list[dict], year
     for m in (msg or {}).get("by_task") or ([msg] if msg else []):
         task = tasks_by_id.get(m.get("task_id"))
         if task and _is_open_request(m, tokens.get(m.get("booking_token_id")), now_iso):
-            asked |= task_asks_needed(task, needed, school, year_row)
+            # Requests removed from this link because the round changed (round_requests.drop).
+            gone = {tuple(k) for k in (tokens.get(m.get("booking_token_id")) or {}).get("dropped_keys") or []}
+            asked |= task_asks_needed(task, needed, school, year_row) - gone
     return needed, asked
 
 
@@ -647,6 +677,9 @@ def with_round_plan(rnd: dict | None, cond: dict, school: dict, school_meetings:
         return cond
     detail = plan_detail(rnd, round_condition(rnd), school, school_meetings, year_row)
     by_type = detail["cond"].get("required_count_by_type")
+    counting = round_counting(rnd)
+    if counting:
+        cond = {**cond, "counting": counting}
     return {**cond, "required_count_by_type": by_type} if by_type is not None else cond
 
 
@@ -663,9 +696,8 @@ def plan_request_windows(rnd: dict, cond: dict, school: dict, school_meetings: l
         e = entry.get(part)
         if not isinstance(e, dict):
             continue
-        held = meeting_plan.meetings_before(school_meetings, part, rnd["academic_year"], start)
         windows = meeting_plan.request_windows(
-            (year_row or {}).get("meeting_plan"), e, part, rnd["academic_year"], start, end, held, in_round, today,
+            (year_row or {}).get("meeting_plan"), e, part, rnd["academic_year"], start, end, in_round, today,
         )
         if len(windows) > len(best):
             best = windows
