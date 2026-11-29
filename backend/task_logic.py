@@ -100,10 +100,10 @@ GOAL_DEFS = [d for d in GOAL_DEFINITIONS if d["kind"] in ("planning", "reporting
 GOAL_VALUE_OPTIONS = ["yes", "no", "unset"]
 GOAL_VALUE_LABELS = {"yes": "כן", "no": "לא", "unset": "טרם הוגדר"}
 CONTROL_LETTER_FIELDS = {"status": "select", "received_date": "text", "days_to_answer": "number", "notes": "text"}
-CONTROL_LETTER_STATUS_OPTIONS = ["in_progress", "problem", "handled_1", "further_fix", "handled_2"]
+CONTROL_LETTER_STATUS_OPTIONS = ["in_progress", "problem", "handled_1", "further_fix", "handled_2", "ok"]
 CONTROL_LETTER_STATUS_LABELS = {
     "in_progress": "בתהליך", "problem": "בעיה", "handled_1": "טופל 1",
-    "further_fix": "תיקון נוסף", "handled_2": "טופל 2",
+    "further_fix": "תיקון נוסף", "handled_2": "טופל 2", "ok": "תקין",
 }
 CONTROL_LETTER_FIELD_LABELS = {
     "status": "סטטוס", "received_date": "תאריך קבלה", "days_to_answer": "ימים למענה", "notes": "הערות",
@@ -471,6 +471,7 @@ def _fetch_schools_and_meetings(
             cl_rows = (
                 db.table("control_letters")
                 .select("school_id, division_type, received_date, days_to_answer, status, notes")
+                .eq("academic_year", academic_year)
                 .in_("school_id", school_ids)
                 .execute()
                 .data or []

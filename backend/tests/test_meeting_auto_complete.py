@@ -155,7 +155,7 @@ def _put(monkeypatch, db, body):
     monkeypatch.setattr(schools_router.meeting_activity, "log_meeting_activity", lambda *a, **k: None)
     monkeypatch.setattr(schools_router.graph_client, "calendar_sync_lock", no_calendar)
     user = {"id": "u1", "role": "owner", "org_id": ORG}
-    schools_router.update_meeting(SCHOOL, MID, body, user)
+    schools_router.update_meeting(SCHOOL, MID, body, user, schools_router.BackgroundTasks())
     return db.written
 
 

@@ -46,6 +46,28 @@ def get_closure_window(academic_year: str) -> tuple[date, date]:
     return date(closing_year, 6, 1), date(closing_year, 12, 31)
 
 
+def has_academic_year_ended(academic_year: str, today: date | None = None) -> bool:
+    """True once `academic_year` is over (today, Israel time, is after its Aug 31). Gates
+    "מכתב בקרה" edits: a year's control letter arrives only after the year ends, so its data
+    may be written from Sep 1 of the following year. Unknown labels -> False (never open).
+    Mirrored by frontend/src/constants/academicYears.js hasAcademicYearEnded."""
+    if academic_year not in _ACADEMIC_YEAR_START_GREGORIAN:
+        return False
+    if today is None:
+        from zoneinfo import ZoneInfo
+        from datetime import datetime
+        today = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    _, end = get_academic_year_date_range(academic_year)
+    return today > end
+
+
+def latest_ended_academic_year(today: date | None = None) -> str | None:
+    """The most recent known academic year that has already ended (today: תשפ"ו) — the year
+    whose control letter is being handled now. None when none has ended."""
+    ended = [y for y in ACADEMIC_YEARS if has_academic_year_ended(y, today)]
+    return ended[-1] if ended else None
+
+
 def get_previous_academic_year(academic_year: str) -> str | None:
     """The academic year immediately preceding `academic_year` (e.g. תשפ"ז -> תשפ"ו).
     Manually maintained — extend _ACADEMIC_YEAR_PREVIOUS when ACADEMIC_YEARS grows.

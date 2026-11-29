@@ -5985,7 +5985,7 @@ export default function SchoolPage() {
           )}
 
           {activeTab === "control_letter" && (
-            <ControlLetterTab schoolId={schoolId} schoolStage={school?.stage} accounts={tabAccounts} />
+            <ControlLetterTab schoolId={schoolId} schoolStage={school?.stage} accounts={tabAccounts} academicYear={academicYear} />
           )}
         </div>
       </div>

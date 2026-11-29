@@ -421,8 +421,8 @@ const ADMIN_DATA_COLUMNS = [
   { key: "quarterly_notes_4", label: "הערות רבעוניות - רבעון 4" },
 ];
 
-// "מכתב בקרה" columns — sourced from school.control_letters (one fixed row per division,
-// embedded on the schools list, same as year_closure). A school may have 2 rows (שש-שנתי);
+// "מכתב בקרה" columns — sourced from the selected year's control letters (one row per
+// division, embedded as `control_letters` on that year's GET /schools/year-admin-data entry). A school may have 2 rows (שש-שנתי);
 // this compact table shows a single picked value (see pickPrimaryControlLetter in
 // DashboardPage.jsx) and is read-only here — editing happens per-division from the school's
 // own "מכתב בקרה" tab, where each division has its own row.
@@ -504,8 +504,8 @@ function pickPrimaryControlLetter(rows) {
   }, null);
 }
 
-function controlLetterFieldValue(school, field) {
-  const primary = pickPrimaryControlLetter(school.control_letters);
+function controlLetterFieldValue(yad, field) {
+  const primary = pickPrimaryControlLetter(yad?.control_letters);
   if (!primary) return null;
   if (field === "target_date") return addDaysISO(primary.received_date, primary.days_to_answer);
   return primary[field] ?? null;
@@ -2219,15 +2219,15 @@ const SchoolRow = memo(function SchoolRow({
           );
         }
         if (key === "control_letter_received_date" || key === "control_letter_target_date") {
-          const iso = controlLetterFieldValue(school, key === "control_letter_target_date" ? "target_date" : "received_date");
+          const iso = controlLetterFieldValue(yad, key === "control_letter_target_date" ? "target_date" : "received_date");
           return bc(iso ? formatDDMMYY(iso) : "—");
         }
         if (key === "control_letter_days_to_answer") {
-          const v = controlLetterFieldValue(school, "days_to_answer");
+          const v = controlLetterFieldValue(yad, "days_to_answer");
           return bc(v ?? "—");
         }
         if (key === "control_letter_status") {
-          const v = controlLetterFieldValue(school, "status");
+          const v = controlLetterFieldValue(yad, "status");
           const s = CONTROL_LETTER_STATUS_MAP[v || ""] || CONTROL_LETTER_STATUS_MAP[""];
           return bc(
             v ? (
@@ -2239,7 +2239,7 @@ const SchoolRow = memo(function SchoolRow({
           );
         }
         if (key === "control_letter_notes") {
-          const text = controlLetterFieldValue(school, "notes") || "";
+          const text = controlLetterFieldValue(yad, "notes") || "";
           return bc(
             <span title={text} className="truncate max-w-[160px] block">
               {text ? (text.length > 30 ? `${text.slice(0, 30)}…` : text) : "—"}
@@ -2248,8 +2248,8 @@ const SchoolRow = memo(function SchoolRow({
         }
         if (key === "control_letter_original_file" || key === "control_letter_response_file") {
           const kind = key === "control_letter_original_file" ? "original" : "response";
-          const fileName = controlLetterFieldValue(school, `${kind}_letter_file_name`);
-          const primary = pickPrimaryControlLetter(school.control_letters);
+          const fileName = controlLetterFieldValue(yad, `${kind}_letter_file_name`);
+          const primary = pickPrimaryControlLetter(yad?.control_letters);
           return bc(
             fileName && primary ? (
               <button
@@ -3254,16 +3254,20 @@ export default function AdminPage() {
   async function downloadControlLetterFile(schoolId, divisionType, kind, fileName) {
     try {
       const res = await axios.get(`/schools/${schoolId}/control-letters/${divisionType}/${kind}-file`, {
+        params: { academic_year: adminAcademicYear },
         responseType: "blob",
       });
       const url = URL.createObjectURL(res.data);
       const a = document.createElement("a");
       a.href = url;
       a.download = fileName || "control-letter.pdf";
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      // Revoking at once can cancel the download in some browsers.
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
-      /* non-fatal */
+      window.alert("הורדת הקובץ נכשלה — נסו שוב בעוד רגע");
     }
   }
 
@@ -4559,16 +4563,16 @@ export default function AdminPage() {
         return yad[key] === true ? 2 : yad[key] === false ? 1 : 0;
       case "contract_file": return yad.contract_file_name || "";
       case "meeting_plan": return planSummary(yad.meeting_plan);
-      case "control_letter_received_date": return formatDDMMYY(controlLetterFieldValue(school, "received_date"));
-      case "control_letter_target_date": return formatDDMMYY(controlLetterFieldValue(school, "target_date"));
-      case "control_letter_days_to_answer": return controlLetterFieldValue(school, "days_to_answer") ?? -1;
+      case "control_letter_received_date": return formatDDMMYY(controlLetterFieldValue(yad, "received_date"));
+      case "control_letter_target_date": return formatDDMMYY(controlLetterFieldValue(yad, "target_date"));
+      case "control_letter_days_to_answer": return controlLetterFieldValue(yad, "days_to_answer") ?? -1;
       case "control_letter_status": {
-        const v = controlLetterFieldValue(school, "status");
+        const v = controlLetterFieldValue(yad, "status");
         return v ? (CONTROL_LETTER_STATUS_MAP[v]?.label || v) : "";
       }
-      case "control_letter_notes": return controlLetterFieldValue(school, "notes") || "";
-      case "control_letter_original_file": return controlLetterFieldValue(school, "original_letter_file_name") || "";
-      case "control_letter_response_file": return controlLetterFieldValue(school, "response_letter_file_name") || "";
+      case "control_letter_notes": return controlLetterFieldValue(yad, "notes") || "";
+      case "control_letter_original_file": return controlLetterFieldValue(yad, "original_letter_file_name") || "";
+      case "control_letter_response_file": return controlLetterFieldValue(yad, "response_letter_file_name") || "";
       case "service_type": {
         const opt = SERVICE_TYPE_OPTIONS.find(o => o.value === yad.service_type);
         return opt ? opt.label : (yad.service_type || "");

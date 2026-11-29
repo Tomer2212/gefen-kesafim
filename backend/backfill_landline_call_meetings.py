@@ -24,10 +24,12 @@ from routers.calls_router import _phone_suffix, _pull_org_calls  # noqa: E402
 from routers.schools_router import (  # noqa: E402
     _CONTACT_PHONE_FIELDS,
     _CONTACT_PHONES_SELECT,
-    _CONTACT_RESYNC_LOOKBACK_DAYS,
     _maybe_auto_complete_meeting,
     _recompute_meeting_call_activity,
 )
+
+# The window this backfill used (the contact resync's own window at the time).
+_CONTACT_RESYNC_LOOKBACK_DAYS = 30
 
 
 def _has_landline(school: dict) -> bool:

@@ -19,7 +19,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, UploadFile, File
 from fastapi.responses import Response
 from openpyxl import load_workbook, Workbook
 from pydantic import BaseModel, field_validator
@@ -991,8 +991,17 @@ def export_missing_contacts(body: ExportMissingContactsIn, user: Annotated[dict,
     )
 
 
+def _resync_calls_if_phones_changed(background_tasks: BackgroundTasks, org_id: str, before: dict, patch: dict) -> None:
+    """A contact phone saved here may belong to calls on the school's past meetings too
+    (same as saving it on the school card)."""
+    phones = _schools_router._school_phone_suffixes
+    if phones(before) != phones({**before, **patch}):
+        background_tasks.add_task(_schools_router._resync_school_meetings_after_contact_change, org_id, before["id"])
+
+
 @router.post("/contacts/import")
-async def import_missing_contacts(user: Annotated[dict, Depends(get_current_user)], file: UploadFile = File(...)):
+async def import_missing_contacts(user: Annotated[dict, Depends(get_current_user)], background_tasks: BackgroundTasks,
+                                  file: UploadFile = File(...)):
     """Parses the completed export-missing file back and writes the filled contact fields into
     `schools`, matched by סמל מוסד (symbol) — mirrors the header-detection/per-row-error
     convention of schools_router.import_schools, but updates existing schools instead of
@@ -1033,6 +1042,7 @@ async def import_missing_contacts(user: Annotated[dict, Depends(get_current_user
                 db, school_id=school_rows[0]["id"], org_id=user["org_id"], actor_id=user["id"],
                 source="tasks_contacts_import", action="updated", before=school_rows[0], after=patch,
             )
+            _resync_calls_if_phones_changed(background_tasks, user["org_id"], school_rows[0], patch)
             updated += 1
     return {"updated": updated, "errors": errors}
 
@@ -3908,7 +3918,8 @@ class ContactInfoIn(BaseModel):
 
 
 @router.put("/{task_id}/schools/{school_id}/contact-info")
-def put_school_contact_info(task_id: str, school_id: str, body: ContactInfoIn, user: Annotated[dict, Depends(get_current_user)]):
+def put_school_contact_info(task_id: str, school_id: str, body: ContactInfoIn, user: Annotated[dict, Depends(get_current_user)],
+                            background_tasks: BackgroundTasks):
     """Fills in the email/phone for whichever contact role the task's recipient_role actually
     resolves to on this school — needed because 'meeting_coordinator' is an indirection (it
     points at a *different* fixed role per school), so the missing-contact modal can't know
@@ -3942,6 +3953,7 @@ def put_school_contact_info(task_id: str, school_id: str, body: ContactInfoIn, u
             db, school_id=school_id, org_id=user["org_id"], actor_id=user["id"],
             source="task_resolution", action="updated", before=school, after=patch,
         )
+        _resync_calls_if_phones_changed(background_tasks, user["org_id"], school, patch)
     return {"ok": True, "resolved_role": resolved_role}
 
 

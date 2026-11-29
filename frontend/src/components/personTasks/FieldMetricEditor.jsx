@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import axios from "axios";
 import { goalShortLabel } from "../tasks/taskShared";
+import { hasAcademicYearEnded, controlLetterLockedMessage } from "../../constants/academicYears";
 
 // Tags school-data writes for the school card's "תיעוד פעולות" log (backend school_activity.py).
 const SURFACE_HEADERS = { headers: { "X-Client-Surface": "task_resolution" } };
@@ -78,7 +79,7 @@ export default function FieldMetricEditor({ cond, targetDivisionType, schoolId, 
     return <GoalMetricEditor cond={cond} divisionType={divisionType} schoolId={schoolId} academicYear={academicYear} fieldMeta={fieldMeta} onSaved={onSaved} />;
   }
   if (cond.type === "control_letter") {
-    return <ControlLetterMetricEditor cond={cond} divisionType={divisionType} schoolId={schoolId} fieldMeta={fieldMeta} onSaved={onSaved} />;
+    return <ControlLetterMetricEditor cond={cond} divisionType={divisionType} schoolId={schoolId} academicYear={academicYear} fieldMeta={fieldMeta} onSaved={onSaved} />;
   }
   const fieldDef = (fieldMeta?.fieldOptions || []).find(f => f.field === cond.field);
   if (!fieldDef || fieldDef.table !== "school_year_admin_data") {
@@ -136,27 +137,32 @@ function GoalMetricEditor({ cond, divisionType, schoolId, academicYear, fieldMet
   );
 }
 
-function ControlLetterMetricEditor({ cond, divisionType, schoolId, fieldMeta, onSaved }) {
+// Control letters are per academic year, and a year's letter is editable only once the year
+// has ended (same lock as the school card's ControlLetterTab; the server enforces it too).
+function ControlLetterMetricEditor({ cond, divisionType, schoolId, academicYear, fieldMeta, onSaved }) {
   const [value, setValue] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const fieldDef = (fieldMeta?.controlLetterFields || []).find(f => f.field === cond.field);
+  const lockedMessage = hasAcademicYearEnded(academicYear) ? null : controlLetterLockedMessage(academicYear);
+  const yearParams = { params: { academic_year: academicYear } };
 
   useEffect(() => {
     let alive = true;
-    axios.get(`/schools/${schoolId}/control-letters`).then(r => {
+    axios.get(`/schools/${schoolId}/control-letters`, { params: { academic_year: academicYear } }).then(r => {
       if (!alive) return;
       const row = (r.data || []).find(x => x.division_type === divisionType);
       setValue(row?.[cond.field] ?? "");
       setLoaded(true);
     }).catch(() => { if (alive) setLoaded(true); });
     return () => { alive = false; };
-  }, [schoolId, divisionType, cond.field]);
+  }, [schoolId, divisionType, academicYear, cond.field]);
 
   async function save(newValue) {
+    if (lockedMessage) return;
     setSaving(true);
     try {
-      await axios.put(`/schools/${schoolId}/control-letters/${divisionType}`, { [cond.field]: newValue });
+      await axios.put(`/schools/${schoolId}/control-letters/${divisionType}`, { [cond.field]: newValue }, yearParams);
       setValue(newValue);
       onSaved?.();
     } finally {
@@ -170,9 +176,9 @@ function ControlLetterMetricEditor({ cond, divisionType, schoolId, fieldMeta, on
 
   if (fieldDef?.type === "select") {
     return (
-      <div className="flex flex-col items-center gap-1">
+      <div className="flex flex-col items-center gap-1" title={lockedMessage || undefined}>
         <label className="text-xs text-slate-500 whitespace-nowrap" htmlFor={inputId}>{title}</label>
-        <select id={inputId} value={value || ""} disabled={saving} onChange={e => save(e.target.value)} className="text-xs border border-slate-200 rounded-lg px-1.5 py-1 bg-white">
+        <select id={inputId} value={value || ""} disabled={saving || !!lockedMessage} onChange={e => save(e.target.value)} className="text-xs border border-slate-200 rounded-lg px-1.5 py-1 bg-white">
           <option value="">—</option>
           {(fieldDef.options || []).map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
         </select>
@@ -180,13 +186,13 @@ function ControlLetterMetricEditor({ cond, divisionType, schoolId, fieldMeta, on
     );
   }
   return (
-    <div className="flex flex-col items-center gap-1">
+    <div className="flex flex-col items-center gap-1" title={lockedMessage || undefined}>
       <label className="text-xs text-slate-500 whitespace-nowrap" htmlFor={inputId}>{title}</label>
       <input
         id={inputId}
         type={fieldDef?.type === "number" ? "number" : "text"}
         defaultValue={value ?? ""}
-        disabled={saving}
+        disabled={saving || !!lockedMessage}
         onBlur={e => { if (e.target.value !== String(value ?? "")) save(fieldDef?.type === "number" ? Number(e.target.value) : e.target.value); }}
         className="w-24 text-xs border border-slate-200 rounded-lg px-1.5 py-1"
       />

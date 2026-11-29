@@ -50,6 +50,24 @@ export function isClosureWindowOpen(academicYear, today = new Date()) {
   return t >= start && t <= end;
 }
 
+// Whether `academicYear` is over (today is after its Aug 31). Gates "מכתב בקרה" edits: a
+// year's control letter arrives only after the year ends. Exact mirror of backend's
+// academic_years.has_academic_year_ended, which enforces it (409 control_letter_year_open).
+export function hasAcademicYearEnded(academicYear, today = new Date()) {
+  const y = ACADEMIC_YEAR_START_GREGORIAN[academicYear];
+  if (!y) return false;
+  const t = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+  return t > `${y + 1}-08-31`;
+}
+
+// Hover text on the locked "מכתב בקרה" controls of a year that hasn't ended yet.
+export function controlLetterLockedMessage(academicYear) {
+  const previous = ACADEMIC_YEARS[ACADEMIC_YEARS.indexOf(academicYear) - 1];
+  let msg = `ניתן יהיה לעדכן נתונים של מכתב הבקרה של שנת הלימודים ${academicYear} רק לאחר סיומה.`;
+  if (previous) msg += ` במידה וברצונכם לעדכן נתונים עבור מכתב הבקרה של שנת הלימודים ${previous} אנא החליפו שנת לימודים בחלק העליון של העמוד מצד שמאל.`;
+  return msg;
+}
+
 // The academic-year "seam" (01.08–31.10) — a meeting scheduled in this window might
 // reasonably need files from both the outgoing and the incoming academic year. Used to
 // decide whether MeetingRow's date picker should offer the multi-year request prompt.

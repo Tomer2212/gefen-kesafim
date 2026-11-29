@@ -2187,3 +2187,80 @@ def test_round_audience_and_plan_never_show_another_orgs_school(org_a_client, or
             "start_date": "2026-12-01", "end_date": "2026-12-31", "requirement": {"meeting_service_type": "gefen"},
             "meeting_rules": rule, key: [ORG_B_SCHOOL_ID]})
         assert res.status_code == 200 and res.json()["schools"] == []
+
+
+# ===========================================================================
+# "מכתב בקרה" — control letters (per academic year; a year is writable only once it ended)
+# ===========================================================================
+
+_CL_PAST = "academic_year=%D7%AA%D7%A9%D7%A4%22%D7%95"   # תשפ"ו — ended
+_CL_OPEN = "academic_year=%D7%AA%D7%A9%D7%A4%22%D7%96"   # תשפ"ז — still running
+
+
+def test_list_control_letters_cross_org_rejected(org_b_client):
+    resp = org_b_client.get(f"/schools/{ORG_A_SCHOOL_ID}/control-letters?{_CL_PAST}")
+    assert resp.status_code in (403, 404), resp.text
+
+
+def test_list_control_letters_same_org_still_works(org_a_client):
+    resp = org_a_client.get(f"/schools/{ORG_A_SCHOOL_ID}/control-letters?{_CL_PAST}")
+    assert resp.status_code == 200, resp.text
+
+
+def test_download_control_letter_file_cross_org_rejected(org_b_client):
+    resp = org_b_client.get(f"/schools/{ORG_A_SCHOOL_ID}/control-letters/yesodi/original-file?{_CL_PAST}")
+    assert resp.status_code in (403, 404), resp.text
+
+
+@pytest.mark.parametrize("method", ["put", "delete_original", "upload_original"])
+def test_write_control_letter_cross_org_rejected(org_a_client, method):
+    base = f"/schools/{ORG_B_SCHOOL_ID}/control-letters/yesodi"
+    if method == "put":
+        resp = org_a_client.put(f"{base}?{_CL_PAST}", json={"notes": "idor test"})
+    elif method == "delete_original":
+        resp = org_a_client.delete(f"{base}/original-file?{_CL_PAST}")
+    else:
+        resp = org_a_client.post(f"{base}/original-file?{_CL_PAST}",
+                                 files={"file": ("x.pdf", b"%PDF-1.4", "application/pdf")})
+    assert resp.status_code in (403, 404), resp.text
+
+
+def test_put_control_letter_same_org_ended_year_works_open_year_locked(org_b_client, admin_db):
+    base = f"/schools/{ORG_B_SCHOOL_ID}/control-letters/idor_test"
+    try:
+        resp = org_b_client.put(f"{base}?{_CL_PAST}", json={"notes": "idor test — safe to delete"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["academic_year"] == "תשפ\"ו"
+        locked = org_b_client.put(f"{base}?{_CL_OPEN}", json={"notes": "must be refused"})
+        assert locked.status_code == 409, locked.text
+        assert locked.json()["detail"]["code"] == "control_letter_year_open"
+        listed = org_b_client.get(f"/schools/{ORG_B_SCHOOL_ID}/control-letters?{_CL_OPEN}")
+        assert all(r["division_type"] != "idor_test" for r in listed.json())
+    finally:
+        admin_db.table("control_letters").delete().eq("school_id", ORG_B_SCHOOL_ID).eq("division_type", "idor_test").execute()
+
+
+def test_control_letters_follow_year_in_admin_list_and_no_year_means_latest_ended(org_a_client, admin_db):
+    # Org A has real תשפ"ו letters (moved there on 2026-11-29); תשפ"ז has none yet.
+    school_id = admin_db.table("control_letters").select("school_id, schools!inner(org_id)") \
+        .eq("schools.org_id", ORG_A_ID).limit(1).execute().data[0]["school_id"]
+    past = org_a_client.get(f"/schools/year-admin-data?{_CL_PAST}").json()
+    assert past[school_id]["control_letters"], "admin list lost the year's control letters"
+    current = org_a_client.get(f"/schools/year-admin-data?{_CL_OPEN}").json()
+    assert not (current.get(school_id) or {}).get("control_letters")
+    no_year = org_a_client.get(f"/schools/{school_id}/control-letters").json()
+    assert no_year and all(r["academic_year"] == "תשפ\"ו" for r in no_year)
+
+
+def test_control_letter_download_with_hebrew_file_name(org_a_client, admin_db):
+    # A Hebrew file name in the header used to fail the response (latin-1), so nothing downloaded.
+    row = admin_db.table("control_letters").select("school_id, division_type, original_letter_file_name, schools!inner(org_id)") \
+        .eq("schools.org_id", ORG_A_ID).eq("academic_year", "תשפ\"ו") \
+        .not_.is_("original_letter_storage_key", "null").limit(1).execute().data
+    if not row:
+        pytest.skip("no uploaded control letter in org A")
+    r = row[0]
+    resp = org_a_client.get(f"/schools/{r['school_id']}/control-letters/{r['division_type']}/original-file?{_CL_PAST}")
+    assert resp.status_code == 200, resp.text
+    assert resp.content[:4] == b"%PDF"
+    assert "filename*=UTF-8''" in resp.headers["content-disposition"]

@@ -3,6 +3,7 @@ import axios from "axios";
 import { DatePickerPopover } from "./meetings/DatePickerPopover";
 import { CONTROL_LETTER_STATUS_OPTIONS } from "./controlLetter/constants";
 import { accountLabel } from "../constants/gefenAccounts";
+import { DEFAULT_ACADEMIC_YEAR, hasAcademicYearEnded, controlLetterLockedMessage } from "../constants/academicYears";
 
 const DIVISION_LABEL = { tikkon: "תיכון", beinayim: "חטיבת ביניים", yesodi: "יסודי", other: "אחר" };
 
@@ -33,26 +34,34 @@ function divisionsForStage(stage) {
   return ["other"];
 }
 
-export function ControlLetterTab({ schoolId, schoolStage, accounts = [] }) {
+// Letters are per academic year (one row per school + division + year). A year's letter
+// arrives only after it ends, so a year that hasn't ended is read-only (`lockedMessage`) —
+// the server refuses such writes too (409 control_letter_year_open).
+export function ControlLetterTab({ schoolId, schoolStage, accounts = [], academicYear = DEFAULT_ACADEMIC_YEAR }) {
   const [rowsByDivision, setRowsByDivision] = useState({});
   const [loading, setLoading] = useState(true);
+  const lockedMessage = hasAcademicYearEnded(academicYear) ? null : controlLetterLockedMessage(academicYear);
 
   useEffect(() => {
     if (!schoolId) return;
+    let alive = true;
     setLoading(true);
-    axios.get(`/schools/${schoolId}/control-letters`)
+    axios.get(`/schools/${schoolId}/control-letters`, { params: { academic_year: academicYear } })
       .then(res => {
+        if (!alive) return;
         const map = {};
         for (const r of (res.data || [])) map[r.division_type] = r;
         setRowsByDivision(map);
       })
-      .catch(() => setRowsByDivision({}))
-      .finally(() => setLoading(false));
-  }, [schoolId]);
+      .catch(() => { if (alive) setRowsByDivision({}); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [schoolId, academicYear]);
 
   function saveField(divisionType, field, value) {
+    if (lockedMessage) return;
     setRowsByDivision(prev => ({ ...prev, [divisionType]: { ...(prev[divisionType] || {}), [field]: value } }));
-    axios.put(`/schools/${schoolId}/control-letters/${divisionType}`, { [field]: value })
+    axios.put(`/schools/${schoolId}/control-letters/${divisionType}`, { [field]: value }, { params: { academic_year: academicYear } })
       .then(res => {
         setRowsByDivision(prev => ({ ...prev, [divisionType]: { ...(prev[divisionType] || {}), ...res.data } }));
       })
@@ -66,7 +75,7 @@ export function ControlLetterTab({ schoolId, schoolStage, accounts = [] }) {
   }
 
   // One section per Gefen account of the selected year (a school with none falls back to its
-  // stage). Letters aren't per year, so a division that already has one always stays.
+  // stage), plus any division that already has a letter of this year.
   const baseDivisions = accounts.length ? accounts.map(a => a.division_type) : divisionsForStage(schoolStage);
   const divisions = [...baseDivisions, ...Object.keys(rowsByDivision).filter(dt => !baseDivisions.includes(dt))];
   const divisionLabel = dt => accountLabel(accounts.find(a => a.division_type === dt)) || DIVISION_LABEL[dt] || "חטיבה";
@@ -91,6 +100,8 @@ export function ControlLetterTab({ schoolId, schoolStage, accounts = [] }) {
           <ControlLetterTable
             schoolId={schoolId}
             divisionType={divisionType}
+            academicYear={academicYear}
+            lockedMessage={lockedMessage}
             row={rowsByDivision[divisionType] || {}}
             onSaveField={(field, value) => saveField(divisionType, field, value)}
             onFileChange={data => handleFileChange(divisionType, data)}
@@ -101,7 +112,14 @@ export function ControlLetterTab({ schoolId, schoolStage, accounts = [] }) {
   );
 }
 
-function ControlLetterTable({ schoolId, divisionType, row, onSaveField, onFileChange }) {
+// Disabled controls get no mouse events, so the hover text sits on a wrapper.
+function LockHint({ message, children }) {
+  if (!message) return children;
+  return <span title={message} className="inline-block cursor-not-allowed">{children}</span>;
+}
+
+function ControlLetterTable({ schoolId, divisionType, academicYear, lockedMessage, row, onSaveField, onFileChange }) {
+  const locked = !!lockedMessage;
   const targetDate = formatDDMMYY(addDaysISO(row.received_date, row.days_to_answer));
   return (
     <div className="glass-card rounded-2xl overflow-hidden">
@@ -124,10 +142,14 @@ function ControlLetterTable({ schoolId, divisionType, row, onSaveField, onFileCh
           <tbody>
             <tr className="border-b border-slate-100">
               <td className="px-4 py-3 border-l border-slate-100 align-top">
-                <ReceivedDateCell value={row.received_date} onChange={v => onSaveField("received_date", v)} />
+                <LockHint message={lockedMessage}>
+                  <ReceivedDateCell value={row.received_date} disabled={locked} onChange={v => onSaveField("received_date", v)} />
+                </LockHint>
               </td>
               <td className="px-4 py-3 border-l border-slate-100 align-top">
-                <DaysToAnswerInput value={row.days_to_answer} onSave={v => onSaveField("days_to_answer", v)} />
+                <LockHint message={lockedMessage}>
+                  <DaysToAnswerInput value={row.days_to_answer} disabled={locked} onSave={v => onSaveField("days_to_answer", v)} />
+                </LockHint>
               </td>
               <td className="px-4 py-3 border-l border-slate-100 align-top text-slate-600 whitespace-nowrap">
                 {targetDate || <span className="text-slate-300">—</span>}
@@ -136,21 +158,29 @@ function ControlLetterTable({ schoolId, divisionType, row, onSaveField, onFileCh
                 <PdfAttachmentCell
                   schoolId={schoolId}
                   divisionType={divisionType}
+                  academicYear={academicYear}
+                  lockedMessage={lockedMessage}
                   kind="original"
                   fileName={row.original_letter_file_name}
                   onChange={onFileChange}
                 />
               </td>
               <td className="px-4 py-3 border-l border-slate-100 align-top">
-                <StatusDropdown value={row.status} onChange={v => onSaveField("status", v)} />
+                <LockHint message={lockedMessage}>
+                  <StatusDropdown value={row.status} disabled={locked} onChange={v => onSaveField("status", v)} />
+                </LockHint>
               </td>
               <td className="px-4 py-3 border-l border-slate-100 align-top">
-                <NotesInput value={row.notes} onSave={v => onSaveField("notes", v)} />
+                <LockHint message={lockedMessage}>
+                  <NotesInput value={row.notes} disabled={locked} onSave={v => onSaveField("notes", v)} />
+                </LockHint>
               </td>
               <td className="px-4 py-3 align-top">
                 <PdfAttachmentCell
                   schoolId={schoolId}
                   divisionType={divisionType}
+                  academicYear={academicYear}
+                  lockedMessage={lockedMessage}
                   kind="response"
                   fileName={row.response_letter_file_name}
                   onChange={onFileChange}
@@ -164,7 +194,7 @@ function ControlLetterTable({ schoolId, divisionType, row, onSaveField, onFileCh
   );
 }
 
-function ReceivedDateCell({ value, onChange }) {
+function ReceivedDateCell({ value, disabled, onChange }) {
   const [show, setShow] = useState(false);
   const anchorRef = useRef(null);
   return (
@@ -173,7 +203,8 @@ function ReceivedDateCell({ value, onChange }) {
         type="button"
         ref={anchorRef}
         onClick={() => setShow(o => !o)}
-        className="text-sm text-right hover:text-blue-600 transition-colors cursor-pointer font-medium text-slate-700 whitespace-nowrap"
+        disabled={disabled}
+        className="text-sm text-right hover:text-blue-600 transition-colors cursor-pointer font-medium text-slate-700 whitespace-nowrap disabled:pointer-events-none disabled:opacity-60"
       >
         {value ? formatDDMMYY(value) : <span className="text-slate-300 font-normal">בחר תאריך</span>}
       </button>
@@ -181,13 +212,14 @@ function ReceivedDateCell({ value, onChange }) {
         <button
           type="button"
           onClick={() => onChange(null)}
+          disabled={disabled}
           aria-label="נקה תאריך קבלה"
-          className="text-slate-300 hover:text-red-500 transition-colors text-xs leading-none"
+          className="text-slate-300 hover:text-red-500 transition-colors text-xs leading-none disabled:pointer-events-none disabled:opacity-40"
         >
           ✕
         </button>
       )}
-      {show && (
+      {show && !disabled && (
         <DatePickerPopover
           value={value}
           anchorRef={anchorRef}
@@ -199,48 +231,52 @@ function ReceivedDateCell({ value, onChange }) {
   );
 }
 
-function DaysToAnswerInput({ value, onSave }) {
+function DaysToAnswerInput({ value, disabled, onSave }) {
   const [draft, setDraft] = useState(value ?? "");
   useEffect(() => { setDraft(value ?? ""); }, [value]);
   return (
     <input
       type="number"
       min="0"
+      disabled={disabled}
       value={draft}
       onChange={e => setDraft(e.target.value)}
       onBlur={() => onSave(draft === "" ? null : Number(draft))}
       aria-label="מס' ימים לתשובה"
-      className="w-20 px-2 py-1 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+      className="w-20 px-2 py-1 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/40 disabled:bg-slate-50 disabled:pointer-events-none"
     />
   );
 }
 
-function NotesInput({ value, onSave }) {
+function NotesInput({ value, disabled, onSave }) {
   const [draft, setDraft] = useState(value ?? "");
   useEffect(() => { setDraft(value ?? ""); }, [value]);
   return (
     <input
       type="text"
+      disabled={disabled}
       value={draft}
       onChange={e => setDraft(e.target.value)}
       onBlur={() => onSave(draft === "" ? null : draft)}
       aria-label="הערות"
       placeholder="הערות..."
-      className="w-48 px-2 py-1 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+      className="w-48 px-2 py-1 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/40 disabled:bg-slate-50 disabled:pointer-events-none"
     />
   );
 }
 
 const ADMIN_FIELD_CLS = "text-sm text-slate-700 border rounded-md px-2 py-0.5 bg-transparent border-slate-300 focus:outline-none focus:ring-1 focus:border-blue-400 focus:ring-blue-100";
 
-function StatusDropdown({ value, onChange }) {
+function StatusDropdown({ value, disabled, onChange }) {
   return (
     <div>
       <label className="sr-only">סטטוס</label>
       <select
         value={value || ""}
+        disabled={disabled}
+        aria-label="סטטוס"
         onChange={e => onChange(e.target.value || null)}
-        className={`${ADMIN_FIELD_CLS} w-32`}
+        className={`${ADMIN_FIELD_CLS} w-32 disabled:bg-slate-50 disabled:pointer-events-none`}
       >
         {CONTROL_LETTER_STATUS_OPTIONS.map(o => (
           <option key={o.value} value={o.value}>{o.label}</option>
@@ -250,10 +286,11 @@ function StatusDropdown({ value, onChange }) {
   );
 }
 
-function PdfAttachmentCell({ schoolId, divisionType, kind, fileName, onChange }) {
+function PdfAttachmentCell({ schoolId, divisionType, academicYear, lockedMessage, kind, fileName, onChange }) {
   const [busy, setBusy] = useState(false);
   const inputRef = useRef(null);
   const endpoint = `/schools/${schoolId}/control-letters/${divisionType}/${kind}-file`;
+  const yearParams = { academic_year: academicYear };
 
   async function handleUpload(e) {
     const file = e.target.files?.[0];
@@ -267,7 +304,7 @@ function PdfAttachmentCell({ schoolId, divisionType, kind, fileName, onChange })
     formData.append("file", file);
     setBusy(true);
     try {
-      const res = await axios.post(endpoint, formData);
+      const res = await axios.post(endpoint, formData, { params: yearParams });
       onChange(res.data);
     } catch {
       /* non-fatal — user can retry the upload */
@@ -278,22 +315,25 @@ function PdfAttachmentCell({ schoolId, divisionType, kind, fileName, onChange })
 
   async function handleDownload() {
     try {
-      const res = await axios.get(endpoint, { responseType: "blob" });
+      const res = await axios.get(endpoint, { params: yearParams, responseType: "blob" });
       const url = URL.createObjectURL(res.data);
       const a = document.createElement("a");
       a.href = url;
       a.download = fileName || "control-letter.pdf";
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      // Revoking at once can cancel the download in some browsers.
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
-      /* non-fatal */
+      window.alert("הורדת הקובץ נכשלה — נסו שוב בעוד רגע");
     }
   }
 
   async function handleRemove() {
     setBusy(true);
     try {
-      const res = await axios.delete(endpoint);
+      const res = await axios.delete(endpoint, { params: yearParams });
       onChange({ ...res.data, [`${kind}_letter_storage_key`]: null, [`${kind}_letter_file_name`]: null });
     } catch {
       /* non-fatal */
@@ -313,15 +353,17 @@ function PdfAttachmentCell({ schoolId, divisionType, kind, fileName, onChange })
         >
           {fileName}
         </button>
-        <button
-          type="button"
-          onClick={handleRemove}
-          disabled={busy}
-          aria-label={kind === "original" ? "הסר מכתב מקורי" : "הסר מכתב תשובה"}
-          className="text-slate-300 hover:text-red-500 transition-colors text-xs leading-none disabled:opacity-40"
-        >
-          ✕
-        </button>
+        <LockHint message={lockedMessage}>
+          <button
+            type="button"
+            onClick={handleRemove}
+            disabled={busy || !!lockedMessage}
+            aria-label={kind === "original" ? "הסר מכתב מקורי" : "הסר מכתב תשובה"}
+            className="text-slate-300 hover:text-red-500 transition-colors text-xs leading-none disabled:opacity-40 disabled:pointer-events-none"
+          >
+            ✕
+          </button>
+        </LockHint>
       </div>
     );
   }
@@ -335,15 +377,17 @@ function PdfAttachmentCell({ schoolId, divisionType, kind, fileName, onChange })
         className="hidden"
         onChange={handleUpload}
       />
-      <button
-        type="button"
-        onClick={() => inputRef.current?.click()}
-        disabled={busy}
-        aria-label={kind === "original" ? "הוסף מכתב מקורי" : "הוסף מכתב תשובה"}
-        className="text-slate-400 hover:text-blue-600 transition-colors text-base leading-none disabled:opacity-40"
-      >
-        <span className="text-slate-400 text-lg font-light">+</span>
-      </button>
+      <LockHint message={lockedMessage}>
+        <button
+          type="button"
+          onClick={() => inputRef.current?.click()}
+          disabled={busy || !!lockedMessage}
+          aria-label={kind === "original" ? "הוסף מכתב מקורי" : "הוסף מכתב תשובה"}
+          className="text-slate-400 hover:text-blue-600 transition-colors text-base leading-none disabled:opacity-40 disabled:pointer-events-none"
+        >
+          <span className="text-slate-400 text-lg font-light">+</span>
+        </button>
+      </LockHint>
     </div>
   );
 }

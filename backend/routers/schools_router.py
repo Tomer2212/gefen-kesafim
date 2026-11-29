@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import smtplib
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait, FIRST_COMPLETED
 from datetime import date, datetime, timedelta, timezone
@@ -36,8 +37,11 @@ from academic_years import (
     DEFAULT_ACADEMIC_YEAR,
     GOAL_TEMPLATE_BASE_YEAR,
     INHERITED_YEAR_ADMIN_FIELDS,
+    get_academic_year_date_range,
     get_academic_year_for_date,
     get_previous_academic_year,
+    has_academic_year_ended,
+    latest_ended_academic_year,
     merge_inherited_year_admin,
     resolve_inherited_year_admin,
     resolve_requested_upload_years,
@@ -1323,8 +1327,8 @@ def list_schools(
         except Exception as exc:
             logger.warning("gefen_year_closures enrichment failed (non-fatal): %s", exc)
 
-    # Enrich Q7b ("מכתב בקרה" — control letters, one fixed row per division_type) for the
-    # dashboard and admin schools tables.
+    # Enrich Q7b ("מכתב בקרה" — control letters, one row per division_type of the requested
+    # academic year) for the dashboard and admin schools tables.
     control_letters_by_school: dict = {}
     if school_ids:
         try:
@@ -1332,6 +1336,7 @@ def list_schools(
                 db.table("control_letters")
                 .select("school_id, division_type, received_date, days_to_answer, status, notes, "
                         "original_letter_file_name, response_letter_file_name")
+                .eq("academic_year", academic_year)
                 .in_("school_id", school_ids)
                 .execute()
             )
@@ -1991,6 +1996,24 @@ def list_year_admin_data(
     except Exception as exc:
         logger.warning("list_year_admin_data gefen accounts enrichment failed (non-fatal): %s", exc)
 
+    # "מכתב בקרה" of this year (control letters are per academic year) — the admin table's
+    # control-letter columns follow its year selector. Non-fatal.
+    try:
+        cl_rows = _fetch_all_rows(
+            db.table("control_letters")
+            .select("school_id, division_type, received_date, days_to_answer, status, notes, "
+                    "original_letter_file_name, response_letter_file_name, schools!inner(org_id)")
+            .eq("academic_year", academic_year)
+            .eq("schools.org_id", user["org_id"]),
+            order_col="school_id",
+        ) or []
+        for r in cl_rows:
+            r.pop("schools", None)
+            entry = result.setdefault(r["school_id"], {"school_id": r["school_id"], "academic_year": academic_year})
+            entry.setdefault("control_letters", []).append(r)
+    except Exception as exc:
+        logger.warning("list_year_admin_data control letters enrichment failed (non-fatal): %s", exc)
+
     return result
 
 
@@ -2276,17 +2299,46 @@ def download_contract_file(
     )
 
 
+def _control_letter_year(academic_year: str | None) -> str:
+    # No year = a tab loaded before letters became per year: it meant "the" letter, i.e. the
+    # one being handled now — the latest ended year (never the live, still-locked year, which
+    # would refuse its saves and show it an empty letter).
+    if academic_year is None:
+        academic_year = latest_ended_academic_year() or DEFAULT_ACADEMIC_YEAR
+    if academic_year not in ACADEMIC_YEARS:
+        raise HTTPException(status_code=400, detail="שנת לימודים לא מוכרת")
+    return academic_year
+
+
+def _require_control_letter_year_ended(academic_year: str) -> None:
+    """A year's control letter arrives only after the year ends, so its data may be written
+    only from Sep 1 of the next year (has_academic_year_ended). Mirrored client-side by
+    ControlLetterTab / FieldMetricEditor (disabled controls + the same hover text)."""
+    if not has_academic_year_ended(academic_year):
+        previous = get_previous_academic_year(academic_year)
+        message = f"ניתן יהיה לעדכן נתונים של מכתב הבקרה של שנת הלימודים {academic_year} רק לאחר סיומה."
+        if previous:
+            message += (f" במידה וברצונכם לעדכן נתונים עבור מכתב הבקרה של שנת הלימודים {previous}"
+                        " אנא החליפו שנת לימודים בחלק העליון של העמוד מצד שמאל.")
+        raise HTTPException(status_code=409, detail={"code": "control_letter_year_open", "message": message})
+
+
 @router.get("/{school_id}/control-letters")
 def list_control_letters(
     school_id: str,
     user: Annotated[dict, Depends(get_current_user)],
+    academic_year: str | None = None,
 ):
+    academic_year = _control_letter_year(academic_year)
     for attempt in range(2):
         try:
             db = get_admin_client()
-            if user["role"] not in ("owner", "manager") and not _advisor_has_school_access(db, user, school_id):
-                raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
-            rows = db.table("control_letters").select("*").eq("school_id", school_id).execute()
+            _require_school_in_org(db, user, school_id)
+            rows = (
+                db.table("control_letters").select("*")
+                .eq("school_id", school_id).eq("academic_year", academic_year)
+                .execute()
+            )
             return rows.data or []
         except HTTPException:
             raise
@@ -2306,30 +2358,34 @@ def upsert_control_letter(
     division_type: str,
     body: ControlLetterIn,
     user: Annotated[dict, Depends(get_current_user)],
+    academic_year: str | None = None,
 ):
+    academic_year = _control_letter_year(academic_year)
     db = get_admin_client()
-    if user["role"] not in ("owner", "manager") and not _advisor_has_school_access(db, user, school_id):
-        raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
+    _require_school_in_org(db, user, school_id)
+    _require_control_letter_year_ended(academic_year)
 
     update_data = body.model_dump(exclude_unset=True)
     update_data["school_id"] = school_id
     update_data["division_type"] = division_type
+    update_data["academic_year"] = academic_year
 
     row = (
         db.table("control_letters")
-        .upsert(update_data, on_conflict="school_id,division_type")
+        .upsert(update_data, on_conflict="school_id,division_type,academic_year")
         .execute()
     )
     return row.data[0] if row.data else update_data
 
 
-def _upload_control_letter_file(school_id: str, division_type: str, user: dict, file: UploadFile, kind: str):
+def _upload_control_letter_file(school_id: str, division_type: str, user: dict, file: UploadFile, kind: str, academic_year: str | None):
     import shutil
     import tempfile
 
+    academic_year = _control_letter_year(academic_year)
     db = get_admin_client()
-    if user["role"] not in ("owner", "manager") and not _advisor_has_school_access(db, user, school_id):
-        raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
+    _require_school_in_org(db, user, school_id)
+    _require_control_letter_year_ended(academic_year)
 
     suffix = Path(file.filename or "").suffix.lower()
     if suffix != ".pdf":
@@ -2340,7 +2396,9 @@ def _upload_control_letter_file(school_id: str, division_type: str, user: dict, 
         dest = run_dir / f"{kind}.pdf"
         content = file.file.read()
         dest.write_bytes(content)
-        storage_key = f"control-letters/{school_id}/{division_type}/{kind}/{secrets.token_hex(8)}.pdf"
+        # Hebrew year labels contain a quote; the year's start keeps the key ASCII.
+        year_key = get_academic_year_date_range(academic_year)[0].year
+        storage_key = f"control-letters/{school_id}/{year_key}/{division_type}/{kind}/{secrets.token_hex(8)}.pdf"
         db.storage.from_("check-files").upload(storage_key, dest.read_bytes())
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -2348,52 +2406,60 @@ def _upload_control_letter_file(school_id: str, division_type: str, user: dict, 
     update_data = {
         "school_id": school_id,
         "division_type": division_type,
+        "academic_year": academic_year,
         f"{kind}_letter_storage_key": storage_key,
         f"{kind}_letter_file_name": file.filename,
     }
     row = (
         db.table("control_letters")
-        .upsert(update_data, on_conflict="school_id,division_type")
+        .upsert(update_data, on_conflict="school_id,division_type,academic_year")
         .execute()
     )
     return row.data[0] if row.data else update_data
 
 
-def _download_control_letter_file(school_id: str, division_type: str, user: dict, kind: str):
+def _download_control_letter_file(school_id: str, division_type: str, user: dict, kind: str, academic_year: str | None):
+    academic_year = _control_letter_year(academic_year)
     db = get_admin_client()
-    if user["role"] not in ("owner", "manager") and not _advisor_has_school_access(db, user, school_id):
-        raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
+    _require_school_in_org(db, user, school_id)
 
     row = (
         db.table("control_letters")
         .select(f"{kind}_letter_storage_key, {kind}_letter_file_name")
         .eq("school_id", school_id)
         .eq("division_type", division_type)
+        .eq("academic_year", academic_year)
         .execute()
     )
     storage_key = row.data[0].get(f"{kind}_letter_storage_key") if row.data else None
     if not storage_key:
         raise HTTPException(status_code=404, detail="לא הועלה קובץ")
 
+    import urllib.parse
+
     filename = row.data[0].get(f"{kind}_letter_file_name") or f"{kind}.pdf"
     content = db.storage.from_("check-files").download(storage_key)
+    # RFC 5987 filename* — a raw Hebrew name in a header can't be latin-1 encoded and the
+    # response failed (500), so clicking a letter's name downloaded nothing.
     return Response(
         content=content,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f"attachment; filename=\"{kind}.pdf\"; filename*=UTF-8''{urllib.parse.quote(filename)}"},
     )
 
 
-def _delete_control_letter_file(school_id: str, division_type: str, user: dict, kind: str):
+def _delete_control_letter_file(school_id: str, division_type: str, user: dict, kind: str, academic_year: str | None):
+    academic_year = _control_letter_year(academic_year)
     db = get_admin_client()
-    if user["role"] not in ("owner", "manager") and not _advisor_has_school_access(db, user, school_id):
-        raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
+    _require_school_in_org(db, user, school_id)
+    _require_control_letter_year_ended(academic_year)
 
     row = (
         db.table("control_letters")
         .update({f"{kind}_letter_storage_key": None, f"{kind}_letter_file_name": None})
         .eq("school_id", school_id)
         .eq("division_type", division_type)
+        .eq("academic_year", academic_year)
         .execute()
     )
     return row.data[0] if row.data else {}
@@ -2405,8 +2471,9 @@ async def upload_control_letter_original_file(
     division_type: str,
     user: Annotated[dict, Depends(get_current_user)],
     file: UploadFile = File(...),
+    academic_year: str | None = None,
 ):
-    return _upload_control_letter_file(school_id, division_type, user, file, "original")
+    return _upload_control_letter_file(school_id, division_type, user, file, "original", academic_year)
 
 
 @router.get("/{school_id}/control-letters/{division_type}/original-file")
@@ -2414,8 +2481,9 @@ def download_control_letter_original_file(
     school_id: str,
     division_type: str,
     user: Annotated[dict, Depends(get_current_user)],
+    academic_year: str | None = None,
 ):
-    return _download_control_letter_file(school_id, division_type, user, "original")
+    return _download_control_letter_file(school_id, division_type, user, "original", academic_year)
 
 
 @router.delete("/{school_id}/control-letters/{division_type}/original-file")
@@ -2423,8 +2491,9 @@ def delete_control_letter_original_file(
     school_id: str,
     division_type: str,
     user: Annotated[dict, Depends(get_current_user)],
+    academic_year: str | None = None,
 ):
-    return _delete_control_letter_file(school_id, division_type, user, "original")
+    return _delete_control_letter_file(school_id, division_type, user, "original", academic_year)
 
 
 @router.post("/{school_id}/control-letters/{division_type}/response-file")
@@ -2433,8 +2502,9 @@ async def upload_control_letter_response_file(
     division_type: str,
     user: Annotated[dict, Depends(get_current_user)],
     file: UploadFile = File(...),
+    academic_year: str | None = None,
 ):
-    return _upload_control_letter_file(school_id, division_type, user, file, "response")
+    return _upload_control_letter_file(school_id, division_type, user, file, "response", academic_year)
 
 
 @router.get("/{school_id}/control-letters/{division_type}/response-file")
@@ -2442,8 +2512,9 @@ def download_control_letter_response_file(
     school_id: str,
     division_type: str,
     user: Annotated[dict, Depends(get_current_user)],
+    academic_year: str | None = None,
 ):
-    return _download_control_letter_file(school_id, division_type, user, "response")
+    return _download_control_letter_file(school_id, division_type, user, "response", academic_year)
 
 
 @router.delete("/{school_id}/control-letters/{division_type}/response-file")
@@ -2451,8 +2522,9 @@ def delete_control_letter_response_file(
     school_id: str,
     division_type: str,
     user: Annotated[dict, Depends(get_current_user)],
+    academic_year: str | None = None,
 ):
-    return _delete_control_letter_file(school_id, division_type, user, "response")
+    return _delete_control_letter_file(school_id, division_type, user, "response", academic_year)
 
 
 @router.post("/collection/gefen-organized-check")
@@ -6254,6 +6326,11 @@ def _reconcile_meeting_from_outlook(db, org_id: str, meeting: dict, prefetched: 
 
     if moved_before:
         shared_meetings.notify_moved(db, org_id, meeting, moved_before, plan["moved_by"], sync_map)
+        # Moved in Outlook to another day: its calls follow. On its own thread — this runs inside
+        # the Graph webhook request, which must answer quickly (a provider pull can take seconds).
+        if str(meeting.get("meeting_date")) != str(moved_before.get("meeting_date")):
+            threading.Thread(target=_resync_meeting_calls_after_move, args=(org_id, meeting["id"]),
+                             name=f"outlook-move-calls-{meeting['id']}", daemon=True).start()
     return {"action": action, "checked": checked}
 
 
@@ -9359,7 +9436,6 @@ def _sweep_auto_complete_meetings(db, org_id: str) -> None:
 
 _CONTACT_PHONE_FIELDS = ("school_phone", "principal_phone", "principal_chativa_phone", "secretary_phone", "finance_contact_phone")
 _CONTACT_PHONES_SELECT = ", ".join(_CONTACT_PHONE_FIELDS) + ", extra_contacts"
-_CONTACT_RESYNC_LOOKBACK_DAYS = 30
 
 
 def _school_phone_suffixes(school_row: dict | None) -> set:
@@ -9373,51 +9449,141 @@ def _school_phone_suffixes(school_row: dict | None) -> set:
     return {s for s in (_phone_suffix(p) for p in phones) if s}
 
 
+def _meeting_day_came(meeting_date) -> bool:
+    """The meeting's day is today or earlier (Israel) — its calls can already exist."""
+    from zoneinfo import ZoneInfo
+    return bool(meeting_date) and str(meeting_date)[:10] <= datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+
+
+def _calls_of_school(calls: list[dict], school_id: str) -> list[dict]:
+    """The calls of an org-wide pull that belong to one school (contact match or manual link,
+    minus manual exclusions) — the same filter as _pull_school_calls."""
+    return [
+        c for c in calls
+        if school_id not in (c.get("excluded_school_ids") or [])
+        and (c.get("school_id") == school_id or school_id in (c.get("linked_school_ids") or []))
+    ]
+
+
+def _sync_school_days_calls(org_id: str, pairs) -> int:
+    """Attributes the calls of each (school_id, date) day to that school's meetings of the day
+    and runs the opt-in auto-completion check — what opening the row's 'בפועל' panel does, for
+    days no scan will look at again (the scan only sees new calls, the cron only today and
+    yesterday). Future dates are skipped. EXM is asked per school (by its numbers); any other
+    provider is pulled once per date for all its schools. Sequential, fully non-fatal.
+    Returns the number of school-days synced."""
+    from zoneinfo import ZoneInfo
+    from routers.calls_router import _get_integration_config, _pull_org_calls, _pull_school_calls
+
+    today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    by_date: dict = {}
+    for school_id, day in pairs:
+        day = str(day)[:10] if day else None
+        if school_id and day and day <= today:
+            by_date.setdefault(day, set()).add(school_id)
+    if not by_date:
+        return 0
+    try:
+        cfg = _get_integration_config(org_id)
+    except Exception as exc:
+        logger.warning("day call sync: integration lookup failed org=%s: %s", org_id, exc)
+        return 0
+    if not cfg or not cfg.get("enabled"):
+        return 0
+    org_wide = cfg.get("provider") != "exm"
+
+    synced = 0
+    for day in sorted(by_date):
+        day_from, day_to = f"{day}T00:00:00", f"{day}T23:59:59"
+        day_calls = None
+        if org_wide:
+            try:
+                day_calls = _pull_org_calls(org_id, day_from, day_to)["calls"]
+            except Exception as exc:
+                logger.warning("day call sync: pull failed org=%s date=%s: %s", org_id, day, getattr(exc, "detail", exc))
+                continue
+        for school_id in sorted(by_date[day]):
+            try:
+                if day_calls is None:
+                    calls_for_school = _pull_school_calls(org_id, school_id, day_from, day_to)
+                else:
+                    calls_for_school = _calls_of_school(day_calls, school_id)
+                db = get_admin_client()
+                affected = _recompute_meeting_call_activity(db, org_id, school_id, day, calls_for_school)
+            except Exception as exc:
+                logger.warning("day call sync: failed school=%s date=%s: %s", school_id, day, getattr(exc, "detail", exc))
+                continue
+            for mid in affected:
+                _maybe_auto_complete_meeting(db, org_id, mid)
+            synced += 1
+    return synced
+
+
+def _detach_other_day_links(db, meeting_id: str, school_id: str, meeting_date) -> list[tuple]:
+    """A meeting moved to another date or school keeps no automatic call link of its old day
+    (those calls would still count for it). Manual links stay — someone chose them. Returns the
+    (school_id, date) days the detached calls came from, so they can be attributed there again."""
+    from routers.calls_router import _call_date_il
+
+    day = str(meeting_date)[:10] if meeting_date else None
+    rows = db.table("meeting_call_links").select("id, school_id, call_time, source").eq("meeting_id", meeting_id).execute().data or []
+    stale = [
+        r for r in rows
+        if r.get("source") != "manual"
+        and ((r.get("school_id") or school_id) != school_id or _call_date_il(r.get("call_time")) != day)
+    ]
+    if not stale:
+        return []
+    db.table("meeting_call_links").delete().in_("id", [r["id"] for r in stale]).execute()
+    return list({
+        (r.get("school_id") or school_id, _call_date_il(r.get("call_time")))
+        for r in stale if _call_date_il(r.get("call_time"))
+    })
+
+
+def _resync_meeting_calls_after_move(org_id: str, meeting_id: str) -> None:
+    """Background job after a meeting got a date, a new date/hours or a new school: drops the
+    calls of its old day and attributes the calls of its (past) day to it — so a meeting logged
+    for a date that already passed gets its calls with nobody opening its row. Reads the
+    meeting's date/school as they are NOW: two quick edits queue two jobs, and the first must
+    not detach what belongs to the second's date. Non-fatal."""
+    try:
+        db = get_admin_client()
+        rows = db.table("meetings").select("school_id, meeting_date").eq("id", meeting_id).execute().data
+        if not rows or not rows[0].get("meeting_date"):
+            return
+        school_id, meeting_date = rows[0]["school_id"], str(rows[0]["meeting_date"])[:10]
+        pairs = _detach_other_day_links(db, meeting_id, school_id, meeting_date)
+        if pairs:
+            _recompute_meeting_aggregates(db, meeting_id)
+    except Exception as exc:
+        logger.warning("meeting move call resync: failed meeting=%s: %s", meeting_id, exc)
+        return
+    _sync_school_days_calls(org_id, [*pairs, (school_id, meeting_date)])
+
+
 def _resync_school_meetings_after_contact_change(org_id: str, school_id: str) -> int:
     """Background job run after a school's contact phones change: re-attributes calls to the
-    school's meetings from the last _CONTACT_RESYNC_LOOKBACK_DAYS days (up to today), exactly
-    as the recompute-call-activity cron would have if the number had been known at call
-    time — then runs the same opt-in auto-completion check. The cron itself only covers
-    today/yesterday, so without this a number added retroactively never reaches older
-    meetings. Manual links are never overwritten (_recompute_meeting_call_activity).
-    Sequential, fully non-fatal. Returns the number of meeting dates re-synced."""
+    school's meetings of the current academic year (up to today), exactly as if the number had
+    been known at call time — then runs the same opt-in auto-completion check. Without this a
+    number added retroactively never reaches older meetings. Manual links are never
+    overwritten (_recompute_meeting_call_activity). Returns the number of meeting dates re-synced."""
     from zoneinfo import ZoneInfo
-    from routers.calls_router import _pull_school_calls
 
-    today_il = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
-    since = (today_il - timedelta(days=_CONTACT_RESYNC_LOOKBACK_DAYS)).isoformat()
+    today_il = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    year_start, _ = get_academic_year_date_range(DEFAULT_ACADEMIC_YEAR)
     try:
         db = get_admin_client()
         rows = (
             db.table("meetings").select("meeting_date")
-            .eq("school_id", school_id).gte("meeting_date", since).lte("meeting_date", today_il.isoformat())
+            .eq("school_id", school_id).gte("meeting_date", year_start.isoformat()).lte("meeting_date", today_il)
             .execute()
         ).data or []
     except Exception as exc:
         logger.warning("contact-change meeting resync: failed to load meetings school=%s: %s", school_id, exc)
         return 0
 
-    synced = 0
-    for date_str in sorted({r["meeting_date"] for r in rows if r.get("meeting_date")}):
-        try:
-            calls_for_school = _pull_school_calls(org_id, school_id, f"{date_str}T00:00:00", f"{date_str}T23:59:59")
-        except HTTPException as exc:
-            if exc.status_code == 400:
-                return synced  # calls integration not configured/enabled for this org
-            logger.warning("contact-change meeting resync: pull failed org=%s date=%s: %s", org_id, date_str, exc.detail)
-            continue
-        except Exception as exc:
-            logger.warning("contact-change meeting resync: pull failed org=%s date=%s: %s", org_id, date_str, exc)
-            continue
-        try:
-            db = get_admin_client()
-            affected = _recompute_meeting_call_activity(db, org_id, school_id, date_str, calls_for_school)
-        except Exception as exc:
-            logger.warning("contact-change meeting resync: recompute failed school=%s date=%s: %s", school_id, date_str, exc)
-            continue
-        for mid in affected:
-            _maybe_auto_complete_meeting(db, org_id, mid)
-        synced += 1
+    synced = _sync_school_days_calls(org_id, {(school_id, r["meeting_date"]) for r in rows if r.get("meeting_date")})
     logger.info("contact-change meeting resync: school=%s re-synced %d meeting date(s)", school_id, synced)
     return synced
 
@@ -9939,6 +10105,7 @@ def _enforce_advisor_ids_for_role(db, user: dict, requested_ids: list[str] | Non
 
 @router.post("/{school_id}/meetings")
 def create_meeting(school_id: str, body: MeetingIn, user: Annotated[dict, Depends(get_current_user)],
+                   background_tasks: BackgroundTasks,
                    x_client_surface: Annotated[str | None, Header()] = None):
     db = get_admin_client()
     # Was missing entirely (no role or org check at all) — any authenticated user, including
@@ -10003,6 +10170,10 @@ def create_meeting(school_id: str, body: MeetingIn, user: Annotated[dict, Depend
         actor_id=user["id"], actor_type="user", source=meeting_activity.client_surface(x_client_surface),
         action="created", after=meeting,
     )
+    # A meeting logged for a day that already came: its calls of that day are attributed now,
+    # in the background (no scan or cron looks at an older day again).
+    if meeting.get("meeting_date"):
+        background_tasks.add_task(_resync_meeting_calls_after_move, user["org_id"], meeting["id"])
     # "מחליפה או נוספת?" — open booking requests of the school this meeting's date falls in
     # (MeetingRow asks about each one; see booking_requests.py).
     meeting["open_booking_requests"] = booking_requests.open_requests_for_meeting(db, user["org_id"], meeting)
@@ -10634,7 +10805,8 @@ def _import_meeting_notes(db, notes: list[dict], user: dict, import_batch_id: st
 
 
 @router.post("/meetings/import/commit")
-def commit_meeting_import(body: MeetingImportCommitIn, user: Annotated[dict, Depends(get_current_user)]):
+def commit_meeting_import(body: MeetingImportCommitIn, user: Annotated[dict, Depends(get_current_user)],
+                          background_tasks: BackgroundTasks):
     _require_manager(user)
     db = get_admin_client()
     active_rows = [r for r in body.rows if not r.excluded]
@@ -10877,6 +11049,15 @@ def commit_meeting_import(body: MeetingImportCommitIn, user: Annotated[dict, Dep
             logger.warning("meeting import row %s failed: %s", row.row_index, exc)
             errors.append(f"שורה {row.row_index}: {str(exc)}")
 
+    # Imported meetings of the current year's days that already came get their calls, in the
+    # background — one provider pull per day, not per meeting (older history is left alone).
+    year_start = get_academic_year_date_range(DEFAULT_ACADEMIC_YEAR)[0].isoformat()
+    call_days = {
+        (e["school_id"], e["after"]["meeting_date"]) for e in activity_events
+        if (e["after"].get("meeting_date") or "") >= year_start
+    }
+    if call_days:
+        background_tasks.add_task(_sync_school_days_calls, user["org_id"], call_days)
     activity_events.extend(_import_meeting_notes(db, import_notes, user, import_batch_id))
     meeting_activity.log_meeting_activity_bulk(db, activity_events)
     return {
@@ -11518,6 +11699,7 @@ def send_direct_coordination_request(
 
 @router.put("/{school_id}/meetings/{meeting_id}")
 def update_meeting(school_id: str, meeting_id: str, body: MeetingIn, user: Annotated[dict, Depends(get_current_user)],
+                   background_tasks: BackgroundTasks,
                    x_client_surface: Annotated[str | None, Header()] = None):
     db = get_admin_client()
     # Org check — the advisor branch below already validated ownership of the meeting
@@ -11621,6 +11803,15 @@ def update_meeting(school_id: str, meeting_id: str, body: MeetingIn, user: Annot
         if activity_before and meeting.get("meeting_service_type") != activity_before.get("meeting_service_type"):
             # "מחליפה" answers the new type no longer holds reopen their requests (asked again below).
             booking_requests.drop_replaces_after_type_change(db, user["org_id"], meeting_id, meeting.get("meeting_service_type"))
+        # A new date: the old day's calls leave the meeting and the new (past) day's calls join it.
+        # New hours on a day that already came: they decide which of the day's meetings a call
+        # belongs to and when "בוצעה" may apply (a past meeting's date is often set before its hours).
+        if activity_before and meeting.get("meeting_date") and (
+            meeting.get("meeting_date") != activity_before.get("meeting_date")
+            or (_meeting_day_came(meeting.get("meeting_date")) and any(
+                meeting.get(f) != activity_before.get(f) for f in ("start_time", "end_time")))
+        ):
+            background_tasks.add_task(_resync_meeting_calls_after_move, user["org_id"], meeting_id)
 
     try:
         with graph_client.calendar_sync_lock(db, meeting_id) as acquired:
@@ -12158,7 +12349,8 @@ class MeetingReassignSchoolIn(BaseModel):
 
 
 @router.patch("/meetings/{meeting_id}/reassign-school")
-def reassign_meeting_school(meeting_id: str, body: MeetingReassignSchoolIn, user: Annotated[dict, Depends(get_current_user)]):
+def reassign_meeting_school(meeting_id: str, body: MeetingReassignSchoolIn, user: Annotated[dict, Depends(get_current_user)],
+                            background_tasks: BackgroundTasks):
     """Move an existing meeting to a different school. Used by the admin 'פגישות' tab school-picker cell.
 
     Clears `participants`/`primary_contact_key` on reassignment — they refer to the
@@ -12232,6 +12424,9 @@ def reassign_meeting_school(meeting_id: str, body: MeetingReassignSchoolIn, user
         meta={"from_school_name": school_names.get((activity_before or {}).get("school_id")),
               "to_school_name": school_names.get(body.new_school_id)},
     )
+    # The old school's calls leave the meeting; the new school's calls of its day join it.
+    if meeting.get("meeting_date"):
+        background_tasks.add_task(_resync_meeting_calls_after_move, user["org_id"], meeting_id)
     return {"ok": True}
 
 
