@@ -632,17 +632,30 @@ BY_SERVICE = "by_service"
 GEFEN_CURRENT_SPLIT_VALUES = ("separate", "combined")
 
 
-def expand_meeting_condition(cond: dict, card_service_type: str | None, gefen_current_same: bool) -> list[dict]:
+def gefen_current_separate(year_row: dict | None) -> bool:
+    """The school's work plan for that year says its גפן and שוטף meetings are booked separately
+    ("פגישות גפן ושוטף נקבעות בנפרד" — meeting_plan.SEPARATE_KEY)."""
+    return bool(((year_row or {}).get("meeting_plan") or {}).get("gefen_current_separate"))
+
+
+def expand_meeting_condition(cond: dict, card_service_type: str | None, gefen_current_same: bool,
+                             separate: bool = False) -> list[dict]:
     """The plain meeting conditions this school is asked for. A condition that isn't
     BY_SERVICE comes back unchanged; a BY_SERVICE one becomes the meeting of the school's card
     service type (גפן+שוטף: one combined meeting when both advisor lists are the same, otherwise
     per the condition's gefen_current_split). No service type → [] (nothing can be asked).
+    separate = the school's work plan says its גפן and שוטף meetings are booked separately
+    (gefen_current_separate): a גפן+שוטף school is then always asked for both, whoever its advisors
+    are and whatever the split; a combined meeting held anyway still counts for each.
     Everything downstream (ranges, pre-check, progress) runs on the result, so it never sees
     BY_SERVICE. A שוטף meeting has no division choice, as in the wizard."""
     if cond.get("meeting_service_type") != BY_SERVICE:
         return [cond]
     if card_service_type not in MEETING_SERVICE_TYPE_OPTIONS:
         return []
+    if card_service_type == "gefen_current" and separate:
+        combined = {**cond, "meeting_service_type": "gefen_current"}
+        return [_one_part_of_combined(combined, "gefen"), _one_part_of_combined(combined, "current")]
     if card_service_type == "gefen_current" and not gefen_current_same and cond.get("gefen_current_split") == "separate":
         types = ["gefen", "current"]
     else:
@@ -830,6 +843,7 @@ def expand_for_school_reason(cond: dict, school: dict, year_row: dict | None) ->
     way nothing is asked (not a missing card type, which is [] with no reason)."""
     expanded = expand_meeting_condition(
         cond, (year_row or {}).get("service_type"), bool(school.get("advisor_gefen_current_same")),
+        gefen_current_separate(year_row),
     )
     if not expanded:
         return expanded, None

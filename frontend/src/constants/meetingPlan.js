@@ -13,6 +13,22 @@ export const MONTH_SHORT = {
   "03": "מרץ", "04": "אפר׳", "05": "מאי", "06": "יוני", "07": "יולי", "08": "אוג׳",
 };
 export const MAX_PER_MONTH = 9;
+// "פגישות גפן ושוטף נקבעות בנפרד" — a גפן+שוטף school asked for two meetings even when one advisor
+// does both (backend task_logic.expand_meeting_condition / meeting_plan.SEPARATE_KEY).
+export const SEPARATE_KEY = "gefen_current_separate";
+export const SEPARATE_LABEL = "פגישות גפן ושוטף נקבעות בנפרד";
+
+// The types a school's plan window shows: its card service type's (גפן+שוטף → both) plus every
+// type it has an accompanying advisor for; `fallback` (the type whose button opened it) when none.
+export function planTypesForCard(serviceType, advisorTypes = [], fallback = null) {
+  const wanted = new Set(advisorTypes);
+  if (serviceType === "gefen_current") { wanted.add("gefen"); wanted.add("current"); }
+  else if (PLAN_TYPES.includes(serviceType)) wanted.add(serviceType);
+  if (fallback) wanted.add(fallback);
+  const types = PLAN_TYPES.filter(t => wanted.has(t));
+  // The type whose button was pressed comes first.
+  return fallback && types.includes(fallback) ? [fallback, ...types.filter(t => t !== fallback)] : types;
+}
 
 // `total` meetings spread evenly over the year from September: 12 → every month, 6 → every
 // second month, 4 → the first month of every quarter (same as meeting_plan.spread).
@@ -49,6 +65,7 @@ export function normalizePlan(plan) {
   // The school's own "what counts as a meeting" rule (constants/meetingRules.js).
   // One saved in an older shape is dropped (the server ignores it, and refuses to save it again).
   if (plan.rules?.count_by) out.rules = plan.rules;
+  if (plan[SEPARATE_KEY] === true) out[SEPARATE_KEY] = true;
   return Object.keys(out).length ? out : null;
 }
 
@@ -91,7 +108,10 @@ export function planTypeSummary(plan, type) {
 
 // All types in one line (tables): "גפן: כל רבעון · 4 בשנה | שוטף: …".
 export function planSummary(plan) {
-  return PLAN_TYPES.filter(t => typeTotal(plan, t)).map(t => `${PLAN_TYPE_LABELS[t]}: ${planTypeSummary(plan, t)}`).join(" | ");
+  return [
+    ...PLAN_TYPES.filter(t => typeTotal(plan, t)).map(t => `${PLAN_TYPE_LABELS[t]}: ${planTypeSummary(plan, t)}`),
+    ...(plan?.[SEPARATE_KEY] ? [SEPARATE_LABEL] : []),
+  ].join(" | ");
 }
 
 // The allocation vs. the plan of a type — null when there's nothing to compare.

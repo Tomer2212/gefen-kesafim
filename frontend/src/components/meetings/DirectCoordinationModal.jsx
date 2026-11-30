@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { SEPARATE_KEY } from "../../constants/meetingPlan";
 import axios from "axios";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { buildSchoolContacts } from "./schoolContacts";
@@ -259,6 +260,12 @@ export function DirectCoordinationModal({ school: initialSchool, advisors, onClo
     const cardType = yearAdminData?.service_type;
     if (!SERVICE_TYPE_LABELS[cardType]) {
       updateRange(r.localId, { byServiceChoice: "missing" });
+      return;
+    }
+    // The work plan says its גפן and שוטף meetings are booked separately — split, no question
+    // (backend task_logic.expand_meeting_condition).
+    if (cardType === "gefen_current" && yearAdminData?.meeting_plan?.[SEPARATE_KEY]) {
+      resolveGefenCurrentSplit(r, "separate");
       return;
     }
     if (cardType === "gefen_current" && !sameGefenCurrentAdvisors()) {

@@ -18,6 +18,7 @@ Safety convention used throughout this file (stricter than "never write to org A
     or skipped entirely with a comment, per the task's own escape clause for "genuinely
     unsafe or impractical" positive tests.
 """
+import urllib.parse
 import uuid
 
 import pytest
@@ -102,18 +103,26 @@ def test_upload_contract_file_cross_org_rejected(org_a_client):
 
 
 def test_upload_contract_file_same_org_still_works(org_b_client):
-    # NOTE: academic_year is passed explicitly as a plain ASCII value here — using the
-    # real DEFAULT_ACADEMIC_YEAR (Hebrew text containing a literal `"` character, e.g.
-    # תשפ"ו) makes upload_contract_file build an invalid Supabase Storage key
-    # (storage_key embeds academic_year raw, unsanitized) and 500s on ANY same-org
-    # upload. This looks like a genuine pre-existing functional bug in
-    # schools_router.upload_contract_file (unrelated to org isolation — it isn't
-    # security-scoped and not fixed here per this task's scope) — see the final report.
+    # A real (Hebrew) year with a Hebrew file name: the storage key used to embed the year
+    # raw (תשפ"ו) and the download header the name raw — both failed. Org B is the sandbox.
+    year = urllib.parse.quote('תשפ"ו')
+    resp = org_b_client.post(
+        f"/schools/{ORG_B_SCHOOL_ID}/year-admin-data/contract-file?academic_year={year}",
+        files={"file": ("חוזה.סופי", b"%PDF-1.4 test", "application/pdf")},
+    )
+    assert resp.status_code == 200, resp.text
+    resp = org_b_client.get(f"/schools/{ORG_B_SCHOOL_ID}/year-admin-data/contract-file?academic_year={year}")
+    assert resp.status_code == 200, resp.text
+    assert resp.content == b"%PDF-1.4 test"
+    assert "filename*=UTF-8''" in resp.headers["content-disposition"]
+
+
+def test_upload_contract_file_unknown_year_rejected(org_b_client):
     resp = org_b_client.post(
         f"/schools/{ORG_B_SCHOOL_ID}/year-admin-data/contract-file?academic_year=2024",
         files={"file": ("contract.pdf", b"not a real pdf", "application/pdf")},
     )
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 400, resp.text
 
 
 def test_download_contract_file_cross_org_rejected(org_b_client):

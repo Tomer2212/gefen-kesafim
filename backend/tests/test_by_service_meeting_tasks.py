@@ -120,6 +120,43 @@ def test_creation_requires_the_split_answer_and_takes_advisor_and_length_from_th
     assert (c["advisor_mode"], c["advisor_ids"], c["duration_mode"], c["duration_minutes"]) == ("default", [], "default", None)
 
 
+# --- "פגישות גפן ושוטף נקבעות בנפרד" (the work plan's gefen_current_separate) ---
+
+def test_separate_mark_splits_even_with_the_same_advisor():
+    # School 411389 (2026-11-30): one advisor for both, but each coordinator books her own meeting.
+    out = task_logic.expand_meeting_condition(cond("separate"), "gefen_current", True, separate=True)
+    assert types(out) == ["gefen", "current"]
+    assert all(c["also_matches_types"] == ["gefen_current"] for c in out)
+    assert out[1]["stage_scope"] is None
+    # Whatever the task's split says.
+    assert types(task_logic.expand_meeting_condition(cond("combined"), "gefen_current", False, separate=True)) == ["gefen", "current"]
+    # Without the mark — exactly as before.
+    assert types(task_logic.expand_meeting_condition(cond("separate"), "gefen_current", True)) == ["gefen_current"]
+    # Another card type is never split.
+    assert types(task_logic.expand_meeting_condition(cond("separate"), "gefen", True, separate=True)) == ["gefen"]
+
+
+def test_separate_mark_is_read_from_the_years_work_plan():
+    assert task_logic.gefen_current_separate({"meeting_plan": {"gefen_current_separate": True}}) is True
+    assert task_logic.gefen_current_separate({"meeting_plan": {"gefen": {"09": 1}}}) is False
+    assert task_logic.gefen_current_separate(None) is False
+
+
+def test_separate_mark_reaches_the_send_path():
+    out = tasks_router._school_meeting_conditions([cond("separate")], SAME, "gefen_current", "plain", separate=True)
+    assert types(out) == ["gefen", "current"]
+    assert types(tasks_router._school_meeting_conditions([cond("separate")], SAME, "gefen_current", "plain")) == ["gefen_current"]
+
+
+def test_separate_school_counts_two_meetings_and_a_combined_one_for_both():
+    s = {**PLAIN, "advisor_gefen_current_same": True}
+    year_row = {"service_type": "gefen_current", "meeting_plan": {"gefen_current_separate": True}}
+    res = task_logic._meeting_condition_result(cond("separate"), s, [meeting("gefen")], year_row, set())
+    assert (res["ok"], res["actual_count"], res["required_count"]) == (False, 1, 2)
+    res = task_logic._meeting_condition_result(cond("separate"), s, [meeting("gefen_current")], year_row, set())
+    assert (res["ok"], res["required_count"]) == (True, 2)
+
+
 # --- progress ---
 
 def meeting(service_type, scope=None, mid="m"):

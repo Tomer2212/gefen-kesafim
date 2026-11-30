@@ -36,7 +36,7 @@ from logic.pdf_exporter import export_pdf
 from logic.file_identifier import identify_file
 from plan_roster import extract_plan_roster
 import gefen_accounts
-from logic.gefen_processor import load_gefen, normalize_amount
+from logic.gefen_processor import _extract_supplier_number, load_gefen, normalize_amount
 from logic.kesafim_processor import load_kesafim, _read_rows as _read_kesafim_rows
 from logic.payscool_processor import canonical_payscool_invoice, load_payscool
 from logic.schoolcash_processor import load_schoolcash
@@ -1344,7 +1344,10 @@ def _restore_zihuy_paths(run: dict, gefen_paths: list[Path], finance_paths: list
     worker's disk anyway. Re-downloads each missing file from the run's stored_file_paths into
     restore_dir (owned and cleaned up by the caller). A file that can't be restored keeps its
     original path, so the caller's own non-fatal handling of a failed load still applies."""
-    remaining = [sp for sp in (run.get("stored_file_paths") or []) if isinstance(sp, dict)]
+    remaining = [
+        sp for sp in (run.get("stored_file_paths") or []) + (run.get("split_gefen_files") or [])
+        if isinstance(sp, dict)
+    ]
     counter = 0
 
     def restore(path: Path) -> Path:
@@ -3871,8 +3874,11 @@ def _build_division_run_data(
     run_dir: Path,
     storage_run_id: str,
     academic_year: str | None = None,
+    gefen_files: list[dict] | None = None,
 ) -> dict:
     """Builds one division's run_data dict + exports its own standalone Excel file.
+    gefen_files: the uploaded files to list on the check, when they aren't just gefen_stat
+    (a combined doch split per division).
 
     Mirrors the gefen-only / gefen+finance branches of _process() exactly (same
     export()/reconcile() calls, same display-record building), but scoped to a
@@ -3908,7 +3914,7 @@ def _build_division_run_data(
                 "in_gefen_rejected": len(in_gefen_rejected),
                 "in_gefen_no_pdf": len(in_gefen_no_pdf),
                 "division": _detect_gefen_division(df_gefen, academic_year),
-                "gefen_files": [gefen_stat],
+                "gefen_files": gefen_files or [gefen_stat],
                 "gefen_merge_note": None,
             },
             "rows_gefen_rejected": _build_display_records(in_gefen_rejected, _GEFEN_REJECTED_COL_MAP),
@@ -3973,7 +3979,7 @@ def _build_division_run_data(
             "in_gefen_rejected": len(in_gefen_rejected),
             "in_gefen_no_pdf": len(in_gefen_no_pdf),
             "division": division,
-            "gefen_files": [gefen_stat],
+            "gefen_files": gefen_files or [gefen_stat],
             "gefen_merge_note": None,
             "finance_file": {
                 **(finance_file_stats or {}),
@@ -4052,12 +4058,19 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
         if len(school_accounts) >= 2 and tab_account:
             requested_division = gefen_accounts.requested_bucket(tab_account)
 
+        # A combined doch (alone or next to other doch files) of a school whose divisions are
+        # separate accounts is checked per division — see the split right after the pre-check.
+        combined_split = bool(gefen_paths) and _needs_combined_gefen_split(
+            gefen_dfs, gefen_file_stats, school_accounts, gefen_account_id, academic_year,
+        )
+
         # ── Verify tikhnun/gefen/finance file(s) belong to the active academic year
         #     AND (for six-year schools) the active division/tab ──────────────────
         expected_year = academic_year or DEFAULT_ACADEMIC_YEAR
         file_issues = _collect_file_issues(
             tikhnun_paths, gefen_paths, gefen_file_stats, finance_paths, finance_type,
             expected_year, requested_division, acknowledged_roles,
+            gefen_two_divisions=combined_split,
         )
         if file_issues:
             _update_run(run_id, {
@@ -4117,6 +4130,23 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
             return
 
         # ── Normal run: gefen files present ──────────────────────────────────
+        # A combined doch is rewritten as one file per division, so the regular six-year split
+        # below runs on it. The pre-check above ran on the uploaded files themselves (its window
+        # swaps files by their names). The split files are stored too — classifying a sub-run
+        # later restores them by name; each check still lists the uploaded files it came from.
+        split_gefen_files: list[dict] = []
+        split_sources: dict[str, list[int]] = {}
+        uploaded_gefen_dfs, uploaded_gefen_stats = gefen_dfs, gefen_file_stats
+        if combined_split:
+            split_paths, split_sources, split_error = _split_combined_gefen_files(
+                gefen_paths, gefen_file_stats, academic_year, run_dir / "split_gefen",
+            )
+            if split_error:
+                _update_run(run_id, {"status": "error", "error_code": "gefen_division_ambiguous", "error": split_error})
+                return
+            gefen_paths = split_paths
+            gefen_dfs, _gefen_dedup_flags, gefen_file_stats = _load_gefen_files_unmerged(gefen_paths, academic_year)
+            split_gefen_files = _upload_files_to_storage(gefen_paths, f"{run_id}-split")
         # gefen_dfs/gefen_file_stats were already loaded (unmerged) above, before the
         # pre-flight file-issues check — reused here to detect, BEFORE any merge
         # happens, whether this is a six-year school upload with exactly 2 gefen files
@@ -4179,15 +4209,24 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
         results_clean_for_recon: list | None = None
         rc_t: list | None = None
         rc_b: list | None = None
+        single_plan_division: str | None = None
 
         if len(tikhnun_paths) == 1:
             try:
                 tikhnun_data = load_tikhnun(str(tikhnun_paths[0]))
                 tikhnun_data["filename"] = tikhnun_paths[0].name
-                tikhnun_data = cross_reference_doch(tikhnun_data, str(gefen_paths[0]))
+                plan_gefen_paths = gefen_paths
+                if split_divisions is not None:
+                    # A split run checks the plan against its own division's doch only — the
+                    # other division's rows would all be left unidentified against this plan.
+                    single_plan_division = "tikkon" if tikhnun_data.get("school_stage") == "תיכון" else "beinayim"
+                    own_gpath = _find_gefen_path_for_division(gefen_paths, gefen_file_stats, single_plan_division)
+                    if own_gpath:
+                        plan_gefen_paths = [own_gpath]
+                tikhnun_data = cross_reference_doch(tikhnun_data, str(plan_gefen_paths[0]))
                 tikhnun_result = build_tikhnun_result(tikhnun_data)
                 tikhnun_result, results_clean_for_recon = _compute_multi_budget_tikhnun(
-                    tikhnun_result, str(tikhnun_paths[0]), gefen_paths,
+                    tikhnun_result, str(tikhnun_paths[0]), plan_gefen_paths,
                     finance_paths=finance_paths, finance_type=finance_type,
                     academic_year=academic_year,
                 )
@@ -4241,16 +4280,22 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
             if finance_path is not None:
                 df_finance_raw, finance_label, finance_file_stats = _load_finance_raw(finance_paths, finance_type)
 
-            # The single-tikhnun-file branch above (len==1) is not division-aware — it
-            # cross-references only gefen_paths[0]. Attribute that result to whichever
-            # division gefen_paths[0] actually is; leave the other division's tikhnun
+            # A single plan file belongs to its own division (the len==1 branch above checked
+            # it against that division's doch only); the other division's tikhnun stays
             # empty. (The len==2 branch above is already fully division-aware via
             # tikhnun_tikkon_result/tikhnun_beinayim_result/rc_t/rc_b.)
             if len(tikhnun_paths) == 1:
-                if gefen_file_stats[0]["division"] == "tikkon":
+                if single_plan_division == "tikkon":
                     tikhnun_tikkon_result, rc_t = tikhnun_result, results_clean_for_recon
                 else:
                     tikhnun_beinayim_result, rc_b = tikhnun_result, results_clean_for_recon
+
+            account_by_division = {
+                d: (split_accounts[d]["id"] if d in split_accounts
+                    else (_resolve_gefen_account_id(school_id, d) if school_id else None))
+                for d in split_divisions
+            }
+            update_targets = _split_update_targets(update_log_id, school_id, split_divisions, account_by_division)
 
             division_run_ids: dict[str, str] = {}
             for idx, division_type in enumerate(split_divisions):
@@ -4270,22 +4315,26 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
                     if division_type in split_accounts else school_stage,
                     stage_override, stored_file_paths, tikhnun_paths, run_dir, storage_run_id,
                     academic_year=academic_year,
+                    gefen_files=_split_display_files(
+                        gefen_dfs[idx], division_type, split_sources[division_type],
+                        uploaded_gefen_dfs, uploaded_gefen_stats,
+                    ) if split_sources else None,
                 )
                 # Shared key (the original, un-suffixed run_id) so the frontend can find this
                 # row's sibling division from the same upload batch and switch between them
                 # when the advisor toggles the תיכון/חטיבת ביניים tab inside an open check.
                 run_data_div["summary"]["split_batch_id"] = run_id
-                resolved_account_id = (
-                    split_accounts[division_type]["id"] if division_type in split_accounts
-                    else (_resolve_gefen_account_id(school_id, division_type) if school_id else None)
-                )
+                if split_gefen_files:
+                    run_data_div["split_gefen_files"] = split_gefen_files
+                resolved_account_id = account_by_division[division_type]
+                target_log_id = update_targets.get(division_type)
                 run_data_div["_school_ctx"] = {
                     "user_id": user_id, "school_id": school_id,
                     "gefen_account_id": resolved_account_id,
-                    "update_log_id": None, "academic_year": academic_year,
+                    "update_log_id": target_log_id, "academic_year": academic_year,
                 }
                 if school_id and not _any_tikhnun_pending(run_data_div):
-                    _save_check_log(storage_run_id, user_id, school_id, resolved_account_id, None, run_data=run_data_div, academic_year=academic_year)
+                    _save_check_log(storage_run_id, user_id, school_id, resolved_account_id, target_log_id, run_data=run_data_div, academic_year=academic_year)
                 run_data_div["status"] = "done"
                 _update_run(storage_run_id, run_data_div)
                 division_run_ids[division_type] = storage_run_id
@@ -4950,6 +4999,7 @@ def _collect_file_issues(
     expected_year: str,
     requested_division: str | None,
     acknowledged_roles: set[str] | None = None,
+    gefen_two_divisions: bool = False,
 ) -> list[dict]:
     """Builds one entry per uploaded tikhnun/gefen/finance file (or file group) —
     unconditionally, whether it matches expected_year/requested_division or not. If at
@@ -4976,6 +5026,9 @@ def _collect_file_issues(
 
     gefen_divisions = [s["division"] for s in gefen_file_stats] if gefen_file_stats else []
     gefen_both = len(gefen_divisions) == 2 and set(gefen_divisions) == {"tikkon", "beinayim"}
+    # A combined doch that _process splits into the two divisions (gefen_two_divisions) is a
+    # two-division upload too — no doch file of it is checked against the tab's division.
+    gefen_both = gefen_both or gefen_two_divisions
 
     entries: list[dict] = []
     for p, det in zip(tikhnun_paths, tikhnun_divisions):
@@ -5132,6 +5185,241 @@ def _load_gefen_files_unmerged(paths: list[Path], academic_year: str | None = No
         for p, df, was_dedup in zip(paths, dfs, dedup_flags)
     ]
     return dfs, dedup_flags, per_file_stats
+
+
+_DIVISION_FILE_LABELS = {"tikkon": "חטיבה עליונה", "beinayim": "חטיבת ביניים"}
+
+
+def _has_rows_of_both_divisions(df: pd.DataFrame, academic_year: str | None) -> bool:
+    """_detect_gefen_division says "both" also for a file with no division code at all;
+    only a file with rows of each division is really combined."""
+    tikkon_only, beinayim_only, _ = _lists_for_year(academic_year)
+    codes = set(df["report_code"].dropna().astype(int).tolist())
+    return bool(codes & set(tikkon_only)) and bool(codes & set(beinayim_only))
+
+
+def _needs_combined_gefen_split(
+    gefen_dfs: list[pd.DataFrame], gefen_file_stats: list[dict], school_accounts: list[dict],
+    tab_account_id: str | None, academic_year: str | None,
+) -> bool:
+    """A combined (both-divisions) doch — alone or next to other doch files — for a school
+    whose two divisions are separate accounts: each division gets its own check."""
+    combined = [df for df, s in zip(gefen_dfs, gefen_file_stats) if s["division"] == "both"]
+    if not combined or not all(_has_rows_of_both_divisions(df, academic_year) for df in combined):
+        return False
+    tikkon_acc = gefen_accounts.resolve_bucket_account(school_accounts, "tikkon", tab_account_id)
+    beinayim_acc = gefen_accounts.resolve_bucket_account(school_accounts, "beinayim", tab_account_id)
+    return bool(tikkon_acc and beinayim_acc and tikkon_acc["id"] != beinayim_acc["id"])
+
+
+def _split_combined_gefen_files(
+    gefen_paths: list[Path], gefen_file_stats: list[dict], academic_year: str | None, out_dir: Path,
+) -> tuple[list[Path] | None, dict[str, list[int]] | None, str | None]:
+    """Rewrites the uploaded doch files as one raw doch file per division, so the rest of the
+    pipeline sees the regular "one file per division" pair. A single-division file goes whole to
+    its division; a combined file is split row by row: a division-only report code decides, and
+    any other row (placeholder rows, codes of neither list) goes with the division block it sits
+    in. An invoice row (supplier + invoice + amount, the rows load_gefen keeps) sitting between
+    the two blocks can't be placed — returns (None, None, message) then.
+    Several files of one division merge like _merge_gefen_dfs: an invoice row is kept from the
+    first file that has its ichud (the same invoice downloaded twice, e.g. once with a newer
+    status, is counted once); identical lines within one file all stay, as in loading it alone.
+    Returns (paths in tikkon, beinayim order, {division: indexes of its source files}, None)."""
+    tikkon_only, beinayim_only, _ = _lists_for_year(academic_year)
+    tikkon_set, beinayim_set = set(tikkon_only), set(beinayim_only)
+
+    def read_rows(path: Path) -> tuple[list, list[tuple]]:
+        wb = openpyxl.load_workbook(str(path), read_only=True)
+        try:
+            rows = list(wb["דיווח ביצוע"].iter_rows(values_only=True))
+        finally:
+            wb.close()
+        data = [tuple(r) for r in rows[1:] if any(v not in (None, "") for v in r)]
+        # The same export doubled (first half == second half) — load_gefen's _deduplicate.
+        half = len(data) // 2
+        if data and len(data) % 2 == 0 and data[:half] == data[half:]:
+            data = data[:half]
+        return (list(rows[0]) if rows else []), data
+
+    files = [read_rows(p) for p in gefen_paths]
+    header = files[0][0] if files else []
+    col = {name: i for i, name in enumerate(header)}
+    code_i = col.get("קוד דווח")
+    supplier_i, invoice_i, amount_i = col.get("קוד ושם ספק"), col.get("מספר חשבונית"), col.get("סכום פריט")
+
+    def aligned(file_header: list, rows: list[tuple]) -> list[tuple]:
+        # Columns by name, in the first file's order — files of another export version may
+        # order them differently.
+        if file_header == header:
+            return rows
+        pos = {name: i for i, name in enumerate(file_header)}
+        return [tuple(r[pos[name]] if name in pos and pos[name] < len(r) else None for name in header) for r in rows]
+
+    def cell(row: tuple, i: int | None):
+        return row[i] if i is not None and i < len(row) else None
+
+    def invoice_key(row: tuple) -> str | None:
+        """ichud of an invoice row (as load_gefen builds it); None for a placeholder row."""
+        supplier, invoice, amount = cell(row, supplier_i), cell(row, invoice_i), cell(row, amount_i)
+        if any(v in (None, "") for v in (supplier, invoice, amount)):
+            return None
+        try:
+            code = str(int(float(cell(row, code_i))))
+        except (TypeError, ValueError):
+            code = ""
+        return f"{_extract_supplier_number(supplier)}-{normalize_amount(invoice)}-{code}-{normalize_amount(amount)}"
+
+    def row_division(row: tuple) -> str | None:
+        try:
+            code = int(float(cell(row, code_i)))
+        except (TypeError, ValueError):
+            return None
+        if code in tikkon_set and code not in beinayim_set:
+            return "tikkon"
+        if code in beinayim_set and code not in tikkon_set:
+            return "beinayim"
+        return None
+
+    by_division: dict[str, list[list[tuple]]] = {"tikkon": [], "beinayim": []}
+    sources: dict[str, list[int]] = {"tikkon": [], "beinayim": []}
+    combined_name: str | None = None
+    unplaced: list[str] = []
+    for file_i, ((file_header, raw_rows), path, stat) in enumerate(zip(files, gefen_paths, gefen_file_stats)):
+        rows = aligned(file_header, raw_rows)
+        if stat["division"] in by_division:
+            by_division[stat["division"]].append(rows)
+            sources[stat["division"]].append(file_i)
+            continue
+        combined_name = combined_name or path.name
+        own = [row_division(r) for r in rows]
+        prev_div: list[str | None] = []
+        last = None
+        for d in own:
+            last = d or last
+            prev_div.append(last)
+        next_div: list[str | None] = [None] * len(own)
+        last = None
+        for i in range(len(own) - 1, -1, -1):
+            last = own[i] or last
+            next_div[i] = last
+        file_rows: dict[str, list[tuple]] = {"tikkon": [], "beinayim": []}
+        for i, row in enumerate(rows):
+            division = own[i]
+            if division is None:
+                before, after = prev_div[i], next_div[i]
+                if before and after and before != after:
+                    if invoice_key(row) is not None:
+                        code = cell(row, code_i)
+                        unplaced.append("" if code is None else str(code))
+                        continue
+                division = before or after
+            file_rows[division].append(row)
+        for division, division_rows in file_rows.items():
+            by_division[division].append(division_rows)
+            sources[division].append(file_i)
+
+    if unplaced:
+        codes = ", ".join(sorted({c for c in unplaced if c}))
+        return None, None, (
+            f"בקובץ הדיווח המשולב ({combined_name}) יש {len(unplaced)} שורות שלא ניתן לדעת לאיזו חטיבה "
+            f"(עליונה / ביניים) הן שייכות{f' (קוד דיווח {codes})' if codes else ''}. "
+            "אנא העלו קובץ דיווח נפרד לכל חטיבה."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_paths: list[Path] = []
+    for division in ("tikkon", "beinayim"):
+        out_rows: list[tuple] = []
+        earlier_keys: set[str] = set()
+        placeholder_counts: dict[tuple, int] = {}
+        for file_rows_list in by_division[division]:
+            file_keys: set[str] = set()
+            file_placeholders: dict[tuple, int] = {}
+            for row in file_rows_list:
+                key = invoice_key(row)
+                if key is None:
+                    # A placeholder line: kept as many times as the file holding it most often has it.
+                    file_placeholders[row] = file_placeholders.get(row, 0) + 1
+                    if file_placeholders[row] > placeholder_counts.get(row, 0):
+                        out_rows.append(row)
+                    continue
+                if key in earlier_keys:
+                    continue
+                file_keys.add(key)
+                out_rows.append(row)
+            earlier_keys |= file_keys
+            for row, n in file_placeholders.items():
+                placeholder_counts[row] = max(placeholder_counts.get(row, 0), n)
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "דיווח ביצוע"
+        ws.append(header)
+        for row in out_rows:
+            ws.append(list(row))
+        out = out_dir / f"{_DIVISION_FILE_LABELS[division]} - {combined_name}"
+        wb.save(str(out))
+        out_paths.append(out)
+    return out_paths, sources, None
+
+
+def _split_display_files(
+    division_df: pd.DataFrame, division: str, source_indexes: list[int],
+    gefen_dfs: list[pd.DataFrame], gefen_file_stats: list[dict],
+) -> list[dict]:
+    """The uploaded files a split division's check came from, as the check shows them (their
+    real names — the file links download them from stored_file_paths), with this division's rows."""
+    ichud = set(division_df["ichud"])
+    return [
+        {
+            **gefen_file_stats[i],
+            "division": division,
+            "rows": int(gefen_dfs[i]["ichud"].isin(ichud).sum()),
+        }
+        for i in source_indexes
+    ]
+
+
+def _split_update_targets(
+    update_log_id: str | None, school_id: str | None,
+    split_divisions: tuple[str, str], account_by_division: dict[str, str | None],
+) -> dict[str, str]:
+    """Updating a check (add file / re-upload) whose files split into two divisions: the
+    check being updated takes its own division (by account, else by its saved division, else
+    the first), and the other division updates the sibling check of the same upload
+    (summary.split_batch_id) when there is one — else it is saved as a new check. Without this
+    every update of a split check left the old checks and added two new ones."""
+    if not update_log_id:
+        return {}
+    try:
+        db = get_admin_client()
+        rows = (
+            db.table("check_logs")
+            .select("id, school_id, gefen_account_id, summary->>split_batch_id, summary->>division")
+            .eq("id", update_log_id).execute().data
+        )
+        log = rows[0] if rows else None
+        if not log or log.get("school_id") != school_id:
+            return {}
+        own = next((d for d in split_divisions if log.get("gefen_account_id") and account_by_division.get(d) == log["gefen_account_id"]), None)
+        own = own or (log.get("division") if log.get("division") in split_divisions else split_divisions[0])
+        targets = {own: update_log_id}
+        other = next(d for d in split_divisions if d != own)
+        batch_id = log.get("split_batch_id")
+        if batch_id and account_by_division.get(other):
+            siblings = (
+                db.table("check_logs").select("id")
+                .eq("school_id", school_id)
+                .eq("gefen_account_id", account_by_division[other])
+                .eq("summary->>split_batch_id", batch_id)
+                .neq("id", update_log_id)
+                .execute().data
+            )
+            if siblings:
+                targets[other] = siblings[0]["id"]
+        return targets
+    except Exception as exc:
+        logger.warning("split update targets for log %s failed (non-fatal): %s", update_log_id, exc)
+        return {}
 
 
 def _merge_gefen_dfs(dfs: list[pd.DataFrame]) -> tuple[pd.DataFrame, dict | None]:

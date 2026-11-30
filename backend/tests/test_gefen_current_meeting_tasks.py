@@ -122,6 +122,27 @@ def test_different_coordinators_need_the_managers_choice(monkeypatch):
     assert tasks_router._resolve_range_coordinator(PLAIN, {**r, "coordinator_type": "current"}) == CURRENT_COORD
 
 
+def test_unchosen_conflict_is_reported_as_a_choice_not_a_missing_contact(monkeypatch):
+    # School 411389 (2026-11-30): the card's שוטף coordinator's email was corrected after the task
+    # was created, so the two coordinators became different people — the send must ask who gets
+    # the link instead of saying "missing contact".
+    monkeypatch.setattr(tasks_router._schools_router, "_resolve_meeting_coordinator_for_slot",
+                        coordinators({"gefen": GEFEN_COORD, "current": CURRENT_COORD}))
+    r = {"service_type": "gefen_current", "stage_scope": "both"}
+    scopes = tasks_router._unchosen_coordinator_conflicts(PLAIN, [r])
+    assert scopes == [{"stage_scope": None,
+                       "gefen": {"name": "רכזת גפן", "email": "g@example.com", "phone": None, "role_label": "מזכירה"},
+                       "current": {"name": "רכזת שוטף", "email": "c@example.com", "phone": None, "role_label": "אחראית כספים"}}]
+    assert tasks_router._unchosen_coordinator_conflicts(PLAIN, [{**r, "coordinator_type": "current"}]) is None
+
+
+def test_a_really_missing_coordinator_stays_a_missing_contact(monkeypatch):
+    monkeypatch.setattr(tasks_router._schools_router, "_resolve_meeting_coordinator_for_slot",
+                        coordinators({"gefen": GEFEN_COORD, "current": CURRENT_COORD}))
+    ranges = [{"service_type": "gefen_current"}, {"service_type": "district"}]
+    assert tasks_router._unchosen_coordinator_conflicts(PLAIN, ranges) is None
+
+
 def test_choice_travels_from_the_override_to_the_range():
     ranges = tasks_router._build_meeting_ranges(
         PLAIN, [cond(), cond("gefen")], {"gefen": ["a"], "current": ["a"]}, DURATIONS,

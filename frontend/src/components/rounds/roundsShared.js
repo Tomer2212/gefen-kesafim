@@ -35,6 +35,7 @@ export const ROUND_PROBLEM_LABELS = {
   missing_service_type: "לא הוגדר סוג שירות בכרטיס",
   send_failed: "השליחה נכשלה",
   missing_contact: "חסר איש קשר",
+  coordinator_conflict: "מתאם שונה לגפן ולשוטף — בשליחת תזכורת תופיע בחירה למי לשלוח",
   incomplete_meeting_config: "חסר יועץ או משך פגישה בכרטיס",
   opted_out: "הוסר/ה מרשימת התפוצה",
   missing_plan: "חסרה תוכנית עבודה — יש למלא כמה פגישות",
@@ -53,7 +54,7 @@ export const STALE_REQUEST_DAYS = 7;
 
 // The dashboard's "which meetings" breakdown — one group per kind of meeting a school is asked
 // for. gefen_current splits by whether its גפן and שוטף advisors are the same people.
-export const MEETING_KIND_ORDER = ["gefen", "current", "gefen_current_same", "gefen_current_diff", "district", "takuma", "missing", "self_scheduled", "not_needed"];
+export const MEETING_KIND_ORDER = ["gefen", "current", "gefen_current_same", "gefen_current_diff", "gefen_current_separate", "district", "takuma", "missing", "self_scheduled", "not_needed"];
 
 // From what the school is actually asked (required_types: after "לפי סוג שירות" and after the
 // parts its self-scheduling advisors book are removed).
@@ -62,6 +63,9 @@ export function meetingKindOf(school) {
   // "התאמת פגישות": none of its meetings is needed in this round (not a missing card type).
   if (school.status === "not_needed" && !(school.required_types || []).length) return "not_needed";
   const types = school.required_types || [];
+  // The work plan books its גפן and שוטף meetings separately (whoever its advisors are).
+  if (school.gefen_current_separate && school.card_service_type === "gefen_current"
+      && types.length === 2 && types.includes("gefen") && types.includes("current")) return "gefen_current_separate";
   if (types.length === 2 && types.includes("gefen") && types.includes("current")) return "gefen_current_diff";
   const type = types[0];
   if (!type || !MEETING_SERVICE_TYPE_LABELS[type]) return "missing";
@@ -78,6 +82,7 @@ export function meetingKindLabel(kind, requirement) {
       return requirement?.meeting_service_type === "by_service" && requirement?.gefen_current_split === "separate"
         ? "גפן+שוטף עם יועצים שונים — פגישות נפרדות"
         : "גפן+שוטף עם יועצים שונים — פגישה אחת עם שניהם";
+    case "gefen_current_separate": return "גפן+שוטף — פגישות נפרדות (לפי תוכנית העבודה)";
     case "district": return "פגישת מחוז";
     case "takuma": return "פגישת תקומה";
     case "self_scheduled": return "היועץ קובע בעצמו (לא נשלחת בקשה)";

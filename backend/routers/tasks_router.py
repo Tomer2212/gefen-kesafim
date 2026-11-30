@@ -430,12 +430,15 @@ def _self_scheduled_school_ids(db, task: dict, school_ids: list[str]) -> set[str
         for r in db.table(table_name).select("school_id, advisor_id").in_("school_id", school_ids).execute().data or []:
             advisor_map.setdefault(r["school_id"], {}).setdefault(service_type, []).append(r["advisor_id"])
     service_types = {}
+    separate_ids: set[str] = set()
     if any(c.get("meeting_service_type") == task_logic.BY_SERVICE for c in all_conditions):
+        year = task.get("academic_year") or DEFAULT_ACADEMIC_YEAR
         service_types = {sid: f.get("service_type") for sid, f in resolve_inherited_year_admin(
-            db, school_ids, task.get("academic_year") or DEFAULT_ACADEMIC_YEAR).items()}
+            db, school_ids, year).items()}
+        separate_ids = _separate_meeting_school_ids(db, school_ids, year)
     return {sid for sid in school_ids
             if _is_self_scheduled(all_conditions, _school_meeting_conditions(
-                all_conditions, advisor_map.get(sid, {}), service_types.get(sid), sid))}
+                all_conditions, advisor_map.get(sid, {}), service_types.get(sid), sid, sid in separate_ids))}
 
 
 def _round_member_ids(db, org_id: str, round_id: str | None, include_open_requests: bool = True) -> set[str] | None:
@@ -1261,8 +1264,21 @@ def _same_gefen_current_advisors(school_advisors: dict) -> bool:
     return bool(gefen) and gefen == current
 
 
+def _separate_meeting_school_ids(db, school_ids: list[str], academic_year: str) -> set[str]:
+    """The schools whose work plan for the year books their גפן and שוטף meetings separately
+    (task_logic.gefen_current_separate)."""
+    if not school_ids:
+        return set()
+    rows = (
+        db.table("school_year_admin_data").select("school_id, meeting_plan")
+        .eq("academic_year", academic_year).in_("school_id", school_ids).execute().data or []
+    )
+    return {r["school_id"] for r in rows if task_logic.gefen_current_separate(r)}
+
+
 def _school_meeting_conditions(
     conditions: list[dict], school_advisors: dict, card_service_type: str | None, school_id: str | None = None,
+    separate: bool = False,
 ) -> list[dict] | None:
     """A task's meeting conditions as asked of ONE school: each "לפי סוג שירות בכרטיס" condition
     becomes that school's plain meeting(s) (task_logic.expand_meeting_condition), so everything
@@ -1270,11 +1286,12 @@ def _school_meeting_conditions(
     card for the task's year) — the school can't be sent anything sensible. The parts booked by
     advisors who schedule their own meetings are then removed (apply_advisor_exclusions), so []
     means nothing at all is asked of this school (_is_self_scheduled). The parts its round doesn't
-    need from it (task_logic.apply_part_exclusions) are removed first."""
+    need from it (task_logic.apply_part_exclusions) are removed first. separate = the school's
+    work plan books its גפן and שוטף meetings separately (_separate_meeting_school_ids)."""
     same = _same_gefen_current_advisors(school_advisors)
     out: list[dict] = []
     for c in conditions:
-        expanded = task_logic.expand_meeting_condition(c, card_service_type, same)
+        expanded = task_logic.expand_meeting_condition(c, card_service_type, same, separate)
         if not expanded:
             return None
         for e in expanded:
@@ -1368,9 +1385,10 @@ def _is_self_scheduled(conditions: list[dict], school_conditions: list | None) -
 
 def _school_meeting_requirements(
     meeting_requirements: list["MeetingRequirementIn"], school_advisors: dict, card_service_type: str | None,
-    school_id: str | None = None,
+    school_id: str | None = None, separate: bool = False,
 ) -> list["MeetingRequirementIn"] | None:
-    expanded = _school_meeting_conditions([r.model_dump() for r in meeting_requirements], school_advisors, card_service_type, school_id)
+    expanded = _school_meeting_conditions([r.model_dump() for r in meeting_requirements], school_advisors,
+                                          card_service_type, school_id, separate)
     return None if expanded is None else [MeetingRequirementIn(**c) for c in expanded]
 
 
@@ -1529,6 +1547,7 @@ def _check_meeting_problems(
         {sid: f.get("service_type") for sid, f in resolve_inherited_year_admin(db, school_ids, academic_year).items()}
         if has_by_service else {}
     )
+    separate_ids = _separate_meeting_school_ids(db, school_ids, academic_year) if has_by_service else set()
     # Physical meetings on field days: every advisor's upcoming field days, fetched once.
     field_days = None
     if any(r.use_field_days for r in task_requirements):
@@ -1552,6 +1571,7 @@ def _check_meeting_problems(
         if has_by_service or has_exclusions:
             meeting_requirements = _school_meeting_requirements(
                 task_requirements, school_advisors, service_type_by_school.get(school["id"]), school["id"],
+                school["id"] in separate_ids,
             )
             if meeting_requirements == [] and task_requirements:
                 # Every meeting here is booked by its advisors themselves — nothing is sent, so
@@ -1679,13 +1699,9 @@ def _check_meeting_problems(
                 is_six_year = school.get("stage") == "sheshshnati"
                 range_scopes = [None] if not is_six_year else (["tichon", "chativa"] if scope == "separate" else [scope])
                 for range_scope in range_scopes:
-                    gefen_c, current_c = _gefen_current_coordinators(school, range_scope)
-                    if gefen_c and current_c and not _same_coordinator(gefen_c, current_c):
-                        conflict_scopes.append({
-                            "stage_scope": range_scope,
-                            "gefen": {k: gefen_c.get(k) for k in ("name", "email", "phone", "role_label")},
-                            "current": {k: current_c.get(k) for k in ("name", "email", "phone", "role_label")},
-                        })
+                    conflict = _coordinator_conflict_scope(school, range_scope)
+                    if conflict:
+                        conflict_scopes.append(conflict)
             if conflict_scopes:
                 coordinator_conflict = {"scopes": conflict_scopes}
 
@@ -2932,6 +2948,45 @@ def _gefen_current_coordinators(school: dict, stage_scope: str | None) -> tuple[
             _first_slot_coordinator(school, "current", stage_scope))
 
 
+COORDINATOR_CONFLICT_MESSAGE = (
+    "לפגישת גפן+שוטף נשלחת בקשת תיאום אחת, אבל לגפן ולשוטף מוגדרים בבית הספר אחראי/ות תיאום שונים "
+    "— יש לבחור למי לשלוח"
+)
+
+
+def _coordinator_conflict_scope(school: dict, stage_scope: str | None) -> dict | None:
+    """A combined "גפן+שוטף" range whose גפן and שוטף coordinators are different people — the
+    manager must choose who gets its one link (coordinator_type). None when there is no conflict."""
+    gefen_c, current_c = _gefen_current_coordinators(school, stage_scope)
+    if not (gefen_c and current_c) or _same_coordinator(gefen_c, current_c):
+        return None
+    return {
+        "stage_scope": stage_scope,
+        "gefen": {k: gefen_c.get(k) for k in ("name", "email", "phone", "role_label")},
+        "current": {k: current_c.get(k) for k in ("name", "email", "phone", "role_label")},
+    }
+
+
+def _unchosen_coordinator_conflicts(school: dict, ranges_data: list[dict]) -> list[dict] | None:
+    """When a school's ranges can't all be given a coordinator ONLY because a combined meeting's
+    coordinators differ and nobody chose between them, the conflict scopes (shown to the manager
+    as a choice). None when any range lacks a coordinator for another reason (a real missing
+    contact). Typically reached when the card changed after the task was created."""
+    scopes: list[dict] = []
+    for r in ranges_data:
+        if _resolve_range_coordinator(school, r):
+            continue
+        if r.get("service_type") != "gefen_current":
+            return None
+        stage_scope = r.get("stage_scope") if school.get("stage") == "sheshshnati" else None
+        conflict = _coordinator_conflict_scope(school, stage_scope)
+        if not conflict:
+            return None
+        if all(s["stage_scope"] != stage_scope for s in scopes):
+            scopes.append(conflict)
+    return scopes or None
+
+
 def _resolve_range_coordinator(school: dict, r: dict) -> dict | None:
     if r["service_type"] == "gefen_current":
         # One combined meeting = one recipient. When the גפן and שוטף coordinators are different
@@ -3298,7 +3353,8 @@ def _mark_already_done_schools(db, task_id: str, matched_school_ids: list[str], 
 
 
 def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[str],
-                                 scheduled_at: datetime | None = None, send_now: bool = True) -> tuple[list[str], list[dict]]:
+                                 scheduled_at: datetime | None = None, send_now: bool = True,
+                                 conflicts: dict | None = None) -> tuple[list[str], list[dict]]:
     """Builds and inserts org_task_messages rows. Returns
     ``(missing_contact_ids, broadcast_skipped)`` where:
     - ``missing_contact_ids`` — school_ids missing the contact info required by the chosen
@@ -3308,6 +3364,9 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
       have an active broadcast-reminder exclusion (see _broadcast_skip_active). NOT an error —
       reported so the caller can tell the manager "sent, but N schools were excluded". A 'once'
       exclusion is consumed here (cleared) since this send is its "next broadcast".
+    ``conflicts`` (optional, filled in place) — {school_id: {school_id, school_name, scopes}} for
+    the missing schools whose only problem is an unchosen גפן/שוטף coordinator (skip_reason
+    'coordinator_conflict'); they are still listed in ``missing_contact_ids``.
 
     Round 7: only email_outlook (real 30/min Graph rate limit) and future-scheduled messages
     (scheduled_at set) actually wait for process-message-queue's cron drain — email_resend and
@@ -3336,9 +3395,11 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
     schools = db.table("schools").select("*").in_("id", school_ids).execute().data or []
     year_rows = (
         db.table("school_year_admin_data")
-        .select("school_id, client_status, meeting_duration_gefen, meeting_duration_current, meeting_duration_district")
+        .select("school_id, client_status, meeting_duration_gefen, meeting_duration_current, meeting_duration_district, "
+                "meeting_plan")
         .eq("academic_year", academic_year).in_("school_id", school_ids).execute().data or []
     )
+    separate_ids = {r["school_id"] for r in year_rows if task_logic.gefen_current_separate(r)}
     inherited_year_admin = resolve_inherited_year_admin(db, school_ids, academic_year)
     client_status_map = {sid: fields.get("client_status") for sid, fields in inherited_year_admin.items()}
     # "לפי סוג שירות בכרטיס" meeting conditions resolve per school from this.
@@ -3422,6 +3483,7 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
         if needs_booking_link and meeting_conditions:
             school_conditions = _school_meeting_conditions(
                 meeting_conditions, advisor_map.get(school["id"], {}), service_type_map.get(school["id"]), school["id"],
+                school["id"] in separate_ids,
             )
             if _is_self_scheduled(meeting_conditions, school_conditions):
                 continue  # its advisors book every meeting themselves — nothing to request
@@ -3483,9 +3545,15 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
             groups = _group_ranges_by_coordinator(school, ranges_data)
             if groups is None:
                 missing.append(school["id"])
+                conflict_scopes = _unchosen_coordinator_conflicts(school, ranges_data)
+                if conflict_scopes and conflicts is not None:
+                    conflicts[school["id"]] = {
+                        "school_id": school["id"], "school_name": school.get("name"), "scopes": conflict_scopes,
+                    }
                 try:
                     db.table("org_task_school_notes").upsert(
-                        {"task_id": task["id"], "school_id": school["id"], "skip_reason": "missing_contact"},
+                        {"task_id": task["id"], "school_id": school["id"],
+                         "skip_reason": "coordinator_conflict" if conflict_scopes else "missing_contact"},
                         on_conflict="task_id,school_id",
                     ).execute()
                 except Exception as exc:
@@ -3795,7 +3863,9 @@ def send_task_bulk(task_id: str, body: SendIn, user: Annotated[dict, Depends(get
         return {"queued": len(target_ids), "missing_contact_school_ids": [], "broadcast_skipped_schools": [],
                 "sending_in_background": True}
 
-    missing, broadcast_skipped = _queue_messages_for_schools(db, task, user["org_id"], target_ids, scheduled_at)
+    conflicts: dict = {}
+    missing, broadcast_skipped = _queue_messages_for_schools(db, task, user["org_id"], target_ids, scheduled_at,
+                                                             conflicts=conflicts)
     queued = len(target_ids) - len(missing) - len(broadcast_skipped)
     if task.get("needs_outlook_confirmation"):
         # Manual confirmation via this endpoint (the banner's "אשר שליחה" button, see
@@ -3804,9 +3874,12 @@ def send_task_bulk(task_id: str, body: SendIn, user: Annotated[dict, Depends(get
         db.table("org_tasks").update({"needs_outlook_confirmation": False}).eq("id", task_id).execute()
     task_logic.recompute_task_status_and_cache(db, user["org_id"], task)
     if missing:
+        missing_contact = [sid for sid in missing if sid not in conflicts]
         raise HTTPException(status_code=409, detail={
-            "message": "לחלק מבתי הספר חסרים פרטי קשר מתאימים לערוץ שנבחר",
-            "missing_contact_school_ids": missing,
+            "message": ("לחלק מבתי הספר חסרים פרטי קשר מתאימים לערוץ שנבחר" if missing_contact
+                        else COORDINATOR_CONFLICT_MESSAGE),
+            "missing_contact_school_ids": missing_contact,
+            "coordinator_conflicts": list(conflicts.values()),
             "broadcast_skipped_schools": broadcast_skipped,
             "queued": queued,
         })
@@ -3893,8 +3966,14 @@ def send_task_single(task_id: str, school_id: str, user: Annotated[dict, Depends
                 "already_done": True,
             })
 
-    missing, _skipped_broadcast = _queue_messages_for_schools(db, task, user["org_id"], [school_id])
+    conflicts: dict = {}
+    missing, _skipped_broadcast = _queue_messages_for_schools(db, task, user["org_id"], [school_id], conflicts=conflicts)
     task_logic.recompute_task_status_and_cache(db, user["org_id"], task)
+    if school_id in conflicts:
+        raise HTTPException(status_code=409, detail={
+            "message": COORDINATOR_CONFLICT_MESSAGE,
+            "coordinator_conflicts": [conflicts[school_id]],
+        })
     if missing:
         note_rows = (
             db.table("org_task_school_notes").select("skip_reason")
@@ -3938,15 +4017,30 @@ def put_school_contact_info(task_id: str, school_id: str, body: ContactInfoIn, u
         resolved_role = next((v for v in coordinators.values() if v), None) or school.get("meeting_coordinator")
     else:
         resolved_role = recipient_role
-    if resolved_role not in _ROLE_CONTACT_FIELDS:
-        raise HTTPException(status_code=422, detail="לא ניתן לקבוע לאיזה איש קשר לשייך את הפרטים — יש להגדיר קודם 'אחראי/ת לתיאום פגישות' בפרטי בית הספר")
-
-    _name_f, email_f, phone_f = _ROLE_CONTACT_FIELDS[resolved_role]
     patch = {}
-    if body.email:
-        patch[email_f] = body.email
-    if body.phone:
-        patch[phone_f] = body.phone
+    if resolved_role in _ROLE_CONTACT_FIELDS:
+        _name_f, email_f, phone_f = _ROLE_CONTACT_FIELDS[resolved_role]
+        if body.email:
+            patch[email_f] = body.email.strip()
+        if body.phone:
+            patch[phone_f] = body.phone.strip()
+    elif (resolved_role or "").startswith("extra:"):
+        # The coordinator is one of the card's extra contacts ("אנשי קשר נוספים").
+        try:
+            idx = int(resolved_role.split(":", 1)[1])
+        except ValueError:
+            idx = -1
+        extras = [dict(c) for c in (school.get("extra_contacts") or [])]
+        if not 0 <= idx < len(extras):
+            raise HTTPException(status_code=422, detail="איש הקשר שמוגדר כאחראי/ת התיאום לא נמצא בפרטי בית הספר — יש לעדכן אותו בכרטיס")
+        if body.email:
+            extras[idx]["email"] = body.email.strip()
+        if body.phone:
+            extras[idx]["phone"] = body.phone.strip()
+        if body.email or body.phone:
+            patch["extra_contacts"] = extras
+    else:
+        raise HTTPException(status_code=422, detail="לא ניתן לקבוע לאיזה איש קשר לשייך את הפרטים — יש להגדיר קודם 'אחראי/ת לתיאום פגישות' בפרטי בית הספר")
     if patch:
         db.table("schools").update(patch).eq("id", school_id).eq("org_id", user["org_id"]).execute()
         school_activity.log_school_activity(

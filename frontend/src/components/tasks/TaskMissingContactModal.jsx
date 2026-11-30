@@ -25,6 +25,11 @@ export default function TaskMissingContactModal({ taskId, schools, channel, reci
   }
 
   async function handleSaveAndRetry() {
+    const empty = schools.filter(s => !(needsPhone ? values[s.id]?.phone : values[s.id]?.email)?.trim());
+    if (empty.length) {
+      setError(`יש להזין ${needsPhone ? "מספר טלפון" : "כתובת מייל"} עבור: ${empty.map(s => s.name).join(", ")}`);
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -39,8 +44,9 @@ export default function TaskMissingContactModal({ taskId, schools, channel, reci
         })
       );
       await onRetry();
-    } catch {
-      setError("שמירת פרטי הקשר נכשלה — נסה שוב.");
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setError(typeof detail === "string" ? `שמירת פרטי הקשר נכשלה: ${detail}` : "שמירת פרטי הקשר נכשלה — נסה שוב.");
     } finally {
       setSaving(false);
     }

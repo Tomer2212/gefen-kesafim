@@ -4,6 +4,7 @@ import * as XLSX from "xlsx";
 import { useRowVirtualizer } from "../../hooks/useRowVirtualizer";
 import { VirtualRows } from "../common/VirtualRows";
 import TaskMissingContactModal from "./TaskMissingContactModal";
+import TaskCoordinatorChoiceModal from "./TaskCoordinatorChoiceModal";
 import TaskDateTimeInput from "./TaskDateTimeInput";
 import OutlookLimitModal from "./OutlookLimitModal";
 import TaskMeetingResolutionModal from "./TaskMeetingResolutionModal";
@@ -165,6 +166,10 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
   const [sendNotice, setSendNotice] = useState("");
   const [sendingRow, setSendingRow] = useState(null);
   const [missingContact, setMissingContact] = useState(null); // {schoolIds, channel, recipientRole}
+  // How to re-send after a problem window is fixed: the row's own send (rowSchoolId), or the bulk
+  // send's schedule for just those schools.
+  const [sendRetry, setSendRetry] = useState(null); // {rowSchoolId} | {scheduledAt}
+  const [coordinatorConflicts, setCoordinatorConflicts] = useState(null); // [{school_id, school_name, scopes}] — 409 coordinator_conflicts
   const [optedOutAlert, setOptedOutAlert] = useState(null); // school_name of a resend that was skipped due to opt-out
   const [broadcastSkipAlert, setBroadcastSkipAlert] = useState(null); // free-text message for a broadcast-skip conflict / save error
   const [scheduleSendAt, setScheduleSendAt] = useState(""); // datetime-local string, empty = send now
@@ -324,14 +329,48 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
     }
   }
 
-  async function handleBulkSend(confirmOutlookLimit = false) {
+  // Shows the send's 409 problems: a combined meeting's coordinator still to choose, and/or
+  // contacts really missing. The choice is asked first; the missing-contact window follows.
+  function showSendProblems(detail, retry) {
+    const conflicts = detail?.coordinator_conflicts || [];
+    const missingIds = detail?.missing_contact_school_ids || [];
+    if (conflicts.length) setCoordinatorConflicts(conflicts);
+    if (missingIds.length) {
+      setMissingContact({
+        schoolIds: missingIds,
+        channel: task.message_config?.channel,
+        recipientRole: task.message_config?.recipient_role,
+      });
+    }
+    const shown = conflicts.length > 0 || missingIds.length > 0;
+    if (shown) setSendRetry(retry);
+    return shown;
+  }
+
+  async function retrySend(ids) {
+    if (sendRetry?.rowSchoolId) await handleRowSend(sendRetry.rowSchoolId);
+    else await handleBulkSend(false, ids, sendRetry?.scheduledAt || null);
+  }
+
+  // onlySchoolIds: a retry after fixing those schools — to them only (never the whole task), at
+  // the original send's time (retryScheduledAt; null = now).
+  async function handleBulkSend(confirmOutlookLimit = false, onlySchoolIds = null, retryScheduledAt = null) {
     setSending(true);
-    const wasScheduled = !!scheduleSendAt;
+    const scheduledAt = onlySchoolIds ? retryScheduledAt
+      : (scheduleSendAt ? new Date(scheduleSendAt).toISOString() : null);
+    const wasScheduled = !!scheduledAt;
     try {
       const res = await axios.post(`/tasks/${taskId}/send`, {
-        scheduled_at: scheduleSendAt ? new Date(scheduleSendAt).toISOString() : null,
+        scheduled_at: scheduledAt,
         confirm_outlook_limit: confirmOutlookLimit,
+        ...(onlySchoolIds ? { only_school_ids: onlySchoolIds } : {}),
       });
+      if (onlySchoolIds) {
+        const n = res.data?.queued || 0;
+        setSendNotice(!n ? "לא נשלחה הודעה."
+          : `${wasScheduled ? "תוזמנו" : "נשלחו"} ${n === 1 ? "הודעה אחת" : `${n} הודעות`}.`);
+        return;
+      }
       setScheduleSendAt("");
       setOutlookLimitWarning(null);
       setBulkSendResult({
@@ -345,12 +384,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
         setOutlookLimitWarning(detail);
       } else if (err?.response?.status === 409 && detail?.send_in_progress) {
         setSendNotice(detail.message);
-      } else if (err?.response?.status === 409 && detail?.missing_contact_school_ids) {
-        setMissingContact({
-          schoolIds: detail.missing_contact_school_ids,
-          channel: task.message_config?.channel,
-          recipientRole: task.message_config?.recipient_role,
-        });
+      } else if (err?.response?.status === 409 && showSendProblems(detail, { scheduledAt })) {
         // A 409 for missing contacts can still carry a broadcast-skipped list — surface it too.
         if (detail.broadcast_skipped_schools?.length) {
           setBulkSendResult({ scheduled: wasScheduled, skipped: detail.broadcast_skipped_schools });
@@ -394,12 +428,8 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
       } else if (err?.response?.status === 409 && (detail?.already_done || detail?.out_of_round)) {
         const schoolName = task?.progress?.schools?.find(r => r.school_id === schoolId)?.school_name || schoolId;
         setBroadcastSkipAlert(`${schoolName}: ${detail.message}`);
-      } else if (err?.response?.status === 409 && detail?.missing_contact_school_ids) {
-        setMissingContact({
-          schoolIds: detail.missing_contact_school_ids,
-          channel: task.message_config?.channel,
-          recipientRole: task.message_config?.recipient_role,
-        });
+      } else if (err?.response?.status === 409 && showSendProblems(detail, { rowSchoolId: schoolId })) {
+        // shown in TaskCoordinatorChoiceModal / TaskMissingContactModal
       } else {
         setSendNotice(detail?.message || (typeof detail === "string" ? detail : "השליחה נכשלה — נסו שוב."));
       }
@@ -1271,7 +1301,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
           onClose={() => setOutlookLimitWarning(null)}
         />
       )}
-      {missingContact && task && (
+      {missingContact && !coordinatorConflicts && task && (
         <TaskMissingContactModal
           taskId={taskId}
           schools={missingContact.schoolIds.map(id => ({
@@ -1281,8 +1311,20 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
           recipientRole={missingContact.recipientRole}
           onClose={() => setMissingContact(null)}
           onRetry={async () => {
+            const ids = missingContact.schoolIds;
             setMissingContact(null);
-            await handleBulkSend();
+            await retrySend(ids);
+          }}
+        />
+      )}
+      {coordinatorConflicts && task && (
+        <TaskCoordinatorChoiceModal
+          taskId={taskId}
+          conflicts={coordinatorConflicts}
+          onClose={() => setCoordinatorConflicts(null)}
+          onRetry={async ids => {
+            setCoordinatorConflicts(null);
+            await retrySend(ids);
           }}
         />
       )}

@@ -11,6 +11,7 @@ import { RoundMembershipList, membershipReasons } from "./RoundMembershipAlerts"
 import PartExclusionsModal, { partExclusionsSavedNotice } from "./PartExclusionsModal";
 import { MEETING_SERVICE_TYPE_LABELS, formatDateDMY } from "../tasks/taskShared";
 import { exclusionTypesLabel } from "../tasks/AdvisorExclusionsEditor";
+import TaskCoordinatorChoiceModal from "../tasks/TaskCoordinatorChoiceModal";
 import {
   ROUND_STATUS_META, ROUND_STATUS_ORDER, ROUND_PROBLEM_LABELS, STALE_REQUEST_DAYS, requirementLabel, daysSince,
   PLAN_PART_LABELS,
@@ -88,6 +89,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   const [notice, setNotice] = useState("");
   const [syncExclusionsOpen, setSyncExclusionsOpen] = useState(false); // "עדכן לפי הסבב" confirm
   const [showNoAdvisor, setShowNoAdvisor] = useState(false); // "ללא יועץ בכרטיס" row expanded
+  const [coordinatorChoices, setCoordinatorChoices] = useState([]); // [{taskId, conflicts}] — reminders held for a גפן/שוטף coordinator choice
   const [partsSchool, setPartsSchool] = useState(null); // "התאמת פגישות" window — a school row
 
   function load() {
@@ -232,6 +234,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
     setBusy(true);
     let sent = 0;
     let stillSending = 0;
+    const needChoice = []; // [{taskId, conflicts}] — combined גפן+שוטף meetings whose coordinator must be chosen
     try {
       for (const [taskId, ids] of Object.entries(byTask)) {
         try {
@@ -240,14 +243,31 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
         } catch (e) {
           if (e.response?.data?.detail?.send_in_progress) stillSending += ids.length;
           sent += e.response?.data?.detail?.queued || 0;
+          const conflicts = e.response?.data?.detail?.coordinator_conflicts || [];
+          if (conflicts.length) needChoice.push({ taskId, conflicts });
         }
       }
       setNotice(`נשלחו ${sent} תזכורות (באותו נוסח של כל משימה, עם קישור חדש).`
-        + (stillSending ? ` ${stillSending} בתי ספר לא קיבלו תזכורת כי השליחה הקודמת אליהם עדיין מתבצעת — נסו שוב בעוד כמה דקות.` : ""));
+        + (stillSending ? ` ${stillSending} בתי ספר לא קיבלו תזכורת כי השליחה הקודמת אליהם עדיין מתבצעת — נסו שוב בעוד כמה דקות.` : "")
+        + (needChoice.length ? ` ${needChoice.flatMap(c => c.conflicts).length} בתי ספר ממתינים לבחירה למי לשלוח.` : ""));
+      setCoordinatorChoices(needChoice);
       load();
     } finally {
       setBusy(false);
     }
+  }
+
+  // After the coordinator choice is saved (TaskCoordinatorChoiceModal), the held reminders go out.
+  async function sendAfterCoordinatorChoice(taskId, ids) {
+    setCoordinatorChoices(prev => prev.slice(1));
+    try {
+      const r = await axios.post(`/tasks/${taskId}/send`, { only_school_ids: ids });
+      setNotice(`נשלחו ${r.data?.queued || 0} תזכורות נוספות אחרי הבחירה למי לשלוח.`);
+    } catch (e) {
+      const detail = e.response?.data?.detail;
+      setNotice(detail?.message || (typeof detail === "string" ? detail : "השליחה נכשלה — נסו שוב."));
+    }
+    load();
   }
 
   // Live tasks that still ask for meetings the round leaves to their advisor (GET /rounds/{id} →
@@ -971,6 +991,15 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
       )}
 
       {conflictsModal}
+      {coordinatorChoices.length > 0 && (
+        <TaskCoordinatorChoiceModal
+          key={coordinatorChoices[0].taskId}
+          taskId={coordinatorChoices[0].taskId}
+          conflicts={coordinatorChoices[0].conflicts}
+          onClose={() => setCoordinatorChoices(prev => prev.slice(1))}
+          onRetry={ids => sendAfterCoordinatorChoice(coordinatorChoices[0].taskId, ids)}
+        />
+      )}
       {conflictsOpen && (
         <RoundConflictsModal conflicts={taskConflicts.conflicts} busy={conflictsSaving} error={conflictsError}
           intro="המשימות של הסבב ביקשו את הדברים הבאים, והסבב לא כולל אותם. באישור הם יוסרו מהמשימות."

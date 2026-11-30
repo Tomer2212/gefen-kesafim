@@ -42,6 +42,12 @@ def test_normalize_drops_empty_and_unknown():
     assert meeting_plan.normalize_plan({"current": {"01": 50}}) == {"current": {"01": meeting_plan.MAX_PER_MONTH}}
 
 
+def test_normalize_keeps_the_separate_meetings_mark_only_when_set():
+    assert meeting_plan.normalize_plan({"gefen_current_separate": True}) == {"gefen_current_separate": True}
+    assert meeting_plan.normalize_plan({"gefen": {"09": 1}, "gefen_current_separate": False}) == {"gefen": {"09": 1}}
+    assert meeting_plan.normalize_plan({"gefen_current_separate": "yes"}) is None
+
+
 def test_normalize_rejects_bad_counts():
     with pytest.raises(ValueError):
         meeting_plan.normalize_plan({"gefen": {"09": "x"}})

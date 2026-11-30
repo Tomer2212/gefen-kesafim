@@ -2239,15 +2239,20 @@ async def upload_contract_file(
     import tempfile
 
     _require_manager(user)
+    if academic_year not in ACADEMIC_YEARS:
+        raise HTTPException(status_code=400, detail="שנת לימודים לא מוכרת")
     db = get_admin_client()
     _require_school_in_org(db, user, school_id)
 
     run_dir = Path(tempfile.mkdtemp(prefix=f"contract_{school_id}_"))
     try:
         suffix = Path(file.filename or "").suffix
+        suffix = suffix if suffix.isascii() else ""  # storage rejects a Hebrew suffix ("חוזה.סופי")
         dest = run_dir / f"contract{suffix}"
         dest.write_bytes(await file.read())
-        storage_key = f"contracts/{school_id}/{academic_year}/{secrets.token_hex(8)}{suffix}"
+        # Storage keys must be ASCII — the Hebrew year (תשפ"ו) was rejected, so no upload ever worked.
+        year_key = get_academic_year_date_range(academic_year)[0].year
+        storage_key = f"contracts/{school_id}/{year_key}/{secrets.token_hex(8)}{suffix}"
         db.storage.from_("check-files").upload(storage_key, dest.read_bytes())
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -2292,10 +2297,14 @@ def download_contract_file(
     storage_key = row.data[0]["contract_file_storage_key"]
     filename = row.data[0].get("contract_file_name") or "contract"
     content = db.storage.from_("check-files").download(storage_key)
+    # HTTP headers must be ASCII — a raw Hebrew file name broke the download (500).
+    import urllib.parse
+    suffix = Path(filename).suffix
+    ascii_fallback = f"contract{suffix if suffix.isascii() else ''}"  # "חוזה.סופי" has a Hebrew suffix
     return Response(
         content=content,
         media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{urllib.parse.quote(filename)}"},
     )
 
 

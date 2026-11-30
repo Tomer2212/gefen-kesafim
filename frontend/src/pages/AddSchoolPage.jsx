@@ -16,7 +16,8 @@ import { accountsDraftFromStage, accountsPayload, deriveStage, validateCoversLis
 import { GefenAccountsEditor } from "../components/GefenAccountsEditor";
 import { DISTRICT_OPTIONS } from "../constants/clientEntities";
 import MeetingPlanModal from "../components/meetingPlan/MeetingPlanModal";
-import { PLAN_TYPE_LABELS, planTypeSummary } from "../constants/meetingPlan";
+import GefenCurrentCoordinatorsPrompt, { shouldAskSeparateMeetings } from "../components/meetingPlan/GefenCurrentCoordinatorsPrompt";
+import { PLAN_TYPES, SEPARATE_KEY, planTypeSummary, planTypesForCard } from "../constants/meetingPlan";
 
 // Tags school-data writes for the school card's "תיעוד פעולות" log (backend school_activity.py).
 const SURFACE_HEADERS = { headers: { "X-Client-Surface": "add_school" } };
@@ -326,6 +327,9 @@ export default function AddSchoolPage() {
   const [checking, setChecking]         = useState(true);
   const [myRole, setMyRole]             = useState("");
   const [canSeeAllUsers, setCanSeeAll]  = useState(false);
+  // "פגישה אחת או נפרדות?" — asked once per coordinator choice (separateAskedForRef) on save.
+  const [separatePrompt, setSeparatePrompt] = useState(false);
+  const separateAskedForRef = useRef(null);
 
   // Form
   const [schoolForm, setSchoolForm]           = useState(EMPTY_FORM);
@@ -435,7 +439,7 @@ export default function AddSchoolPage() {
     init();
   }, []);
 
-  async function saveSchool() {
+  async function saveSchool(opts = {}) {
     setTriedSave(true);
     setSaveError("");
     setSchoolConflict(null);
@@ -459,6 +463,20 @@ export default function AddSchoolPage() {
     if (schoolForm.school_phone       && validateSchoolPhone(schoolForm.school_phone))          return;
     const requiredSlots = slotsForSchool({ ...schoolForm, stage: schoolStage }, yearAdminForm.service_type);
     if (requiredSlots.some(slot => !schoolForm.meeting_coordinators?.[slot])) return;
+    // Different גפן and שוטף coordinators: one combined meeting or separate ones? (work plan —
+    // saved only by those who may edit it, canSeeAllUsers below)
+    let yaForm = yearAdminForm;
+    if (opts.markSeparate) {
+      yaForm = { ...yearAdminForm, meeting_plan: { ...(yearAdminForm.meeting_plan || {}), [SEPARATE_KEY]: true } };
+      setYearAdminForm(yaForm);
+    } else if (canSeeAllUsers && separateAskedForRef.current !== JSON.stringify(schoolForm.meeting_coordinators || {})
+        && shouldAskSeparateMeetings({
+          before: null, after: { ...schoolForm, stage: schoolStage },
+          serviceType: yearAdminForm.service_type, plan: yearAdminForm.meeting_plan,
+        })) {
+      setSeparatePrompt(true);
+      return;
+    }
 
     setSaving(true);
     try {
@@ -529,7 +547,7 @@ export default function AddSchoolPage() {
             await axios.post(`/schools/${newId}/advisors/${type}`, { advisor_id: advisorId }, SURFACE_HEADERS);
           }
         }
-        await axios.put(`/schools/${newId}/year-admin-data`, { ...yearAdminForm, academic_year: DEFAULT_ACADEMIC_YEAR }, SURFACE_HEADERS);
+        await axios.put(`/schools/${newId}/year-admin-data`, { ...yaForm, academic_year: DEFAULT_ACADEMIC_YEAR }, SURFACE_HEADERS);
       } else if (yearAdminForm.order_amount_gefen != null) {
         // Advisor role: only "מחיר כולל מע\"מ" is editable, matching the backend's allowlist
         // for non-manager callers of PUT .../year-admin-data.
@@ -1185,13 +1203,34 @@ export default function AddSchoolPage() {
                 </div>
             </div>
 
+            {separatePrompt && (
+              <GefenCurrentCoordinatorsPrompt
+                onClose={() => setSeparatePrompt(false)}
+                onSeparate={() => {
+                  setSeparatePrompt(false);
+                  separateAskedForRef.current = JSON.stringify(schoolForm.meeting_coordinators || {});
+                  saveSchool({ markSeparate: true });
+                }}
+                onCombined={() => {
+                  setSeparatePrompt(false);
+                  separateAskedForRef.current = JSON.stringify(schoolForm.meeting_coordinators || {});
+                  saveSchool();
+                }}
+                onOpenPlan={() => {
+                  setSeparatePrompt(false);
+                  separateAskedForRef.current = JSON.stringify(schoolForm.meeting_coordinators || {});
+                  setPlanType("gefen");
+                }}
+              />
+            )}
+
             {planType && (
               <MeetingPlanModal
-                types={[planType]}
+                types={planTypesForCard(yearAdminForm.service_type,
+                  PLAN_TYPES.filter(t => typedAdvisorIds[t]?.length), planType)}
                 plan={yearAdminForm.meeting_plan}
-                allocations={{ [planType]: yearAdminForm[`meeting_allocation_${planType}`] }}
+                allocations={Object.fromEntries(PLAN_TYPES.map(t => [t, yearAdminForm[`meeting_allocation_${t}`]]))}
                 saveLabel="אישור"
-                title={`תוכנית עבודה — ${PLAN_TYPE_LABELS[planType]}`}
                 academicYear={DEFAULT_ACADEMIC_YEAR}
                 onSave={plan => { setYearAdminForm(p => ({ ...p, meeting_plan: plan })); setPlanType(null); }}
                 onClose={() => setPlanType(null)}
@@ -1200,7 +1239,7 @@ export default function AddSchoolPage() {
 
             {/* Actions */}
             <div className="flex items-center gap-3 mt-5">
-              <button onClick={saveSchool} disabled={savingSchool} className="btn-blue text-sm px-5 py-2">
+              <button onClick={() => saveSchool()} disabled={savingSchool} className="btn-blue text-sm px-5 py-2">
                 {savingSchool ? "שומר..." : "שמור"}
               </button>
               <button onClick={() => navigate("/")} className="btn-ghost text-sm px-5 py-2">ביטול</button>

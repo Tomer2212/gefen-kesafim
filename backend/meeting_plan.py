@@ -25,6 +25,7 @@ PLAN_TYPES = ("gefen", "current", "district")
 # Academic-year order: September first.
 ACADEMIC_MONTHS = ("09", "10", "11", "12", "01", "02", "03", "04", "05", "06", "07", "08")
 MAX_PER_MONTH = 9
+SEPARATE_KEY = "gefen_current_separate"
 
 
 def normalize_plan(value) -> dict | None:
@@ -72,6 +73,10 @@ def normalize_plan(value) -> dict | None:
     rule = meeting_rules.normalize_rule(value.get("rules"))
     if rule:
         out["rules"] = rule
+    # "פגישות גפן ושוטף נקבעות בנפרד": a גפן+שוטף school asked for two meetings even when one
+    # advisor does both (task_logic.expand_meeting_condition). Kept only when set.
+    if value.get(SEPARATE_KEY) is True:
+        out[SEPARATE_KEY] = True
     return out or None
 
 

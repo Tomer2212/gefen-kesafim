@@ -22,7 +22,7 @@ _log = logging.getLogger(__name__)
 # The order is the funnel's; a school's status is the first that applies.
 STATUSES = ("done", "booked", "partial", "opened", "requested", "problem", "untouched", "self_scheduled",
             "not_needed", "excluded")
-_REQUEST_PROBLEM_SKIPS = {"missing_contact", "incomplete_meeting_config", "opted_out"}
+_REQUEST_PROBLEM_SKIPS = {"missing_contact", "coordinator_conflict", "incomplete_meeting_config", "opted_out"}
 # Card advisor lists each meeting type's advisor comes from (takuma: the גפן list).
 _ADVISOR_LISTS = {"gefen": ["gefen"], "current": ["current"], "district": ["district"],
                   "takuma": ["gefen"], "gefen_current": ["gefen", "current"]}
@@ -156,6 +156,7 @@ def part_options(cond: dict, school: dict, year_row: dict | None) -> list[dict]:
     plain = {k: v for k, v in cond.items() if k not in ("school_part_exclusions", "advisor_exclusions")}
     expanded = task_logic.expand_meeting_condition(
         plain, (year_row or {}).get("service_type"), bool(school.get("advisor_gefen_current_same")),
+        task_logic.gefen_current_separate(year_row),
     )
     out: list[dict] = []
     for c in expanded:
@@ -481,6 +482,8 @@ def school_status(
         # שוטף advisors are the same people (one combined meeting) or not.
         "card_service_type": (year_row or {}).get("service_type"),
         "gefen_current_same": bool(school.get("advisor_gefen_current_same")),
+        # The work plan books its גפן and שוטף meetings separately (always two meetings).
+        "gefen_current_separate": task_logic.gefen_current_separate(year_row),
         "required_count": required, "booked_count": have,
         "uncounted_meetings": uncounted,
         # A round "לפי תוכנית": per part — planned before/in the round, held before it, missing from

@@ -309,6 +309,19 @@ def test_restore_paths_downloads_what_the_finished_run_deleted(monkeypatch, tmp_
     assert finance[0].read_bytes() == b"finance" and finance[0].name == "fin.xlsx"
 
 
+def test_restore_paths_finds_a_combined_doch_split_per_division(monkeypatch, tmp_path):
+    # A sub-run of a split combined doch was processed from its per-division file, which is
+    # stored apart from the uploaded files (split_gefen_files).
+    db = FakeDb(blobs={"r/file_00.xlsx": b"combined", "r-split/file_01.xlsx": b"beinayim part"})
+    monkeypatch.setattr(ar, "get_admin_client", lambda: db)
+    run = {
+        "stored_file_paths": [{"path": "r/file_00.xlsx", "name": "doch.xlsx"}],
+        "split_gefen_files": [{"path": "r-split/file_01.xlsx", "name": "חטיבת ביניים - doch.xlsx"}],
+    }
+    gefen, _ = ar._restore_zihuy_paths(run, [tmp_path / "gone" / "חטיבת ביניים - doch.xlsx"], [], tmp_path / "restore")
+    assert gefen[0].read_bytes() == b"beinayim part"
+
+
 def test_restore_paths_keeps_original_path_when_it_cannot_restore(monkeypatch, tmp_path):
     monkeypatch.setattr(ar, "get_admin_client", lambda: FakeDb())
     missing = tmp_path / "deleted" / "doch.xlsx"

@@ -65,7 +65,8 @@ import SchoolDirectoryBanner from "../components/SchoolDirectoryBanner";
 import DirectoryOnboardingPanel from "../components/DirectoryOnboardingPanel";
 import { DISTRICT_OPTIONS, isEntityClientType } from "../constants/clientEntities";
 import MeetingPlanModal from "../components/meetingPlan/MeetingPlanModal";
-import { planTypeSummary, allocationGap } from "../constants/meetingPlan";
+import GefenCurrentCoordinatorsPrompt, { shouldAskSeparateMeetings } from "../components/meetingPlan/GefenCurrentCoordinatorsPrompt";
+import { PLAN_TYPES, SEPARATE_KEY, planTypeSummary, planTypesForCard, allocationGap } from "../constants/meetingPlan";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
 
 const DIVISION_LABEL = {
@@ -2937,6 +2938,9 @@ export default function SchoolPage() {
   );
   // "חשבונות במערכת גפן" always shows / edits the card's academic year (top-left selector).
   const [removalPrompt, setRemovalPrompt] = useState(null); // {mode, removed}
+  // "פגישה אחת או נפרדות?" — asked once per coordinator choice (separateAskedForRef) on save.
+  const [separatePrompt, setSeparatePrompt] = useState(false);
+  const separateAskedForRef = useRef(null);
   const [removalBusy, setRemovalBusy] = useState(false);
   useEffect(() => {
     // Switching the card's year mid-edit: the field now edits that year's list.
@@ -3249,7 +3253,7 @@ export default function SchoolPage() {
   // Another year's draft can't be compared with what's on screen — having one is enough.
   const meetingDraftsDirty = Object.entries(meetingDrafts).some(([y, d]) =>
     Object.keys(d).some(f => y !== academicYear || !sameValue(d[f], yearAdminData[f])));
-  useEffect(() => { if (!isEditing) setMeetingDrafts({}); }, [isEditing]);
+  useEffect(() => { if (!isEditing) { setMeetingDrafts({}); separateAskedForRef.current = null; } }, [isEditing]);
   useEffect(() => { setMeetingDrafts({}); }, [schoolId]);
 
   const isDirty = isEditing && originalForm !== null && (
@@ -3972,6 +3976,19 @@ export default function SchoolPage() {
       setSaveError("יש לבחור לפחות יועץ מלווה אחד עבור כל סוג שירות פעיל (גפן/שוטף/מחוז).");
       return false;
     }
+    // Different גפן and שוטף coordinators: one combined meeting or separate ones? (work plan)
+    const coordinatorsKey = JSON.stringify(editForm.meeting_coordinators || {});
+    let drafts = meetingDrafts;
+    if (opts.markSeparate) {
+      drafts = { ...drafts, [academicYear]: { ...(drafts[academicYear] || {}),
+        meeting_plan: { ...(meetingField("meeting_plan") || {}), [SEPARATE_KEY]: true } } };
+      setMeetingDrafts(drafts);
+    } else if (managingAdvisors && separateAskedForRef.current !== coordinatorsKey && shouldAskSeparateMeetings({
+      before: originalForm, after: editForm, serviceType: editServiceType, plan: meetingField("meeting_plan"),
+    })) {
+      setSeparatePrompt(true);
+      return false;
+    }
     const accountsChanged = !opts.skipAccounts && !accountsDraftEqual(accountsDraft, originalAccountsDraft);
     const accountsError = accountsChanged && validateCoversList(accountsDraft.map(d => d.covers));
     if (accountsError) {
@@ -4051,8 +4068,8 @@ export default function SchoolPage() {
         ? null
         : parseInt(editForm.student_count, 10);
       await axios.put(`/schools/${schoolId}`, { ...editForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue }, SCHOOL_CARD_SURFACE);
-      if (managingAdvisors && meetingDraftsDirty) {
-        for (const [year, d] of Object.entries(meetingDrafts)) {
+      if (managingAdvisors && (meetingDraftsDirty || opts.markSeparate)) {
+        for (const [year, d] of Object.entries(drafts)) {
           const changed = year === academicYear
             ? Object.fromEntries(Object.entries(d).filter(([f, v]) => !sameValue(v, yearAdminData[f]))) : d;
           if (!Object.keys(changed).length) continue;
@@ -4487,6 +4504,27 @@ export default function SchoolPage() {
           confirming={submittingDeleteRequest}
           onConfirm={submitDeleteRequest}
           onCancel={() => setShowDeleteRequestConfirm(false)}
+        />
+      )}
+
+      {separatePrompt && (
+        <GefenCurrentCoordinatorsPrompt
+          onClose={() => setSeparatePrompt(false)}
+          onSeparate={() => {
+            setSeparatePrompt(false);
+            separateAskedForRef.current = JSON.stringify(editForm.meeting_coordinators || {});
+            saveEdit({ markSeparate: true });
+          }}
+          onCombined={() => {
+            setSeparatePrompt(false);
+            separateAskedForRef.current = JSON.stringify(editForm.meeting_coordinators || {});
+            saveEdit();
+          }}
+          onOpenPlan={() => {
+            setSeparatePrompt(false);
+            separateAskedForRef.current = JSON.stringify(editForm.meeting_coordinators || {});
+            setPlanModalType("gefen");
+          }}
         />
       )}
 
@@ -5288,11 +5326,11 @@ export default function SchoolPage() {
 
                   {planModalType && (
                     <MeetingPlanModal
-                      types={[planModalType]}
+                      types={planTypesForCard(editServiceType,
+                        PLAN_TYPES.filter(t => draftTypedAdvisorIds[t]?.length), planModalType)}
                       plan={meetingField("meeting_plan")}
-                      allocations={{ [planModalType]: meetingField(`meeting_allocation_${planModalType}`) }}
+                      allocations={Object.fromEntries(PLAN_TYPES.map(t => [t, meetingField(`meeting_allocation_${t}`)]))}
                       saveLabel="אישור"
-                      title={`תוכנית עבודה — ${TYPED_SERVICE_TYPES.find(t => t.key === planModalType)?.label}`}
                       academicYear={academicYear}
                       onSave={plan => { setMeetingField("meeting_plan", plan); setPlanModalType(null); }}
                       onClose={() => setPlanModalType(null)}

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import {
-  ACADEMIC_MONTHS, MAX_PER_MONTH, MONTH_SHORT, PLAN_TYPE_LABELS, RHYTHMS,
+  ACADEMIC_MONTHS, MAX_PER_MONTH, MONTH_SHORT, PLAN_TYPE_LABELS, RHYTHMS, SEPARATE_KEY, SEPARATE_LABEL,
   allocationGap, normalizePlan, spreadPlan, typeTotal,
 } from "../../constants/meetingPlan";
 import { EMPTY_RULE, cleanRule, firstMissing, ruleSummary } from "../../constants/meetingRules";
@@ -10,14 +10,16 @@ import MeetingRulesEditor from "./MeetingRulesEditor";
 // "תוכנית עבודה" editor — per service type, how many meetings in each month of the academic
 // year, with one-click rhythms and "לפי ההקצאה". Used by the school card, the admin edit modal,
 // AddSchoolPage and the admin table's bulk edit.
-// types = which service types to edit (e.g. ["gefen"] from one card column).
+// types = which service types to edit — on a school card all of its types (planTypesForCard).
+// With both גפן and שוטף it also asks "פגישות גפן ושוטף נקבעות בנפרד" (plan.gefen_current_separate;
+// a bulk edit applies it only when touched — "separate" in touchedTypes).
 // allocations = {gefen: n, ...} for the "לפי ההקצאה" button and the gap warning.
 // bulk = editing many schools at once: "לפי ההקצאה" then means each school's own allocation, so a
 // row in that mode has no months of its own — onSave(plan, allocationTypes, touchedTypes) gets the
 // list, plus which types were changed at all (a bulk edit applies only those).
 // 🏫 under a chosen month = one of that month's meetings must be in person (plan.physical) — it only
 // informs the rounds, which pre-mark in-person schools for the manager to confirm; nothing is booked.
-export default function MeetingPlanModal({ types, plan, allocations = {}, title, academicYear, bulk = false, saving = false, error = "", saveLabel = "שמור", onSave, onClose }) {
+export default function MeetingPlanModal({ types, plan, askSeparate, allocations = {}, title, academicYear, bulk = false, saving = false, error = "", saveLabel = "שמור", onSave, onClose }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [draft, setDraft] = useState(() => {
     const out = {};
@@ -34,6 +36,9 @@ export default function MeetingPlanModal({ types, plan, allocations = {}, title,
   // null = follows the org's rule. One rule per school, for all its service types.
   const [rules, setRules] = useState(plan?.rules?.count_by ? plan.rules : null);
   const [rulesOpen, setRulesOpen] = useState(false);
+  const [separate, setSeparate] = useState(!!plan?.[SEPARATE_KEY]);
+  // askSeparate overrides it where `types` aren't the school's own (the admin table lists all three).
+  const asksSeparate = askSeparate ?? (types.includes("gefen") && types.includes("current"));
   const [ruleMissing, setRuleMissing] = useState(null);
 
   function changeRules(next) { touch("rules"); setRuleMissing(null); setRules(next); }
@@ -67,6 +72,7 @@ export default function MeetingPlanModal({ types, plan, allocations = {}, title,
       merged.physical[t] = fromAllocation.has(t) ? [] : [...physical[t]];
     }
     merged.rules = rules && touched.has("rules") ? cleanRule(rules) : rules;
+    if (asksSeparate) merged[SEPARATE_KEY] = separate;
     onSave(normalizePlan(merged), [...fromAllocation], [...new Set([...touched, ...fromAllocation])]);
   }
 
@@ -178,6 +184,24 @@ export default function MeetingPlanModal({ types, plan, allocations = {}, title,
               </fieldset>
             );
           })}
+          {asksSeparate && (
+            <div className="border border-slate-200 rounded-xl p-3">
+              <label htmlFor="plan-gefen-current-separate" className="flex items-start gap-2 cursor-pointer">
+                <input id="plan-gefen-current-separate" type="checkbox" checked={separate}
+                  onChange={e => { touch("separate"); setSeparate(e.target.checked); }}
+                  aria-describedby="plan-gefen-current-separate-help" className="mt-1 w-4 h-4 accent-blue-600" />
+                <span>
+                  <b className="text-slate-700">{SEPARATE_LABEL}</b>
+                  {bulk && !touched.has("separate") && <span className="text-slate-500"> (ללא שינוי)</span>}
+                  <span id="plan-gefen-current-separate-help" className="block text-xs text-slate-600 mt-0.5">
+                    סמנו אם בית הספר קובע את פגישת הגפן ואת פגישת השוטף בנפרד, למשל כי לכל אחת יש אחראי/ת תיאום אחר/ת.
+                    כשמסומן, גם כשאותו יועץ מלווה את שתיהן, בסבבים ובמשימות יתבקשו שתי פגישות נפרדות, וכל אחראי/ת תיאום יקבל/תקבל קישור משלו/ה.
+                    כשלא מסומן ואותו יועץ מלווה את שתיהן, מתבקשת פגישה אחת משותפת.
+                  </span>
+                </span>
+              </label>
+            </div>
+          )}
           <div className="border border-slate-200 rounded-xl">
             <button type="button" aria-expanded={rulesOpen} aria-controls="plan-rules" onClick={() => setRulesOpen(o => !o)}
               className="w-full flex items-center justify-between gap-2 px-3 py-2 text-right hover:bg-slate-50 rounded-xl">

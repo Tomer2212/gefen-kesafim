@@ -28,8 +28,9 @@ AGENT_PER_USER_DAILY_LIMIT = int(os.getenv("AGENT_PER_USER_DAILY_LIMIT", "20"))
 MAX_MESSAGE_CHARS = 2000
 MAX_HISTORY_MESSAGES = 16
 
-# --- Column metadata — mirrors the filter-type constants in frontend/src/pages/AdminPage.jsx
-# (ADMIN_TEXT_FILTER_COLS / ADMIN_NUMBER_FILTER_COLS / ADMIN_SELECT_FILTER_OPTIONS) and
+# --- Column metadata — mirrors the admin schools table's columns in frontend/src/pages/AdminPage.jsx
+# (its adminFiltersFromAgent turns these {op, value} / {op: "in", values} specs into the header
+# filter's own shape — a select value here must be one it can map to the cell's label) and
 # frontend/src/pages/AdminMeetingsTab.jsx's filters. Keep these two lists in sync by hand —
 # there's no shared source of truth between the Python backend and the JS frontend here.
 ADMIN_CONTACT_COLUMN_LABELS = {

@@ -51,6 +51,7 @@ import ColumnPickerButton, { loadColVisible } from "../components/tasks/ColumnPi
 import ColumnFilterButton from "../components/tasks/ColumnFilterButton";
 import { buildUserColumns, matchesUserColumnFilter, USERS_COL_LS_KEY, ALWAYS_VISIBLE_KEYS } from "../components/users/userColumns";
 import { CONTROL_LETTER_STATUS_MAP, CONTROL_LETTER_STATUS_OPTIONS } from "../components/controlLetter/constants";
+import { ColumnHeaderFilter, buildRowComparator, dateToNum, describeColumnFilter, passesAllColumnFilters } from "../components/table/columnFilters";
 import { MEETING_SERVICE_TYPE_BREAKDOWN_COL_ORDER } from "../components/meetings/constants";
 import { AdvisorSearch } from "../components/AdvisorSearch";
 import HourMinuteInput from "../components/HourMinuteInput";
@@ -59,13 +60,14 @@ import AdminTasksTab from "./AdminTasksTab";
 import { SLOT_LABELS, slotsForSchool } from "../components/meetings/meetingCoordinatorSlots";
 import { GEFEN_FILES_SLOT_LABELS, gefenFilesSlotsForSchool, resolveGefenFilesResponsibleForSlot } from "../components/meetings/gefenFilesResponsibleSlots";
 import { QuestionTooltip } from "../components/QuestionTooltip";
-import { accountLabel, accountsDraftEqual, accountsDraftFromStage, accountsDraftFromView, accountsPayload, deriveStage, removedAccounts, schoolAccountsLabel, validateCoversList } from "../constants/gefenAccounts";
+import { accountsDraftEqual, accountsDraftFromStage, accountsDraftFromView, accountsPayload, deriveStage, removedAccounts, schoolAccountsLabel, validateCoversList } from "../constants/gefenAccounts";
 import { GefenAccountsEditor } from "../components/GefenAccountsEditor";
 import { GefenAccountsRemovalModal } from "../components/GefenAccountsRemovalModal";
 import { MINISTRY_STAGE_OPTIONS, MINISTRY_STAGE_OTHER, ministryStageLabel, matchMinistryStage, stageSuggestionForMinistryStage } from "../constants/ministryStages";
 import { DISTRICT_OPTIONS } from "../constants/clientEntities";
 import MeetingPlanModal from "../components/meetingPlan/MeetingPlanModal";
-import { PLAN_TYPE_LABELS, normalizePlan, planSummary, planTypeSummary, spreadPlan } from "../constants/meetingPlan";
+import GefenCurrentCoordinatorsPrompt, { shouldAskSeparateMeetings } from "../components/meetingPlan/GefenCurrentCoordinatorsPrompt";
+import { PLAN_TYPES, SEPARATE_KEY, normalizePlan, planSummary, planTypeSummary, planTypesForCard, spreadPlan } from "../constants/meetingPlan";
 import DateField from "../components/DateField";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
 
@@ -561,127 +563,125 @@ const ADMIN_DEFAULT_COL_VISIBLE = {
 };
 function isKnownAdminColumnKey(k) { return ADMIN_DEFAULT_COL_ORDER.includes(k); }
 
-// Column-filter type map for the admin schools table (ניהול → בתי ספר). "select" columns use
-// raw underlying values (not display labels) so the agent/tool layer can target them directly.
-const ADMIN_TEXT_FILTER_COLS = new Set([
-  "symbol", "city", "authority", "stage", "education_authority", "contract_file", ...ADMIN_CONTACT_KEYS,
-  "quarterly_notes_1", "quarterly_notes_2", "quarterly_notes_3", "quarterly_notes_4",
-  "meeting_plan",
-  "control_letter_notes", "control_letter_original_file", "control_letter_response_file",
-]);
-const ADMIN_NUMBER_FILTER_COLS = new Set([
-  "meetings_completed", "meetings_hours", "order_amount_gefen",
-  "hours_ordered", "rate", "payment_received", "payment_requests_sent", "receipts_sent",
-  "meeting_allocation_gefen", "meeting_allocation_current", "meeting_allocation_district",
-  ...MEETING_TYPE_BREAKDOWN_KEYS,
-  "control_letter_days_to_answer",
-]);
-// Number columns whose empty value must never match a filter (their sort value is -1 when
-// empty, which "less than 10" would otherwise match). Filtered on getAdminRawFilterValue.
-const ADMIN_NULLABLE_NUMBER_FILTER_COLS = new Set(["control_letter_days_to_answer"]);
-// Date columns — filtered on the ISO value from getAdminRawFilterValue; empty never matches.
-const ADMIN_DATE_FILTER_COLS = new Set(["control_letter_received_date", "control_letter_target_date"]);
-const ADMIN_DATE_FILTER_OPS = [
-  { value: "eq",  label: "בתאריך" },
-  { value: "gte", label: "מתאריך (כולל)" },
-  { value: "lte", label: "עד תאריך (כולל)" },
+// Header sort/filter — the home screen's Excel-style ColumnHeaderFilter (components/table/
+// columnFilters). Each row is {school, filterValues}; fmt decides how a column is filtered
+// (text / textMulti = a value list + text conditions, int / money / hours / date = number
+// conditions). Values are what the cell shows (labels, not raw codes), so the value list reads
+// like the table.
+const ADMIN_NAME_META = { key: "name", label: "שם מוסד", fmt: "text" };
+const ADMIN_COLUMN_FMT = {
+  meeting_allocation_gefen: "int", meeting_allocation_current: "int", meeting_allocation_district: "int",
+  meeting_duration_gefen: "hours", meeting_duration_current: "hours", meeting_duration_district: "hours",
+  meetings_completed: "int", meetings_hours: "hours",
+  ...Object.fromEntries(MEETING_TYPE_BREAKDOWN_COLUMNS.map(c => [c.key, c.breakdownMetric === "total_minutes" ? "hours" : "int"])),
+  order_method: "textMulti", advisor_gefen: "textMulti", advisor_current: "textMulti", advisor_district: "textMulti",
+  order_amount_gefen: "money", rate: "money", payment_received: "money",
+  payment_requests_sent: "money", receipts_sent: "money", hours_ordered: "int",
+  control_letter_received_date: "date", control_letter_target_date: "date", control_letter_days_to_answer: "int",
+};
+const ADMIN_FILTER_META = [
+  ADMIN_NAME_META,
+  ...ADMIN_ALL_COLUMNS.map(c => ({ key: c.key, label: c.label, fmt: ADMIN_COLUMN_FMT[c.key] || "text" })),
 ];
-const CONTROL_LETTER_NO_STATUS = "__none__";
-// Advisor-name multi-select filter columns — options are populated dynamically at render
-// time from the currently-loaded schools/users (see ADMIN_SELECT_FILTER_OPTIONS usage below).
-const ADMIN_ADVISOR_FILTER_COLS = new Set(["advisor_gefen", "advisor_current", "advisor_district"]);
-const ADMIN_SELECT_FILTER_OPTIONS = {
-  ministry_stage: MINISTRY_STAGE_OPTIONS,
+const ADMIN_FILTER_META_BY_KEY = Object.fromEntries(ADMIN_FILTER_META.map(m => [m.key, m]));
+
+function optionLabel(options, value) {
+  if (value === null || value === undefined || value === "") return null;
+  return options.find(o => o.value === value)?.label || value;
+}
+function yesNo(v, yes, no) { return v === true ? yes : v === false ? no : null; }
+function advisorNames(list) { return (list || []).map(a => a.full_name || a.email).filter(Boolean); }
+
+// filterValues of one school — also what sorting compares. null = empty cell.
+function adminFilterValues(school, yad, quarterly) {
+  const out = {
+    name: school.name || null,
+    symbol: school.symbol || null,
+    city: school.city || null,
+    authority: school.authority || null,
+    ministry_stage: ministryStageLabel(school) || null,
+    stage: adminAccountsLabel(school, yad) || null,
+    district: school.district || null,
+    education_authority: school.education_authority || null,
+    sector: school.sector || null,
+    client_status: optionLabel(CLIENT_STATUS_OPTIONS, yad.client_status),
+    finance_software: financeSoftwareDisplay(school) || null,
+    advisor_gefen: advisorNames(school.advisors_gefen),
+    advisor_current: advisorNames(school.advisors_current),
+    advisor_district: advisorNames(school.advisors_district),
+    meeting_plan: planSummary(yad.meeting_plan) || null,
+    meetings_completed: school.meetings_stats?.completed ?? null,
+    meetings_hours: school.meetings_stats?.total_minutes ?? null,
+    service_type: optionLabel(SERVICE_TYPE_OPTIONS, yad.service_type),
+    order_method: (yad.order_method || []).map(v => optionLabel(FUNDING_METHOD_OPTIONS, v)),
+    contract_sent: yesNo(yad.contract_sent, "כן", "לא"),
+    contract_received: yesNo(yad.contract_received, "כן", "לא"),
+    contract_file: yad.contract_file_name || null,
+    closure_parents_status: yesNo(yad.closure_parents_status, "סגור", "לא סגור"),
+    closure_authority_status: yesNo(yad.closure_authority_status, "סגור", "לא סגור"),
+    control_letter_received_date: dateToNum(controlLetterFieldValue(yad, "received_date")),
+    control_letter_target_date: dateToNum(controlLetterFieldValue(yad, "target_date")),
+    control_letter_days_to_answer: controlLetterFieldValue(yad, "days_to_answer"),
+    control_letter_status: optionLabel(CONTROL_LETTER_STATUS_OPTIONS, controlLetterFieldValue(yad, "status")),
+    control_letter_notes: controlLetterFieldValue(yad, "notes") || null,
+    control_letter_original_file: controlLetterFieldValue(yad, "original_letter_file_name") || null,
+    control_letter_response_file: controlLetterFieldValue(yad, "response_letter_file_name") || null,
+  };
+  for (const c of MEETING_TYPE_BREAKDOWN_COLUMNS) {
+    out[c.key] = school.meetings_stats?.by_type?.[c.breakdownType]?.[c.breakdownMetric] ?? null;
+  }
+  for (const k of ADMIN_CONTACT_KEYS) out[k] = adminContactText(school, k) || null;
+  for (const q of ["1", "2", "3", "4"]) {
+    const summary = quarterly?.[q];
+    out[`quarterly_notes_${q}`] = summary?.count ? (summary.latest_segment?.content || `(${summary.count} הערות)`) : null;
+  }
+  // Plain year-admin numbers (allocations, durations, amounts).
+  for (const c of ADMIN_FILTER_META) {
+    if (out[c.key] === undefined) {
+      const v = yad[c.key];
+      out[c.key] = v === undefined || v === "" ? null : v;
+    }
+  }
+  return out;
+}
+
+// Saved filters (localStorage) from before the header filter changed had another shape —
+// keep only specs ColumnHeaderFilter understands, on known columns.
+function validAdminFilters(saved) {
+  if (!saved || typeof saved !== "object") return {};
+  return Object.fromEntries(Object.entries(saved).filter(([k, spec]) =>
+    ADMIN_FILTER_META_BY_KEY[k] && spec && (
+      (spec.mode === "values" && Array.isArray(spec.selected)) ||
+      (spec.mode === "custom" && spec.cond1 && spec.cond2)
+    )));
+}
+
+// "סוכן ניהול" (agent_router.filter_schools_table) still sends {op, value} / {op: "in", values:
+// raw codes}; translate to ColumnHeaderFilter specs over the labels filterValues hold.
+const AGENT_SELECT_LABELS = {
   service_type: SERVICE_TYPE_OPTIONS,
-  sector: SECTOR_OPTIONS.filter(o => o.value),
   client_status: CLIENT_STATUS_OPTIONS,
   order_method: FUNDING_METHOD_OPTIONS,
   contract_sent: [{ value: "yes", label: "כן" }, { value: "no", label: "לא" }],
   contract_received: [{ value: "yes", label: "כן" }, { value: "no", label: "לא" }],
-  closure_parents_status: [{ value: "yes", label: "סגור" }, { value: "no", label: "לא סגור" }],
-  closure_authority_status: [{ value: "yes", label: "סגור" }, { value: "no", label: "לא סגור" }],
-  control_letter_status: [
-    ...CONTROL_LETTER_STATUS_OPTIONS.filter(o => o.value).map(o => ({ value: o.value, label: o.label })),
-    { value: CONTROL_LETTER_NO_STATUS, label: "ללא סטטוס" },
-  ],
+  control_letter_status: [...CONTROL_LETTER_STATUS_OPTIONS.filter(o => o.value), { value: "__none__", label: "__BLANK__" }],
 };
-function getAdminColumnFilterType(key) {
-  if (ADMIN_TEXT_FILTER_COLS.has(key)) return "text";
-  if (ADMIN_NUMBER_FILTER_COLS.has(key)) return "number";
-  if (ADMIN_DATE_FILTER_COLS.has(key)) return "date";
-  if (ADMIN_ADVISOR_FILTER_COLS.has(key)) return "select";
-  if (ADMIN_SELECT_FILTER_OPTIONS[key]) return "select";
-  return null;
-}
-// Raw (non-display) value used for "select" column filtering — distinct from getAdminSortValue,
-// which returns display labels / sort-order numbers for those same columns.
-function getAdminRawFilterValue(school, yad, key) {
-  switch (key) {
-    case "ministry_stage": return school.ministry_stage || null;
-    case "service_type": return yad.service_type || null;
-    case "sector": return school.sector || null;
-    case "client_status": return yad.client_status || null;
-    case "order_method": return yad.order_method || [];
-    case "advisor_gefen": return (school.advisors_gefen || []).map(a => a.id);
-    case "advisor_current": return (school.advisors_current || []).map(a => a.id);
-    case "advisor_district": return (school.advisors_district || []).map(a => a.id);
-    case "control_letter_status": return controlLetterFieldValue(yad, "status") || CONTROL_LETTER_NO_STATUS;
-    case "control_letter_days_to_answer": return controlLetterFieldValue(yad, "days_to_answer");
-    case "control_letter_received_date": return controlLetterFieldValue(yad, "received_date") || null;
-    case "control_letter_target_date": return controlLetterFieldValue(yad, "target_date") || null;
-    case "contract_sent": case "contract_received":
-    case "closure_parents_status": case "closure_authority_status":
-      return yad[key] === true ? "yes" : yad[key] === false ? "no" : null;
-    default: return null;
-  }
-}
-function passesAdminColumnFilters(school, yad, filters, getSortValue) {
-  for (const [key, spec] of Object.entries(filters)) {
-    if (!spec) continue;
-    const type = getAdminColumnFilterType(key);
-    if (type === "text") {
-      if (!spec.value) continue;
-      const cellValue = String(getSortValue(school, key) || "");
-      const needle = spec.value.trim();
-      if (!needle) continue;
-      const matches = spec.op === "equals" ? cellValue === needle : cellValue.includes(needle);
-      if (!matches) return false;
-    } else if (type === "number") {
-      if (spec.value === "" || spec.value === null || spec.value === undefined) continue;
-      let cellValue;
-      if (ADMIN_NULLABLE_NUMBER_FILTER_COLS.has(key)) {
-        const raw = getAdminRawFilterValue(school, yad, key);
-        if (raw === null || raw === undefined || raw === "") return false;
-        cellValue = Number(raw);
-      } else {
-        cellValue = Number(getSortValue(school, key));
-      }
-      const target = Number(spec.value);
-      if (Number.isNaN(cellValue) || Number.isNaN(target)) return false;
-      const ok = spec.op === "eq" ? cellValue === target
-        : spec.op === "ne" ? cellValue !== target
-        : spec.op === "gt" ? cellValue > target
-        : spec.op === "gte" ? cellValue >= target
-        : spec.op === "lt" ? cellValue < target
-        : spec.op === "lte" ? cellValue <= target
-        : true;
-      if (!ok) return false;
-    } else if (type === "date") {
-      if (!spec.value) continue;
-      const iso = getAdminRawFilterValue(school, yad, key);
-      if (!iso) return false;
-      const ok = spec.op === "gte" ? iso >= spec.value
-        : spec.op === "lte" ? iso <= spec.value
-        : iso === spec.value;
-      if (!ok) return false;
-    } else if (type === "select") {
-      if (!spec.values || spec.values.length === 0) continue;
-      const raw = getAdminRawFilterValue(school, yad, key);
-      const rawArr = Array.isArray(raw) ? raw : [raw];
-      if (!rawArr.some(v => spec.values.includes(v))) return false;
+function adminFiltersFromAgent(filters) {
+  const out = {};
+  for (const [key, f] of Object.entries(filters || {})) {
+    if (!ADMIN_FILTER_META_BY_KEY[key] || !f) continue;
+    if (f.op === "in") {
+      // ministry_stage / sector values are their Hebrew labels already.
+      const options = AGENT_SELECT_LABELS[key];
+      const selected = (f.values || []).map(v => (options ? optionLabel(options, v) : v)).filter(Boolean);
+      if (selected.length) out[key] = { mode: "values", selected };
+    } else if (f.value !== "" && f.value !== null && f.value !== undefined) {
+      // "hours" columns take the value in hours, as their label says ('סה"כ שעות שבוצעו').
+      const op = f.op === "equals" ? "eq" : f.op;
+      out[key] = { mode: "custom", cond1: { op, value: String(f.value) }, joiner: "AND", cond2: { op: "eq", value: "" } };
     }
   }
-  return true;
+  return out;
 }
 
 function formatAdminMeetingHours(totalMinutes) {
@@ -718,13 +718,10 @@ function parseAmount(raw) {
 // border-slate-300 look used in "פרטי מוסד"), instead of the heavier rounded/bordered .input-field
 // box, so these columns read like decisive plain values rather than boxy form fields.
 const ADMIN_FIELD_CLS = "text-sm text-slate-700 border rounded-md px-2 py-0.5 bg-transparent border-slate-300 focus:outline-none focus:ring-1 focus:border-blue-400 focus:ring-blue-100";
-
-const DIVISION_OPTIONS = [
-  { value: "tikkon", label: "חטיבה עליונה" },
-  { value: "beinayim", label: "חטיבת ביניים" },
-  { value: "yesodi", label: "יסודי" },
-  { value: "other", label: "אחר" },
-];
+// Typed-in cells (numbers / free text): no box until clicked — the table reads as plain values,
+// and only the field being edited shows its frame. A light hover background hints it's editable.
+// Selects keep ADMIN_FIELD_CLS so a dropdown still looks choosable.
+const ADMIN_INPUT_CLS = "text-sm text-slate-700 border rounded-md px-2 py-0.5 bg-transparent border-transparent placeholder:text-slate-400 hover:bg-slate-100 focus:bg-white focus:placeholder:text-transparent focus:outline-none focus:ring-1 focus:border-blue-400 focus:ring-blue-100";
 
 const SCHOOL_STAGE_OPTIONS = [
   { value: "",            label: "בחר חשבונות במערכת גפן",                 divisionType: null },
@@ -770,9 +767,6 @@ const FINANCE_SOFTWARE_OPTIONS = [
   { value: "schoolcash", label: "סקולקאש" },
   { value: "other", label: "אחר" },
 ];
-// Division-level (gefen_accounts) software drives which finance file the meeting-upload
-// checklist asks for — only the three identifiable softwares make sense there, never "other".
-const ACCOUNT_FINANCE_SOFTWARE_OPTIONS = FINANCE_SOFTWARE_OPTIONS.filter(o => o.value !== "other");
 
 // "אחר" carries an optional free-text name (schools.finance_software_other_text) → "אחר (פירוט)".
 function financeSoftwareDisplay(school) {
@@ -1731,135 +1725,15 @@ const MANAGER_NA_PERMS = new Set(PERM_GROUPS.flatMap(g => [...(g.managerNA || []
 // Only the owner may grant these (role default or per-user) — the backend refuses anyone else.
 const OWNER_GRANT_PERMS = new Set(["can_view_org_settings", "can_edit_org_settings"]);
 
-const ADMIN_NUMBER_FILTER_OPS = [
-  { value: "eq", label: "שווה ל" },
-  { value: "ne", label: "שונה מ" },
-  { value: "gt", label: "גדול מ" },
-  { value: "gte", label: "גדול או שווה ל" },
-  { value: "lt", label: "קטן מ" },
-  { value: "lte", label: "קטן או שווה ל" },
-];
-
-function AdminColumnFilterPopover({ colKey, colLabel, filterType, spec, onChange, onClear, onClose, options: optionsProp }) {
-  // Local draft for the free-text / number value inputs, debounced before it reaches the
-  // parent — so typing here doesn't recompute the full filter/sort pipeline on every key.
-  const [draftValue, setDraftValue] = useState(spec?.value ?? "");
-  const debouncedDraft = useDebouncedValue(draftValue, 250);
-  const draftOpRef = useRef(spec?.op);
-  const lastSpecValueRef = useRef(spec?.value ?? "");
-
-  // Pull external changes (clear, restored-from-storage) into the draft.
-  useEffect(() => {
-    const ext = spec?.value ?? "";
-    if (ext !== lastSpecValueRef.current) {
-      lastSpecValueRef.current = ext;
-      setDraftValue(ext);
-    }
-  }, [spec?.value]);
-
-  // Push the debounced draft up.
-  useEffect(() => {
-    if (filterType !== "text" && filterType !== "number") return;
-    if (debouncedDraft === (spec?.value ?? "")) return;
-    lastSpecValueRef.current = debouncedDraft;
-    if (filterType === "text") onChange({ op: "contains", value: debouncedDraft });
-    else onChange({ op: draftOpRef.current || spec?.op || "eq", value: debouncedDraft });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debouncedDraft]);
-
-  if (filterType === "text") {
-    return (
-      <div className="flex flex-col gap-2">
-        <label htmlFor={`admin-filter-${colKey}`} className="text-xs text-slate-500">סינון: {colLabel}</label>
-        <input id={`admin-filter-${colKey}`} type="text" autoComplete="off" className="input-field text-sm"
-          value={draftValue}
-          onChange={e => setDraftValue(e.target.value)} />
-        <div className="flex justify-between gap-2">
-          <button type="button" onClick={() => { onClear(); onClose(); }} className="text-xs text-slate-400 hover:text-slate-600">נקה</button>
-          <button type="button" onClick={onClose} className="btn-blue text-xs px-3 py-1">סגור</button>
-        </div>
-      </div>
-    );
-  }
-  if (filterType === "number") {
-    const op = spec?.op || "eq";
-    return (
-      <div className="flex flex-col gap-2">
-        <label htmlFor={`admin-filter-op-${colKey}`} className="text-xs text-slate-500">סינון: {colLabel}</label>
-        <select id={`admin-filter-op-${colKey}`} className="input-field text-sm"
-          value={op}
-          onChange={e => { draftOpRef.current = e.target.value; onChange({ op: e.target.value, value: spec?.value ?? draftValue }); }}>
-          {ADMIN_NUMBER_FILTER_OPS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-        </select>
-        <label htmlFor={`admin-filter-val-${colKey}`} className="sr-only">ערך</label>
-        <input id={`admin-filter-val-${colKey}`} type="number" className="input-field text-sm"
-          value={draftValue}
-          onChange={e => setDraftValue(e.target.value)} />
-        <div className="flex justify-between gap-2">
-          <button type="button" onClick={() => { onClear(); onClose(); }} className="text-xs text-slate-400 hover:text-slate-600">נקה</button>
-          <button type="button" onClick={onClose} className="btn-blue text-xs px-3 py-1">סגור</button>
-        </div>
-      </div>
-    );
-  }
-  if (filterType === "date") {
-    // A date picker commits a whole value at once — no debounce needed.
-    const op = spec?.op || "eq";
-    return (
-      <div className="flex flex-col gap-2">
-        <label htmlFor={`admin-filter-op-${colKey}`} className="text-xs text-slate-500">סינון: {colLabel}</label>
-        <select id={`admin-filter-op-${colKey}`} className="input-field text-sm"
-          value={op}
-          onChange={e => onChange({ op: e.target.value, value: spec?.value ?? "" })}>
-          {ADMIN_DATE_FILTER_OPS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-        </select>
-        <label htmlFor={`admin-filter-val-${colKey}`} className="sr-only">תאריך</label>
-        <input id={`admin-filter-val-${colKey}`} type="date" className="input-field text-sm"
-          value={spec?.value ?? ""}
-          onChange={e => onChange({ op, value: e.target.value })} />
-        <div className="flex justify-between gap-2">
-          <button type="button" onClick={() => { onClear(); onClose(); }} className="text-xs text-slate-400 hover:text-slate-600">נקה</button>
-          <button type="button" onClick={onClose} className="btn-blue text-xs px-3 py-1">סגור</button>
-        </div>
-      </div>
-    );
-  }
-  if (filterType === "select") {
-    const options = optionsProp || ADMIN_SELECT_FILTER_OPTIONS[colKey] || [];
-    const values = spec?.values || [];
-    function toggleValue(v) {
-      const next = values.includes(v) ? values.filter(x => x !== v) : [...values, v];
-      onChange({ op: "in", values: next });
-    }
-    return (
-      <div className="flex flex-col gap-2">
-        <p className="text-xs text-slate-500">סינון: {colLabel}</p>
-        <div className="flex flex-col gap-1 max-h-40 overflow-y-auto">
-          {options.map(o => (
-            <label key={o.value} className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
-              <input type="checkbox" className="w-4 h-4 rounded accent-blue-600"
-                checked={values.includes(o.value)}
-                onChange={() => toggleValue(o.value)} />
-              {o.label}
-            </label>
-          ))}
-        </div>
-        <div className="flex justify-between gap-2">
-          <button type="button" onClick={() => { onClear(); onClose(); }} className="text-xs text-slate-400 hover:text-slate-600">נקה</button>
-          <button type="button" onClick={onClose} className="btn-blue text-xs px-3 py-1">סגור</button>
-        </div>
-      </div>
-    );
-  }
-  return null;
-}
-
 // Controlled, debounced-save numeric/amount cell for the admin schools table. Replaces the
 // old uncontrolled `defaultValue`/`onBlur` <input>: with row virtualization a row can unmount
 // (scroll out of the window) before blur fires, which would silently drop an in-progress edit.
 // Saves ~600ms after typing stops, and flushes immediately on blur and on unmount.
 const AdminAutosaveInput = memo(function AdminAutosaveInput({
   value, onCommit, parse, format, className, ariaLabel, title, type = "text", inputMode,
+  // Frameless cells (ADMIN_INPUT_CLS) show "—" when empty, like every other empty table cell —
+  // otherwise an empty field is invisible until hovered.
+  placeholder = "—",
 }) {
   const toDisplay = format || ((v) => (v ?? ""));
   const [draft, setDraft] = useState(() => toDisplay(value));
@@ -1898,6 +1772,7 @@ const AdminAutosaveInput = memo(function AdminAutosaveInput({
       type={type}
       inputMode={inputMode}
       value={draft}
+      placeholder={placeholder}
       className={className}
       aria-label={ariaLabel}
       title={title}
@@ -1976,7 +1851,7 @@ const BulkCell = memo(function BulkCell({ className, eligible, bulkEditMode, sel
 });
 
 const SchoolRow = memo(function SchoolRow({
-  school, yad, academicYear, visibleAdminColOrder, expanded,
+  school, yad, academicYear, visibleAdminColOrder,
   editingNotesKey, setEditingNotesKey, quarterlyForSchool, handlers,
   bulkEditMode, bulkSelection, users, loadingUsers,
 }) {
@@ -2013,7 +1888,7 @@ const SchoolRow = memo(function SchoolRow({
             value={school.education_authority ?? null}
             onCommit={v => handlers.onSaveSchoolField(school.id, "education_authority", v)}
             ariaLabel="רשות חינוך"
-            className={`${ADMIN_FIELD_CLS} w-32`}
+            className={`${ADMIN_INPUT_CLS} w-32`}
           />
         );
         if (key === "sector") return bc(
@@ -2067,7 +1942,7 @@ const SchoolRow = memo(function SchoolRow({
                 value={school.finance_software_other_text ?? null}
                 onCommit={v => handlers.onSaveSchoolField(school.id, "finance_software_other_text", v)}
                 ariaLabel="תוכנת כספים - אחר, פירוט"
-                className={`${ADMIN_FIELD_CLS} w-28 mt-1`}
+                className={`${ADMIN_INPUT_CLS} w-28 mt-1`}
               />
             )}
           </>
@@ -2089,7 +1964,7 @@ const SchoolRow = memo(function SchoolRow({
                 value={school.ministry_stage_other_text ?? null}
                 onCommit={v => handlers.onSaveSchoolField(school.id, "ministry_stage_other_text", v)}
                 ariaLabel="שלב חינוך - אחר, פירוט"
-                className={`${ADMIN_FIELD_CLS} w-32 mt-1`}
+                className={`${ADMIN_INPUT_CLS} w-32 mt-1`}
               />
             )}
           </>
@@ -2128,7 +2003,7 @@ const SchoolRow = memo(function SchoolRow({
                 value={yad.order_method_other_text ?? null}
                 onCommit={v => handlers.onSaveField(school.id, "order_method_other_text", v)}
                 ariaLabel="אמצעי הזמנה - אחר, פירוט"
-                className={`${ADMIN_FIELD_CLS} w-36 mt-1`}
+                className={`${ADMIN_INPUT_CLS} w-36 mt-1`}
               />
             )}
           </>
@@ -2144,7 +2019,7 @@ const SchoolRow = memo(function SchoolRow({
             onCommit={v => handlers.onSaveField(school.id, "order_amount_gefen", v)}
             title={yad.order_amount_gefen_updated_by_name ? `${yad.order_amount_gefen_updated_by_name} - ${formatUpdatedAt(yad.order_amount_gefen_updated_at)}` : ""}
             ariaLabel='מחיר כולל מע"מ'
-            className={`${ADMIN_FIELD_CLS} w-24`}
+            className={`${ADMIN_INPUT_CLS} w-24`}
           />
         );
         if (NUMERIC_ADMIN_FIELDS.has(key)) return bc(
@@ -2155,7 +2030,7 @@ const SchoolRow = memo(function SchoolRow({
             parse={raw => (raw === "" ? null : Number(raw))}
             onCommit={v => handlers.onSaveField(school.id, key, v)}
             ariaLabel={colLabel}
-            className={`${ADMIN_FIELD_CLS} no-spinner w-24`}
+            className={`${ADMIN_INPUT_CLS} no-spinner w-24`}
           />
         );
         if (key === "meeting_plan") {
@@ -2170,6 +2045,7 @@ const SchoolRow = memo(function SchoolRow({
         }
         if (key === "meeting_duration_gefen" || key === "meeting_duration_current" || key === "meeting_duration_district") return bc(
           <HourMinuteInput idPrefix={`${key}-${rowKey}`} label={colLabel}
+            inputClassName={`${ADMIN_INPUT_CLS} w-16 text-center`}
             minutes={yad[key] ?? null}
             onChange={v => handlers.onSaveField(school.id, key, v)} />
         );
@@ -2323,14 +2199,6 @@ const SchoolRow = memo(function SchoolRow({
         }
         return bc("—");
       })}
-      <td className="px-4 py-2">
-        <div className="flex gap-2">
-          <button onClick={() => handlers.onToggleExpand(school)} className="btn-ghost text-xs px-3 py-1.5">
-            {expanded ? "סגור" : "חטיבות"}
-          </button>
-          <button onClick={() => handlers.onStartEdit(school)} className="btn-ghost text-xs px-3 py-1.5">✏️ ערוך</button>
-        </div>
-      </td>
     </tr>
   );
 });
@@ -2366,9 +2234,13 @@ export default function AdminPage() {
   // Accounts are per academic year; this modal edits the current year's list — the same year
   // its "פרטי ליווי" fields save to.
   const [accountsRemovalPrompt, setAccountsRemovalPrompt] = useState(null); // {removed}
+  // "פגישה אחת או נפרדות?" — asked once per coordinator choice (separateAskedForRef) on save.
+  const [separatePrompt, setSeparatePrompt] = useState(false);
+  const separateAskedForRef = useRef(null);
   const [accessLinkedToAdvisors, setAccessLinkedToAdvisors] = useState(false);
   const [editingSchool, setEditingSchool] = useState(null);
   const [showSchoolForm, setShowSchoolForm] = useState(false);
+  useEffect(() => { if (!showSchoolForm) separateAskedForRef.current = null; }, [showSchoolForm]);
   const [savingSchool, setSavingSchool] = useState(false);
   const [triedSave, setTriedSave] = useState(false);
   const [schoolConflict, setSchoolConflict] = useState(null); // {existing_school_id, existing_school_name, existing_school_status} from a 409
@@ -2387,11 +2259,10 @@ export default function AdminPage() {
   const [adminColOrder, setAdminColOrder] = useState(ADMIN_DEFAULT_COL_ORDER);
   const [adminColVisible, setAdminColVisible] = useState(ADMIN_DEFAULT_COL_VISIBLE);
   const [showAdminColPicker, setShowAdminColPicker] = useState(false);
-  const [adminSortKey, setAdminSortKey] = useState(null);
-  const [adminSortDir, setAdminSortDir] = useState("asc");
+  const [adminSortSpecs, setAdminSortSpecs] = useState([]); // [{key, dir}] — [0] = primary (ColumnHeaderFilter)
   const [adminSearchQuery, setAdminSearchQuery] = useState("");
-  const [adminColumnFilters, setAdminColumnFilters] = useState({}); // {[colKey]: FilterSpec}
-  const [openAdminFilterKey, setOpenAdminFilterKey] = useState(null); // only one column's filter popover open at a time
+  const [adminColumnFilters, setAdminColumnFilters] = useState({}); // {[colKey]: ColumnHeaderFilter spec}
+  const [openAdminFilterKey, setOpenAdminFilterKey] = useState(null); // only one column's filter menu open at a time
   // Debounced copy of the search box — the filter/sort pipeline over the full schools list
   // recomputes off this, not off every keystroke.
   const debouncedAdminSearch = useDebouncedValue(adminSearchQuery, 250);
@@ -2425,20 +2296,12 @@ export default function AdminPage() {
   const adminColToolbarRef = useRef(null);
   const [adminColPickerQuery, setAdminColPickerQuery] = useState("");
   const [adminColPickerPos, setAdminColPickerPos] = useState(null); // { top, right } in viewport coords
-  const adminFilterPopoverRef = useRef(null);
 
   // Accounts state
-  const [expandedSchool, setExpandedSchool] = useState(null);
   const [schoolAccounts, setSchoolAccounts] = useState({});
-  const [editingAccount, setEditingAccount] = useState(null);
-  const [accountForm, setAccountForm] = useState({ finance_software: "", tmura_model: false });
 
-  // Advisors per school in expanded panel
+  // Advisors per school (school form)
   const [schoolAdvisors, setSchoolAdvisors] = useState({});
-
-  // Per-service-type "יועץ מלווה [גפן/שוטף/מחוז]" advisors in the expanded panel — replaces
-  // the old single general list there, one independent set per service type per school.
-  const [typedSchoolAdvisors, setTypedSchoolAdvisors] = useState({});
 
   // Per-service-type "יועץ מלווה [גפן/שוטף/מחוז]" draft selection for the school form
   // (add + edit) — same pattern as SchoolPage.jsx/AddSchoolPage.jsx: diffed against
@@ -2867,7 +2730,7 @@ export default function AdminPage() {
     if (!myUserId) return;
     try {
       const saved = JSON.parse(localStorage.getItem(`admin-schools-col-filters-${myUserId}`) || "null");
-      if (saved && typeof saved === "object") setAdminColumnFilters(saved);
+      setAdminColumnFilters(validAdminFilters(saved));
     } catch {}
   }, [myUserId]);
 
@@ -2875,15 +2738,6 @@ export default function AdminPage() {
     if (!myUserId) return;
     localStorage.setItem(`admin-schools-col-filters-${myUserId}`, JSON.stringify(adminColumnFilters));
   }, [adminColumnFilters, myUserId]);
-
-  useEffect(() => {
-    if (!openAdminFilterKey) return;
-    function handleOutside(e) {
-      if (adminFilterPopoverRef.current && !adminFilterPopoverRef.current.contains(e.target)) setOpenAdminFilterKey(null);
-    }
-    document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
-  }, [openAdminFilterKey]);
 
   function saveAdminColPrefs(order, visible) {
     if (!myUserId) return;
@@ -2898,12 +2752,6 @@ export default function AdminPage() {
       saveAdminColPrefs(adminColOrder, next);
       return next;
     });
-  }
-
-  function toggleAdminSort(key) {
-    if (adminSortKey !== key) { setAdminSortKey(key); setAdminSortDir("asc"); }
-    else if (adminSortDir === "asc") setAdminSortDir("desc");
-    else { setAdminSortKey(null); setAdminSortDir("asc"); }
   }
 
   // Per-(school, field) save counter + in-flight count: only the newest save of a field may
@@ -3130,6 +2978,7 @@ export default function AdminPage() {
       const next = { ...(yad.meeting_plan || {}), physical: { ...(yad.meeting_plan?.physical || {}) } };
       for (const t of touchedTypes) {
         if (t === "rules") { next.rules = plan?.rules || null; continue; }
+        if (t === "separate") { next[SEPARATE_KEY] = !!plan?.[SEPARATE_KEY]; continue; }
         if (allocationTypes.includes(t)) {
           const alloc = yad[`meeting_allocation_${t}`];
           if (alloc) { next[t] = spreadPlan(alloc); next.physical[t] = []; }
@@ -3387,7 +3236,8 @@ export default function AdminPage() {
       });
       setYearAdminData(prev => ({ ...prev, [schoolId]: { ...(prev[schoolId] || {}), ...res.data } }));
     } catch {
-      /* non-fatal — user can retry the upload */
+      // A silent failure hid for months that no contract upload ever worked.
+      window.alert("העלאת קובץ החוזה נכשלה — נסו שוב בעוד רגע");
     }
   }
 
@@ -3402,10 +3252,13 @@ export default function AdminPage() {
       const a = document.createElement("a");
       a.href = url;
       a.download = filename;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      // Revoking at once can cancel the download in some browsers.
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
-      /* non-fatal */
+      window.alert("הורדת הקובץ נכשלה — נסו שוב בעוד רגע");
     }
   }
 
@@ -3555,6 +3408,19 @@ export default function AdminPage() {
     if (schoolForm.school_phone && validateSchoolPhone(schoolForm.school_phone)) return;
     const requiredSlots = slotsForSchool({ ...schoolForm, stage: effectiveSchoolFormStage }, yearAdminForm.service_type);
     if (requiredSlots.some(slot => !schoolForm.meeting_coordinators?.[slot])) return;
+    // Different גפן and שוטף coordinators: one combined meeting or separate ones? (work plan)
+    let yaForm = yearAdminForm;
+    if (opts?.markSeparate) {
+      yaForm = { ...yearAdminForm, meeting_plan: { ...(yearAdminForm.meeting_plan || {}), [SEPARATE_KEY]: true } };
+      setYearAdminForm(yaForm);
+    } else if (!yearAdminLocked && separateAskedForRef.current !== JSON.stringify(schoolForm.meeting_coordinators || {})
+        && shouldAskSeparateMeetings({
+          before: editingSchool, after: { ...schoolForm, stage: effectiveSchoolFormStage },
+          serviceType: yearAdminForm.service_type, plan: yearAdminForm.meeting_plan,
+        })) {
+      setSeparatePrompt(true);
+      return false;
+    }
     // "אותו X לשתי החטיבות" — the חט"ב fields are hidden in the UI, so keep them in sync
     // with the חט"ע ones rather than sending stale/blank data.
     const chativaSync = {
@@ -3642,7 +3508,7 @@ export default function AdminPage() {
         // Only when this school's ליווי row actually loaded, and only the changed fields —
         // see yearAdminOriginal. While loading/failed the fields are locked and nothing is sent.
         if (yearAdminLoadState === "loaded" && yearAdminLoadForRef.current === editingSchool.id) {
-          const yearAdminDiff = yearAdminFormDiff(yearAdminForm, yearAdminOriginal);
+          const yearAdminDiff = yearAdminFormDiff(yaForm, yearAdminOriginal);
           if (Object.keys(yearAdminDiff).length > 0) {
             await axios.put(`/schools/${editingSchool.id}/year-admin-data`, yearAdminDiff, { params: { academic_year: DEFAULT_ACADEMIC_YEAR }, ...surface("admin_modal") });
           }
@@ -3675,7 +3541,7 @@ export default function AdminPage() {
             await axios.post(`/schools/${newId}/advisors/${t}`, { advisor_id: advisorId }, surface("admin_modal"));
           }
         }
-        await axios.put(`/schools/${newId}/year-admin-data`, yearAdminForm, { params: { academic_year: DEFAULT_ACADEMIC_YEAR }, ...surface("admin_modal") });
+        await axios.put(`/schools/${newId}/year-admin-data`, yaForm, { params: { academic_year: DEFAULT_ACADEMIC_YEAR }, ...surface("admin_modal") });
       }
       setShowSchoolForm(false);
       setEditingSchool(null);
@@ -3843,85 +3709,6 @@ export default function AdminPage() {
     setSchoolConflict(null);
     setShowSchoolForm(true);
     loadUsers();
-  }
-
-  async function toggleExpand(school) {
-    if (expandedSchool === school.id) { setExpandedSchool(null); setEditingAccount(null); return; }
-    setExpandedSchool(school.id);
-    setEditingAccount(null);
-    if (!schoolAccounts[school.id]) {
-      const res = await axios.get(`/schools/${school.id}/accounts`);
-      setSchoolAccounts(prev => ({ ...prev, [school.id]: res.data }));
-    }
-    const aRes = await axios.get(`/schools/${school.id}/advisors`);
-    setSchoolAdvisors(prev => ({ ...prev, [school.id]: aRes.data }));
-    const [g, c, d] = await Promise.all([
-      axios.get(`/schools/${school.id}/advisors/gefen`),
-      axios.get(`/schools/${school.id}/advisors/current`),
-      axios.get(`/schools/${school.id}/advisors/district`),
-    ]);
-    setTypedSchoolAdvisors(prev => ({ ...prev, [school.id]: { gefen: g.data || [], current: c.data || [], district: d.data || [] } }));
-    if (users.length === 0) loadUsers();
-  }
-
-  async function addAdvisorToSchool(schoolId, advisorId) {
-    if (!advisorId) return;
-    await axios.post(`/schools/${schoolId}/advisors`, { advisor_id: advisorId });
-    const res = await axios.get(`/schools/${schoolId}/advisors`);
-    setSchoolAdvisors(prev => ({ ...prev, [schoolId]: res.data }));
-  }
-
-  async function removeAdvisorFromSchool(schoolId, advisorId) {
-    try {
-      await axios.delete(`/schools/${schoolId}/advisors/${advisorId}`);
-      const res = await axios.get(`/schools/${schoolId}/advisors`);
-      setSchoolAdvisors(prev => ({ ...prev, [schoolId]: res.data }));
-    } catch (err) {
-      window.alert(err.response?.data?.detail || "שגיאה בהסרת היועץ");
-    }
-  }
-
-  // Expanded-row quick panel has no separate "save" step — every checkbox toggle is applied
-  // immediately (unlike the deferred draft used in the edit-school form above).
-  async function handleExpandedAdvisorChange(schoolId, newIds) {
-    const current = (schoolAdvisors[schoolId] || []).map(a => a.id);
-    const added = newIds.filter(id => !current.includes(id));
-    const removed = current.filter(id => !newIds.includes(id));
-    for (const id of added) await addAdvisorToSchool(schoolId, id);
-    for (const id of removed) await removeAdvisorFromSchool(schoolId, id);
-  }
-
-  // Same pattern as handleExpandedAdvisorChange, per service type (gefen/current/district).
-  async function handleExpandedTypedAdvisorChange(schoolId, serviceType, newIds) {
-    const current = (typedSchoolAdvisors[schoolId]?.[serviceType] || []).map(a => a.id);
-    const added = newIds.filter(id => !current.includes(id));
-    const removed = current.filter(id => !newIds.includes(id));
-    for (const id of added) await axios.post(`/schools/${schoolId}/advisors/${serviceType}`, { advisor_id: id }, surface("admin_grid"));
-    for (const id of removed) {
-      try {
-        await axios.delete(`/schools/${schoolId}/advisors/${serviceType}/${id}`, surface("admin_grid"));
-      } catch (err) {
-        window.alert(err.response?.data?.detail || "שגיאה בהסרת היועץ");
-      }
-    }
-    const [tRes, gRes] = await Promise.all([
-      axios.get(`/schools/${schoolId}/advisors/${serviceType}`),
-      axios.get(`/schools/${schoolId}/advisors`),
-    ]);
-    setTypedSchoolAdvisors(prev => ({ ...prev, [schoolId]: { ...(prev[schoolId] || {}), [serviceType]: tRes.data } }));
-    setSchoolAdvisors(prev => ({ ...prev, [schoolId]: gRes.data }));
-  }
-
-  function startEditAccount(acc) {
-    setEditingAccount(acc.id);
-    setAccountForm({ finance_software: acc.finance_software || "", tmura_model: acc.tmura_model || false });
-  }
-
-  async function saveAccount(schoolId, accountId) {
-    await axios.put(`/schools/${schoolId}/accounts/${accountId}`, accountForm);
-    const res = await axios.get(`/schools/${schoolId}/accounts`);
-    setSchoolAccounts(prev => ({ ...prev, [schoolId]: res.data }));
-    setEditingAccount(null);
   }
 
   const ROLE_LABELS = { owner: "בעלים", manager: "מנהל", advisor: "יועץ" };
@@ -4622,9 +4409,9 @@ export default function AdminPage() {
 
   // Derived rows for the new admin schools table (active schools only — "סל מחזור" below it
   // is unaffected and keeps reading straight from `schools`).
-  // The whole pipeline below is memoized: at 550+ schools it used to recompute (including
-  // getAdminSortValue's array .find / Date parsing / control-letter reduce for every row)
-  // on every render — every keystroke, autosave, or popover toggle — which froze the tab.
+  // The whole pipeline below is memoized: at 550+ schools it used to recompute (every row's
+  // labels / dates / control-letter reduce) on every render — every keystroke, autosave, or
+  // popover toggle — which froze the tab.
   const activeAdminSchools = useMemo(
     () => schools.filter(s => s.status === "active" || !s.status),
     [schools],
@@ -4636,123 +4423,43 @@ export default function AdminPage() {
       (s.name || "").includes(q) || (s.symbol || "").includes(q) || (s.city || "").includes(q),
     );
   }, [activeAdminSchools, debouncedAdminSearch]);
-  const getAdminSortValue = useCallback((school, key) => {
-    const yad = yearAdminData[school.id] || {};
-    const breakdownCol = MEETING_TYPE_BREAKDOWN_COL_META[key];
-    if (breakdownCol) {
-      return school.meetings_stats?.by_type?.[breakdownCol.breakdownType]?.[breakdownCol.breakdownMetric] ?? -1;
-    }
-    if (ADMIN_CONTACT_KEY_SET.has(key)) return adminContactText(school, key);
-    switch (key) {
-      case "symbol": return school.symbol || "";
-      case "city": return school.city || "";
-      case "authority": return school.authority || "";
-      case "district": return school.district || "";
-      case "education_authority": return school.education_authority || "";
-      case "sector": return school.sector || "";
-      case "client_status": {
-        const opt = CLIENT_STATUS_OPTIONS.find(o => o.value === yad.client_status);
-        return opt ? opt.label : (yad.client_status || "");
-      }
-      case "finance_software":
-        return financeSoftwareDisplay(school);
-      case "stage": return adminAccountsLabel(school, yad);
-      case "ministry_stage": return ministryStageLabel(school);
-      case "meetings_completed": return school.meetings_stats?.completed ?? -1;
-      case "meetings_hours": return school.meetings_stats?.total_minutes ?? -1;
-      case "contract_sent": case "contract_received":
-      case "closure_parents_status": case "closure_authority_status":
-        return yad[key] === true ? 2 : yad[key] === false ? 1 : 0;
-      case "contract_file": return yad.contract_file_name || "";
-      case "meeting_plan": return planSummary(yad.meeting_plan);
-      // ISO (not dd/mm/yy) so dates sort chronologically.
-      case "control_letter_received_date": return controlLetterFieldValue(yad, "received_date") || "";
-      case "control_letter_target_date": return controlLetterFieldValue(yad, "target_date") || "";
-      case "control_letter_days_to_answer": return controlLetterFieldValue(yad, "days_to_answer") ?? -1;
-      case "control_letter_status": {
-        const v = controlLetterFieldValue(yad, "status");
-        return v ? (CONTROL_LETTER_STATUS_MAP[v]?.label || v) : "";
-      }
-      case "control_letter_notes": return controlLetterFieldValue(yad, "notes") || "";
-      case "control_letter_original_file": return controlLetterFieldValue(yad, "original_letter_file_name") || "";
-      case "control_letter_response_file": return controlLetterFieldValue(yad, "response_letter_file_name") || "";
-      case "service_type": {
-        const opt = SERVICE_TYPE_OPTIONS.find(o => o.value === yad.service_type);
-        return opt ? opt.label : (yad.service_type || "");
-      }
-      case "order_method": {
-        return (yad.order_method || [])
-          .map(v => FUNDING_METHOD_OPTIONS.find(o => o.value === v)?.label || v)
-          .join(", ");
-      }
-      case "advisor_gefen": return (school.advisors_gefen || []).map(a => a.full_name || a.email).join(", ");
-      case "advisor_current": return (school.advisors_current || []).map(a => a.full_name || a.email).join(", ");
-      case "advisor_district": return (school.advisors_district || []).map(a => a.full_name || a.email).join(", ");
-      case "quarterly_notes_1": case "quarterly_notes_2": case "quarterly_notes_3": case "quarterly_notes_4": {
-        const q = key.slice(-1);
-        const summary = quarterlyNotesSummary[school.id]?.[q];
-        if (!summary || !summary.count) return "";
-        return summary.latest_segment?.content || `(${summary.count} הערות)`;
-      }
-      default: {
-        const v = yad[key];
-        return v === undefined || v === null ? "" : v;
-      }
-    }
-  }, [yearAdminData, quarterlyNotesSummary]);
-  const columnFilteredAdminSchools = useMemo(() => {
-    if (Object.keys(adminColumnFilters).length === 0) return filteredAdminSchools;
-    return filteredAdminSchools.filter(s =>
-      passesAdminColumnFilters(s, yearAdminData[s.id] || {}, adminColumnFilters, getAdminSortValue),
-    );
-  }, [filteredAdminSchools, adminColumnFilters, yearAdminData, getAdminSortValue]);
-  // Must match passesAdminColumnFilters' "does this spec filter anything" rules exactly — the
-  // active-filters bar and the empty-table "clear" button rely on it to never hide a live filter.
-  const adminColumnFilterActiveKeys = useMemo(
-    () => Object.entries(adminColumnFilters)
-      .filter(([key, spec]) => {
-        if (!spec) return false;
-        const type = getAdminColumnFilterType(key);
-        if (type === "text") return !!String(spec.value ?? "").trim();
-        if (type === "number") return spec.value !== "" && spec.value !== null && spec.value !== undefined;
-        if (type === "date") return !!spec.value;
-        if (type === "select") return Array.isArray(spec.values) && spec.values.length > 0;
-        return false;
-      })
-      .map(([key]) => key),
-    [adminColumnFilters],
+  // Rows for the header sort/filter (ColumnHeaderFilter, as on the home screen) — searched
+  // schools only, so a column's value list matches what the search left.
+  const adminFilterRows = useMemo(
+    () => filteredAdminSchools.map(s => ({
+      school: s,
+      filterValues: adminFilterValues(s, yearAdminData[s.id] || EMPTY_OBJ, quarterlyNotesSummary[s.id]),
+    })),
+    [filteredAdminSchools, yearAdminData, quarterlyNotesSummary],
   );
-  // decorate-sort-undecorate: compute each school's sort value exactly once (not twice per
-  // comparison inside .sort() as before).
-  const sortValueBySchoolId = useMemo(() => {
-    if (!adminSortKey) return null;
-    const m = new Map();
-    for (const s of columnFilteredAdminSchools) m.set(s.id, getAdminSortValue(s, adminSortKey));
-    return m;
-  }, [columnFilteredAdminSchools, adminSortKey, getAdminSortValue]);
   const sortedAdminSchools = useMemo(() => {
-    if (!adminSortKey || !sortValueBySchoolId) return columnFilteredAdminSchools;
-    return [...columnFilteredAdminSchools].sort((a, b) => {
-      const va = sortValueBySchoolId.get(a.id);
-      const vb = sortValueBySchoolId.get(b.id);
-      let cmp;
-      if (typeof va === "number" && typeof vb === "number") cmp = va - vb;
-      else cmp = String(va).localeCompare(String(vb), "he");
-      return adminSortDir === "asc" ? cmp : -cmp;
-    });
-  }, [columnFilteredAdminSchools, sortValueBySchoolId, adminSortKey, adminSortDir]);
-  // Dynamic filter options for the 3 advisor-name columns — deduplicated {id, name} pairs
-  // collected from the active schools' already-loaded advisors_gefen/current/district lists
-  // (the table shows active schools only — an advisor found only on trashed schools would be
-  // an option that empties the table). Stays lazy: only invoked while a filter popover is open.
-  const adminAdvisorFilterOptions = useCallback((key) => {
-    const field = key === "advisor_gefen" ? "advisors_gefen" : key === "advisor_current" ? "advisors_current" : "advisors_district";
-    const map = new Map();
-    for (const s of activeAdminSchools) {
-      for (const a of (s[field] || [])) map.set(a.id, a.full_name || a.email);
+    let rows = adminFilterRows;
+    if (Object.keys(adminColumnFilters).length > 0) {
+      rows = rows.filter(r => passesAllColumnFilters(r, adminColumnFilters, ADMIN_FILTER_META));
     }
-    return [...map.entries()].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label, "he"));
-  }, [activeAdminSchools]);
+    if (adminSortSpecs.length > 0) rows = [...rows].sort(buildRowComparator(adminSortSpecs, ADMIN_FILTER_META));
+    return rows.map(r => r.school);
+  }, [adminFilterRows, adminColumnFilters, adminSortSpecs]);
+  const adminColumnFilterActiveKeys = useMemo(() => Object.keys(adminColumnFilters), [adminColumnFilters]);
+  // Each filtered column's full value list — lets the active-filters bar say "הכל חוץ מ: X".
+  const adminFilterValueOptions = useMemo(() => {
+    const out = {};
+    for (const key of adminColumnFilterActiveKeys) {
+      const vals = new Set();
+      for (const r of adminFilterRows) {
+        const v = r.filterValues[key];
+        for (const x of Array.isArray(v) ? (v.length ? v : [null]) : [v]) {
+          vals.add(x === null || x === undefined || x === "" ? "__BLANK__" : String(x));
+        }
+      }
+      out[key] = [...vals];
+    }
+    return out;
+  }, [adminColumnFilterActiveKeys, adminFilterRows]);
+  // "סוכן ניהול" still speaks the old filter/sort shape — see adminFiltersFromAgent.
+  const setAdminFiltersFromAgent = useCallback(f => setAdminColumnFilters(adminFiltersFromAgent(f)), []);
+  const setAdminSortKeyFromAgent = useCallback(key => setAdminSortSpecs(key ? [{ key, dir: "asc" }] : []), []);
+  const setAdminSortDirFromAgent = useCallback(dir => setAdminSortSpecs(prev => (prev.length ? [{ ...prev[0], dir }] : prev)), []);
   const visibleAdminColOrder = useMemo(
     () => adminColOrder.filter(k => adminColVisible[k] && ADMIN_ALL_COLUMNS.some(c => c.key === k)),
     [adminColOrder, adminColVisible],
@@ -4770,14 +4477,12 @@ export default function AdminPage() {
   // object identity never changes and React.memo on the row stays effective.
   const rowFnRef = useRef({});
   rowFnRef.current = {
-    onSaveFieldBulkAware, toggleExpand, startEdit, downloadContractFile, openContractUpload,
+    onSaveFieldBulkAware, downloadContractFile, openContractUpload,
     downloadControlLetterFile, createQuarterlyNote, saveQuarterlyNoteEdit, setShowSchoolNotesModalFor,
     onSaveSchoolFieldBulkAware, onAdvisorSearchChangeBulkAware, toggleBulkCell, loadUsers, openMeetingPlan,
   };
   const rowHandlers = useMemo(() => ({
     onSaveField: (...a) => rowFnRef.current.onSaveFieldBulkAware(...a),
-    onToggleExpand: (...a) => rowFnRef.current.toggleExpand(...a),
-    onStartEdit: (...a) => rowFnRef.current.startEdit(...a),
     onDownloadContractFile: (...a) => rowFnRef.current.downloadContractFile(...a),
     onOpenContractUpload: (...a) => rowFnRef.current.openContractUpload(...a),
     onDownloadControlLetterFile: (...a) => rowFnRef.current.downloadControlLetterFile(...a),
@@ -4801,7 +4506,6 @@ export default function AdminPage() {
   // changed the widths, which wrapped text and changed the other rows' heights, which moved the
   // range's edge back — and the whole table flickered nonstop (2026-11-30, at the top of the
   // table). A frozen height only affects the spacer rows' accuracy, never the real rows.
-  // An expanded row (accounts panel) is always measured live: its content loads async.
   const adminTableScrollRef = useRef(null);
   const adminRowHeightsRef = useRef(new Map());
   const adminRowVirtualizer = useVirtualizer({
@@ -4811,12 +4515,10 @@ export default function AdminPage() {
     overscan: 12,
     getItemKey: useCallback(i => sortedAdminSchools[i]?.id ?? i, [sortedAdminSchools]),
     measureElement: useCallback((el) => {
-      const live = () => Math.round(el.getBoundingClientRect().height);
-      if (el.getAttribute("data-expanded") === "1") return live();
       const key = el.getAttribute("data-row-key");
       const cached = adminRowHeightsRef.current.get(key);
       if (cached) return cached;
-      const h = live();
+      const h = Math.round(el.getBoundingClientRect().height);
       if (h > 0) adminRowHeightsRef.current.set(key, h);
       return h;
     }, []),
@@ -4955,6 +4657,8 @@ export default function AdminPage() {
                 return (
                   <MeetingPlanModal
                     types={["gefen", "current", "district"]}
+                    askSeparate={meetingPlanEdit.bulk || firstYad.service_type === "gefen_current"
+                      || !!firstYad.meeting_plan?.[SEPARATE_KEY]}
                     plan={meetingPlanEdit.bulk ? null : firstYad.meeting_plan}
                     allocations={meetingPlanEdit.bulk ? {} : {
                       gefen: firstYad.meeting_allocation_gefen, current: firstYad.meeting_allocation_current,
@@ -5096,6 +4800,26 @@ export default function AdminPage() {
                       {triedSave && !schoolForm.symbol && <span className="text-xs text-red-500 block mt-0.5" role="alert">שדה חובה</span>}
                       {!editingSchool && triedSave && schoolForm.symbol && !symbolError && schools.some(s => s.symbol === schoolForm.symbol) && (
                         <span className="text-xs text-red-500 block mt-0.5" role="alert">סמל זה כבר קיים בארגון</span>
+                      )}
+                      {separatePrompt && (
+                        <GefenCurrentCoordinatorsPrompt
+                          onClose={() => setSeparatePrompt(false)}
+                          onSeparate={() => {
+                            setSeparatePrompt(false);
+                            separateAskedForRef.current = JSON.stringify(schoolForm.meeting_coordinators || {});
+                            saveSchool({ markSeparate: true });
+                          }}
+                          onCombined={() => {
+                            setSeparatePrompt(false);
+                            separateAskedForRef.current = JSON.stringify(schoolForm.meeting_coordinators || {});
+                            saveSchool();
+                          }}
+                          onOpenPlan={() => {
+                            setSeparatePrompt(false);
+                            separateAskedForRef.current = JSON.stringify(schoolForm.meeting_coordinators || {});
+                            setFormPlanType("gefen");
+                          }}
+                        />
                       )}
                       {accountsRemovalPrompt && (
                         <GefenAccountsRemovalModal
@@ -5685,11 +5409,11 @@ export default function AdminPage() {
 
                   {formPlanType && (
                     <MeetingPlanModal
-                      types={[formPlanType]}
+                      types={planTypesForCard(yearAdminForm.service_type,
+                        PLAN_TYPES.filter(t => draftTypedAdvisorIds[t]?.length), formPlanType)}
                       plan={yearAdminForm.meeting_plan}
-                      allocations={{ [formPlanType]: yearAdminForm[`meeting_allocation_${formPlanType}`] }}
+                      allocations={Object.fromEntries(PLAN_TYPES.map(t => [t, yearAdminForm[`meeting_allocation_${t}`]]))}
                       saveLabel="אישור"
-                      title={`תוכנית עבודה — ${PLAN_TYPE_LABELS[formPlanType]}`}
                       academicYear={DEFAULT_ACADEMIC_YEAR}
                       onSave={plan => { setYearAdminForm(p => ({ ...p, meeting_plan: plan })); setFormPlanType(null); }}
                       onClose={() => setFormPlanType(null)}
@@ -5804,10 +5528,12 @@ export default function AdminPage() {
                     סינונים פעילים · מוצגים {sortedAdminSchools.length} מתוך {activeAdminSchools.length}:
                   </span>
                   {adminColumnFilterActiveKeys.map(key => {
-                    const label = ADMIN_ALL_COLUMNS.find(c => c.key === key)?.label || key;
+                    const meta = ADMIN_FILTER_META_BY_KEY[key];
+                    const label = meta?.label || key;
+                    const summary = describeColumnFilter(adminColumnFilters[key], meta?.fmt, adminFilterValueOptions[key]);
                     return (
                       <span key={key} className="inline-flex items-center gap-1 pl-1 pr-2.5 py-0.5 rounded-full bg-white border border-blue-200 text-blue-800">
-                        {label}
+                        <span><span className="font-medium">{label}</span>{summary && `: ${summary}`}</span>
                         <button
                           type="button"
                           onClick={() => setAdminColumnFilters(prev => { const next = { ...prev }; delete next[key]; return next; })}
@@ -5841,13 +5567,17 @@ export default function AdminPage() {
                           style={STICKY_HEADER_ROW_STYLE}
                         >
                           <th scope="col" className="text-right px-5 py-3 text-slate-900 font-semibold border-l border-slate-200 whitespace-nowrap"
-                            style={STICKY_HEADER_FIRST_CELL_STYLE}>שם מוסד</th>
+                            style={STICKY_HEADER_FIRST_CELL_STYLE}>
+                            <div className="flex items-center justify-between gap-1">
+                              <span>שם מוסד</span>
+                              <ColumnHeaderFilter colDef={ADMIN_NAME_META} columnFilters={adminColumnFilters} setColumnFilters={setAdminColumnFilters}
+                                sortSpecs={adminSortSpecs} setSortSpecs={setAdminSortSpecs} openKey={openAdminFilterKey} setOpenKey={setOpenAdminFilterKey}
+                                baseDisplayRows={adminFilterRows} allFilterMeta={ADMIN_FILTER_META} />
+                            </div>
+                          </th>
                           {visibleAdminColOrder.map((key, i) => {
                             const col = ADMIN_ALL_COLUMNS.find(c => c.key === key);
                             const isLast = i === visibleAdminColOrder.length - 1;
-                            const isSorted = adminSortKey === key;
-                            const filterType = getAdminColumnFilterType(key);
-                            const isFiltered = adminColumnFilterActiveKeys.includes(key);
                             const bulkEligible = bulkFieldKind(key) !== null;
                             const isBulkColumn = bulkEditMode && bulkSelection.field === key;
                             return (
@@ -5865,50 +5595,14 @@ export default function AdminPage() {
                                         }} />
                                     </label>
                                   )}
-                                  <button type="button" onClick={() => toggleAdminSort(key)}
-                                    className={`flex items-center gap-1 hover:text-blue-600 ${isSorted ? "text-blue-600" : ""}`}>
-                                    <span className="whitespace-nowrap">{col.label}</span>
-                                    {isSorted && (
-                                      <svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                                        {adminSortDir === "asc" ? <polyline points="18 15 12 9 6 15" /> : <polyline points="6 9 12 15 18 9" />}
-                                      </svg>
-                                    )}
-                                  </button>
-                                  {filterType && (
-                                    <div className="relative">
-                                      <button type="button"
-                                        onClick={() => setOpenAdminFilterKey(o => o === key ? null : key)}
-                                        className={`p-0.5 rounded hover:bg-slate-200 ${isFiltered ? "text-blue-600" : "text-slate-400"}`}
-                                        aria-label={`סינון לפי ${col.label}`}
-                                        aria-haspopup="true"
-                                        aria-expanded={openAdminFilterKey === key}
-                                      >
-                                        <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-                                          <path d="M3 5h18l-7 8v6l-4 2v-8L3 5z" />
-                                        </svg>
-                                      </button>
-                                      {openAdminFilterKey === key && (
-                                        <div ref={adminFilterPopoverRef}
-                                          className="absolute z-30 top-full mt-1 right-0 bg-white border border-slate-200 rounded-xl shadow-lg p-3 w-56 font-normal normal-case" dir="rtl">
-                                          <AdminColumnFilterPopover
-                                            colKey={key}
-                                            colLabel={col.label}
-                                            filterType={filterType}
-                                            spec={adminColumnFilters[key]}
-                                            onChange={spec => setAdminColumnFilters(prev => ({ ...prev, [key]: spec }))}
-                                            onClear={() => setAdminColumnFilters(prev => { const next = { ...prev }; delete next[key]; return next; })}
-                                            onClose={() => setOpenAdminFilterKey(null)}
-                                            options={ADMIN_ADVISOR_FILTER_COLS.has(key) ? adminAdvisorFilterOptions(key) : undefined}
-                                          />
-                                        </div>
-                                      )}
-                                    </div>
-                                  )}
+                                  <span className="whitespace-nowrap flex-1">{col.label}</span>
+                                  <ColumnHeaderFilter colDef={ADMIN_FILTER_META_BY_KEY[key]} columnFilters={adminColumnFilters} setColumnFilters={setAdminColumnFilters}
+                                    sortSpecs={adminSortSpecs} setSortSpecs={setAdminSortSpecs} openKey={openAdminFilterKey} setOpenKey={setOpenAdminFilterKey}
+                                    baseDisplayRows={adminFilterRows} allFilterMeta={ADMIN_FILTER_META} />
                                 </div>
                               </th>
                             );
                           })}
-                          <th scope="col" className="text-right px-4 py-3 text-slate-900 font-semibold whitespace-nowrap">פעולות</th>
                         </tr>
                       </thead>
                       {(() => {
@@ -5916,7 +5610,7 @@ export default function AdminPage() {
                         const totalSize = adminRowVirtualizer.getTotalSize();
                         const padTop = virtualItems.length ? virtualItems[0].start : 0;
                         const padBottom = virtualItems.length ? totalSize - virtualItems[virtualItems.length - 1].end : 0;
-                        const vColSpan = visibleAdminColOrder.length + 2;
+                        const vColSpan = visibleAdminColOrder.length + 1;
                         if (sortedAdminSchools.length === 0) {
                           const hasFilter = adminColumnFilterActiveKeys.length > 0 || !!debouncedAdminSearch.trim();
                           return (
@@ -5946,16 +5640,14 @@ export default function AdminPage() {
                             {virtualItems.map(vi => {
                               const school = sortedAdminSchools[vi.index];
                               if (!school) return null;
-                              const isExpanded = expandedSchool === school.id;
                               return (
                                 <tbody key={school.id} data-index={vi.index} data-row-key={school.id}
-                                  data-expanded={isExpanded ? "1" : "0"} ref={adminRowVirtualizer.measureElement}>
+                                  ref={adminRowVirtualizer.measureElement}>
                                   <SchoolRow
                                     school={school}
                                     yad={yearAdminData[school.id] || EMPTY_OBJ}
                                     academicYear={adminAcademicYear}
                                     visibleAdminColOrder={visibleAdminColOrder}
-                                    expanded={isExpanded}
                                     editingNotesKey={editingAdminNotesKey}
                                     setEditingNotesKey={setEditingAdminNotesKey}
                                     quarterlyForSchool={quarterlyNotesSummary[school.id]}
@@ -5965,72 +5657,6 @@ export default function AdminPage() {
                                     users={users}
                                     loadingUsers={loadingUsers}
                                   />
-                                  {isExpanded && (
-                                <tr className="border-b border-slate-100 bg-slate-50/70">
-                                  <td colSpan={visibleAdminColOrder.length + 2} className="px-6 py-4">
-                                    <p className="text-xs text-slate-800 mb-1 font-medium">חשבונות במערכת גפן</p>
-                                    <p className="text-xs text-slate-500 mb-3">הוספה והסרה של חשבונות — בעריכת פרטי בית הספר</p>
-                                    <div className="flex flex-col gap-2 mb-4">
-                                      {(schoolAccounts[school.id] || []).length === 0 && (
-                                        <p className="text-sm text-slate-400">אין חשבונות גפן מוגדרים</p>
-                                      )}
-                                      {(schoolAccounts[school.id] || []).map(acc => (
-                                        <div key={acc.id} className="bg-white rounded-xl border border-slate-100 overflow-hidden">
-                                          <div className="flex items-center justify-between px-4 py-2.5">
-                                            <span className="text-sm font-medium text-slate-800">
-                                              {accountLabel(acc) || DIVISION_OPTIONS.find(d => d.value === acc.division_type)?.label || acc.division_type}
-                                            </span>
-                                            <div className="flex gap-2 items-center">
-                                              {acc.finance_software && (
-                                                <span className="text-xs text-slate-800">{ACCOUNT_FINANCE_SOFTWARE_OPTIONS.find(o => o.value === acc.finance_software)?.label}</span>
-                                              )}
-                                              {acc.tmura_model && (
-                                                <span className="text-xs px-2 py-0.5 rounded-full bg-green-50 text-green-700">מודל תמרוץ</span>
-                                              )}
-                                              <button onClick={() => editingAccount === acc.id ? setEditingAccount(null) : startEditAccount(acc)} className="text-xs text-blue-500 hover:text-blue-600">✏️</button>
-                                            </div>
-                                          </div>
-                                          {editingAccount === acc.id && (
-                                            <div className="px-4 pb-3 pt-1 border-t border-slate-100 bg-slate-50/60 flex gap-3 items-end flex-wrap">
-                                              <div className="flex flex-col gap-1">
-                                                <label htmlFor={`fs-${acc.id}`} className="text-xs text-slate-800">תוכנת כספים</label>
-                                                <select id={`fs-${acc.id}`} className="input-field text-sm"
-                                                  value={accountForm.finance_software}
-                                                  onChange={e => setAccountForm(p => ({ ...p, finance_software: e.target.value }))}>
-                                                  {ACCOUNT_FINANCE_SOFTWARE_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-                                                </select>
-                                              </div>
-                                              <div className="flex items-center gap-2 pb-1">
-                                                <input type="checkbox" id={`tmura-${acc.id}`}
-                                                  checked={accountForm.tmura_model}
-                                                  onChange={e => setAccountForm(p => ({ ...p, tmura_model: e.target.checked }))}
-                                                  className="w-4 h-4 rounded" />
-                                                <label htmlFor={`tmura-${acc.id}`} className="text-sm text-slate-700">עמד במודל התמרוץ</label>
-                                              </div>
-                                              <button onClick={() => saveAccount(school.id, acc.id)} className="btn-blue text-xs px-3 py-1.5">שמור</button>
-                                            </div>
-                                          )}
-                                        </div>
-                                      ))}
-                                    </div>
-                                    <div className="mt-4 pt-3 border-t border-slate-100 flex flex-col gap-3">
-                                      {SERVICE_TYPE_TABS.map(({ key, label }) => (
-                                        <div key={key}>
-                                          <p className="text-xs text-slate-800 mb-2 font-medium">יועץ מלווה [{label}]</p>
-                                          <AdvisorSearch
-                                            schoolId={school.id}
-                                            selectedIds={(typedSchoolAdvisors[school.id]?.[key] || []).map(a => a.id)}
-                                            users={users}
-                                            loadingUsers={loadingUsers}
-                                            onChange={newIds => handleExpandedTypedAdvisorChange(school.id, key, newIds)}
-                                            onRetry={loadUsers}
-                                          />
-                                        </div>
-                                      ))}
-                                    </div>
-                                  </td>
-                                </tr>
-                                  )}
                                 </tbody>
                               );
                             })}
@@ -6794,10 +6420,10 @@ export default function AdminPage() {
       {showAgentWidget && (
         <AgentChatWidget
           activeTab={activeTab}
-          setAdminColumnFilters={setAdminColumnFilters}
+          setAdminColumnFilters={setAdminFiltersFromAgent}
           setAdminSearchQuery={setAdminSearchQuery}
-          setAdminSortKey={setAdminSortKey}
-          setAdminSortDir={setAdminSortDir}
+          setAdminSortKey={setAdminSortKeyFromAgent}
+          setAdminSortDir={setAdminSortDirFromAgent}
           adminMeetingsRef={adminMeetingsRef}
           onNavigateToTab={setActiveTab}
         />
