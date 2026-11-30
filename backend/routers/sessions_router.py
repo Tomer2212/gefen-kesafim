@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from auth import get_current_user, invalidate_device_cache
+from auth import clear_device_cache, get_current_user, invalidate_device_cache
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
@@ -430,6 +430,7 @@ def auto_disconnect(request: Request):
         try:
             db = get_admin_client()
             db.table("user_sessions").update({"revoked_at": now_iso}).eq("org_id", org["id"]).eq("is_primary", False).is_("revoked_at", "null").execute()
+            clear_device_cache()  # many devices at once — the disconnects apply now, not after the TTL
             next_run = (now + timedelta(hours=org["session_auto_disconnect_hours"])).isoformat()
             db.table("organizations").update({"session_auto_disconnect_next_run_at": next_run}).eq("id", org["id"]).execute()
             disconnected_orgs += 1

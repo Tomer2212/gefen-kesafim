@@ -125,11 +125,21 @@ def invalidate_profile_cache(user_id: str) -> None:
 # ---------------------------------------------------------------------------
 # Device-session revocation cache — lets an owner/manager remotely disconnect
 # a forgotten login (e.g. on a school's computer) in near real time, without
-# a DB round-trip on every single request. Short TTL since this check exists
-# specifically for a time-sensitive security action.
+# a DB round-trip on every single request. Every path that revokes or
+# re-registers a session clears it (invalidate_device_cache / clear_device_cache),
+# so a disconnect made through the app applies at once; the TTL only bounds a
+# change made outside this process (a manual DB edit). Was 5 s — ~66k
+# user_sessions lookups/day, ~10% of Supabase log ingestion. A revoked device
+# never comes back under the same id (the browser drops it on device_revoked),
+# so caching "revoked" is always safe.
 # ---------------------------------------------------------------------------
-_device_revoked_cache: dict = {}
-_DEVICE_CACHE_TTL = 5  # seconds
+_device_revoked_cache: dict = {}  # (device_id, user_id) -> (revoked, monotonic time, ttl)
+_DEVICE_CACHE_TTL = 60  # seconds
+# A fail-open answer (lookup failed) keeps the old 5 s: not trusted for a minute, but during
+# an outage each request must not wait out its own 3 s query timeout either.
+_DEVICE_FAILED_LOOKUP_TTL = 5  # seconds
+_device_cache_gen = 0
+_device_cache_lock = threading.Lock()
 
 
 def _is_device_revoked(device_id: str, user_id: str) -> bool:
@@ -137,10 +147,11 @@ def _is_device_revoked(device_id: str, user_id: str) -> bool:
     # several different users over time (shared computer, account switching),
     # each tracked as its own row; see user_sessions_device_user_unique.
     cache_key = (device_id, user_id)
-    now = time.monotonic()
     cached = _device_revoked_cache.get(cache_key)
-    if cached and (now - cached[1]) < _DEVICE_CACHE_TTL:
+    if cached and (time.monotonic() - cached[1]) < cached[2]:
         return cached[0]
+    gen = _device_cache_gen
+    ttl = _DEVICE_CACHE_TTL
 
     try:
         db = get_admin_client()
@@ -164,14 +175,29 @@ def _is_device_revoked(device_id: str, user_id: str) -> bool:
         # primary access gate. A transient DB hiccup must not lock everyone out.
         logger.warning("_is_device_revoked check failed for %s/%s: %s — allowing request", device_id, user_id, exc)
         revoked = False
+        ttl = _DEVICE_FAILED_LOOKUP_TTL
 
-    _device_revoked_cache[cache_key] = (revoked, now)
+    with _device_cache_lock:
+        # A lookup that began before a disconnect must not store its stale answer after it.
+        if gen == _device_cache_gen:
+            _device_revoked_cache[cache_key] = (revoked, time.monotonic(), ttl)
     return revoked
 
 
 def invalidate_device_cache(device_id: str, user_id: str) -> None:
-    """Call immediately after revoking a session so the disconnect takes effect on this worker without waiting for the TTL."""
-    _device_revoked_cache.pop((device_id, user_id), None)
+    """Call immediately after revoking (or re-registering) a session so the change takes effect on this worker without waiting for the TTL."""
+    global _device_cache_gen
+    with _device_cache_lock:
+        _device_revoked_cache.pop((device_id, user_id), None)
+        _device_cache_gen += 1
+
+
+def clear_device_cache() -> None:
+    """For bulk revocations (sessions auto-disconnect) — drops every cached answer."""
+    global _device_cache_gen
+    with _device_cache_lock:
+        _device_revoked_cache.clear()
+        _device_cache_gen += 1
 
 
 # ---------------------------------------------------------------------------

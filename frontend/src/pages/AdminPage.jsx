@@ -50,7 +50,7 @@ import { DOMAIN_OPTIONS, DOMAIN_LEVEL_OPTIONS } from "../constants/domains";
 import ColumnPickerButton, { loadColVisible } from "../components/tasks/ColumnPickerButton";
 import ColumnFilterButton from "../components/tasks/ColumnFilterButton";
 import { buildUserColumns, matchesUserColumnFilter, USERS_COL_LS_KEY, ALWAYS_VISIBLE_KEYS } from "../components/users/userColumns";
-import { CONTROL_LETTER_STATUS_MAP } from "../components/controlLetter/constants";
+import { CONTROL_LETTER_STATUS_MAP, CONTROL_LETTER_STATUS_OPTIONS } from "../components/controlLetter/constants";
 import { MEETING_SERVICE_TYPE_BREAKDOWN_COL_ORDER } from "../components/meetings/constants";
 import { AdvisorSearch } from "../components/AdvisorSearch";
 import HourMinuteInput from "../components/HourMinuteInput";
@@ -567,13 +567,26 @@ const ADMIN_TEXT_FILTER_COLS = new Set([
   "symbol", "city", "authority", "stage", "education_authority", "contract_file", ...ADMIN_CONTACT_KEYS,
   "quarterly_notes_1", "quarterly_notes_2", "quarterly_notes_3", "quarterly_notes_4",
   "meeting_plan",
+  "control_letter_notes", "control_letter_original_file", "control_letter_response_file",
 ]);
 const ADMIN_NUMBER_FILTER_COLS = new Set([
   "meetings_completed", "meetings_hours", "order_amount_gefen",
   "hours_ordered", "rate", "payment_received", "payment_requests_sent", "receipts_sent",
   "meeting_allocation_gefen", "meeting_allocation_current", "meeting_allocation_district",
   ...MEETING_TYPE_BREAKDOWN_KEYS,
+  "control_letter_days_to_answer",
 ]);
+// Number columns whose empty value must never match a filter (their sort value is -1 when
+// empty, which "less than 10" would otherwise match). Filtered on getAdminRawFilterValue.
+const ADMIN_NULLABLE_NUMBER_FILTER_COLS = new Set(["control_letter_days_to_answer"]);
+// Date columns — filtered on the ISO value from getAdminRawFilterValue; empty never matches.
+const ADMIN_DATE_FILTER_COLS = new Set(["control_letter_received_date", "control_letter_target_date"]);
+const ADMIN_DATE_FILTER_OPS = [
+  { value: "eq",  label: "בתאריך" },
+  { value: "gte", label: "מתאריך (כולל)" },
+  { value: "lte", label: "עד תאריך (כולל)" },
+];
+const CONTROL_LETTER_NO_STATUS = "__none__";
 // Advisor-name multi-select filter columns — options are populated dynamically at render
 // time from the currently-loaded schools/users (see ADMIN_SELECT_FILTER_OPTIONS usage below).
 const ADMIN_ADVISOR_FILTER_COLS = new Set(["advisor_gefen", "advisor_current", "advisor_district"]);
@@ -587,10 +600,15 @@ const ADMIN_SELECT_FILTER_OPTIONS = {
   contract_received: [{ value: "yes", label: "כן" }, { value: "no", label: "לא" }],
   closure_parents_status: [{ value: "yes", label: "סגור" }, { value: "no", label: "לא סגור" }],
   closure_authority_status: [{ value: "yes", label: "סגור" }, { value: "no", label: "לא סגור" }],
+  control_letter_status: [
+    ...CONTROL_LETTER_STATUS_OPTIONS.filter(o => o.value).map(o => ({ value: o.value, label: o.label })),
+    { value: CONTROL_LETTER_NO_STATUS, label: "ללא סטטוס" },
+  ],
 };
 function getAdminColumnFilterType(key) {
   if (ADMIN_TEXT_FILTER_COLS.has(key)) return "text";
   if (ADMIN_NUMBER_FILTER_COLS.has(key)) return "number";
+  if (ADMIN_DATE_FILTER_COLS.has(key)) return "date";
   if (ADMIN_ADVISOR_FILTER_COLS.has(key)) return "select";
   if (ADMIN_SELECT_FILTER_OPTIONS[key]) return "select";
   return null;
@@ -607,6 +625,10 @@ function getAdminRawFilterValue(school, yad, key) {
     case "advisor_gefen": return (school.advisors_gefen || []).map(a => a.id);
     case "advisor_current": return (school.advisors_current || []).map(a => a.id);
     case "advisor_district": return (school.advisors_district || []).map(a => a.id);
+    case "control_letter_status": return controlLetterFieldValue(yad, "status") || CONTROL_LETTER_NO_STATUS;
+    case "control_letter_days_to_answer": return controlLetterFieldValue(yad, "days_to_answer");
+    case "control_letter_received_date": return controlLetterFieldValue(yad, "received_date") || null;
+    case "control_letter_target_date": return controlLetterFieldValue(yad, "target_date") || null;
     case "contract_sent": case "contract_received":
     case "closure_parents_status": case "closure_authority_status":
       return yad[key] === true ? "yes" : yad[key] === false ? "no" : null;
@@ -626,7 +648,14 @@ function passesAdminColumnFilters(school, yad, filters, getSortValue) {
       if (!matches) return false;
     } else if (type === "number") {
       if (spec.value === "" || spec.value === null || spec.value === undefined) continue;
-      const cellValue = Number(getSortValue(school, key));
+      let cellValue;
+      if (ADMIN_NULLABLE_NUMBER_FILTER_COLS.has(key)) {
+        const raw = getAdminRawFilterValue(school, yad, key);
+        if (raw === null || raw === undefined || raw === "") return false;
+        cellValue = Number(raw);
+      } else {
+        cellValue = Number(getSortValue(school, key));
+      }
       const target = Number(spec.value);
       if (Number.isNaN(cellValue) || Number.isNaN(target)) return false;
       const ok = spec.op === "eq" ? cellValue === target
@@ -636,6 +665,14 @@ function passesAdminColumnFilters(school, yad, filters, getSortValue) {
         : spec.op === "lt" ? cellValue < target
         : spec.op === "lte" ? cellValue <= target
         : true;
+      if (!ok) return false;
+    } else if (type === "date") {
+      if (!spec.value) continue;
+      const iso = getAdminRawFilterValue(school, yad, key);
+      if (!iso) return false;
+      const ok = spec.op === "gte" ? iso >= spec.value
+        : spec.op === "lte" ? iso <= spec.value
+        : iso === spec.value;
       if (!ok) return false;
     } else if (type === "select") {
       if (!spec.values || spec.values.length === 0) continue;
@@ -1765,6 +1802,28 @@ function AdminColumnFilterPopover({ colKey, colLabel, filterType, spec, onChange
       </div>
     );
   }
+  if (filterType === "date") {
+    // A date picker commits a whole value at once — no debounce needed.
+    const op = spec?.op || "eq";
+    return (
+      <div className="flex flex-col gap-2">
+        <label htmlFor={`admin-filter-op-${colKey}`} className="text-xs text-slate-500">סינון: {colLabel}</label>
+        <select id={`admin-filter-op-${colKey}`} className="input-field text-sm"
+          value={op}
+          onChange={e => onChange({ op: e.target.value, value: spec?.value ?? "" })}>
+          {ADMIN_DATE_FILTER_OPS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+        </select>
+        <label htmlFor={`admin-filter-val-${colKey}`} className="sr-only">תאריך</label>
+        <input id={`admin-filter-val-${colKey}`} type="date" className="input-field text-sm"
+          value={spec?.value ?? ""}
+          onChange={e => onChange({ op, value: e.target.value })} />
+        <div className="flex justify-between gap-2">
+          <button type="button" onClick={() => { onClear(); onClose(); }} className="text-xs text-slate-400 hover:text-slate-600">נקה</button>
+          <button type="button" onClick={onClose} className="btn-blue text-xs px-3 py-1">סגור</button>
+        </div>
+      </div>
+    );
+  }
   if (filterType === "select") {
     const options = optionsProp || ADMIN_SELECT_FILTER_OPTIONS[colKey] || [];
     const values = spec?.values || [];
@@ -2362,6 +2421,10 @@ export default function AdminPage() {
   const [myFullName, setMyFullName] = useState("");
   const adminContractInputRef = useRef(null);
   const adminColPickerRef = useRef(null);
+  const adminColPickerMenuRef = useRef(null);
+  const adminColToolbarRef = useRef(null);
+  const [adminColPickerQuery, setAdminColPickerQuery] = useState("");
+  const [adminColPickerPos, setAdminColPickerPos] = useState(null); // { top, right } in viewport coords
   const adminFilterPopoverRef = useRef(null);
 
   // Accounts state
@@ -2751,13 +2814,52 @@ export default function AdminPage() {
     saveAdminColPrefs(nextOrder, nextVisible);
   }, [adminColOrder, adminColVisible]);
 
+  // Same panel as DashboardPage's "עמודות להצגה": portaled (fixed) so the table never clips it,
+  // right edge aligned with the toolbar's right edge.
+  // Follows the button when the page scrolls or the window resizes (a fixed panel would
+  // otherwise stay behind, detached from it).
+  useEffect(() => {
+    if (!showAdminColPicker) return;
+    function place() {
+      const buttonRect = adminColPickerRef.current?.getBoundingClientRect();
+      if (!buttonRect) return;
+      const toolbarRight = adminColToolbarRef.current?.getBoundingClientRect().right ?? buttonRect.right;
+      const top = buttonRect.bottom + 6;
+      const right = window.innerWidth - toolbarRight;
+      // Same position → same object, so scrolling the table doesn't re-render the whole page.
+      setAdminColPickerPos(prev => (prev && prev.top === top && prev.right === right ? prev : { top, right }));
+    }
+    place();
+    function handleScroll(e) {
+      if (adminColPickerMenuRef.current?.contains(e.target)) return; // the panel's own list
+      place();
+    }
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", handleScroll, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", handleScroll, true);
+    };
+  }, [showAdminColPicker]);
+
   useEffect(() => {
     if (!showAdminColPicker) return;
     function handleOutside(e) {
-      if (adminColPickerRef.current && !adminColPickerRef.current.contains(e.target)) setShowAdminColPicker(false);
+      const insideButton = adminColPickerRef.current?.contains(e.target);
+      const insideMenu = adminColPickerMenuRef.current?.contains(e.target);
+      if (!insideButton && !insideMenu) setShowAdminColPicker(false);
+    }
+    function handleKey(e) {
+      if (e.key !== "Escape") return;
+      setShowAdminColPicker(false);
+      adminColPickerRef.current?.querySelector("button")?.focus();
     }
     document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
   }, [showAdminColPicker]);
 
   // Restore admin-table column filters (localStorage only — per-device, mirrors col-order/visible pattern).
@@ -4563,8 +4665,9 @@ export default function AdminPage() {
         return yad[key] === true ? 2 : yad[key] === false ? 1 : 0;
       case "contract_file": return yad.contract_file_name || "";
       case "meeting_plan": return planSummary(yad.meeting_plan);
-      case "control_letter_received_date": return formatDDMMYY(controlLetterFieldValue(yad, "received_date"));
-      case "control_letter_target_date": return formatDDMMYY(controlLetterFieldValue(yad, "target_date"));
+      // ISO (not dd/mm/yy) so dates sort chronologically.
+      case "control_letter_received_date": return controlLetterFieldValue(yad, "received_date") || "";
+      case "control_letter_target_date": return controlLetterFieldValue(yad, "target_date") || "";
       case "control_letter_days_to_answer": return controlLetterFieldValue(yad, "days_to_answer") ?? -1;
       case "control_letter_status": {
         const v = controlLetterFieldValue(yad, "status");
@@ -4612,6 +4715,7 @@ export default function AdminPage() {
         const type = getAdminColumnFilterType(key);
         if (type === "text") return !!String(spec.value ?? "").trim();
         if (type === "number") return spec.value !== "" && spec.value !== null && spec.value !== undefined;
+        if (type === "date") return !!spec.value;
         if (type === "select") return Array.isArray(spec.values) && spec.values.length > 0;
         return false;
       })
@@ -4658,6 +4762,7 @@ export default function AdminPage() {
     { title: "הקצאות", cols: ADMIN_ALLOCATION_COLUMNS },
     { title: "פגישות שבוצעו", cols: ADMIN_MEETINGS_DONE_COLUMNS },
     { title: "ניהולי", cols: ADMIN_DATA_COLUMNS },
+    { title: "מכתב בקרה", cols: ADMIN_CONTROL_LETTER_COLUMNS },
     { title: "אנשי קשר", cols: ADMIN_CONTACT_COLUMNS },
   ], []);
 
@@ -4689,14 +4794,41 @@ export default function AdminPage() {
   // Row virtualization for the admin schools table — only ~40 <SchoolRow>s are mounted at a
   // time regardless of how many schools the org has, so the tab opens instantly and scrolls
   // smoothly at any scale.
+  //
+  // Each row's height is measured ONCE and then frozen (until the table's data/columns change).
+  // Why: the table uses auto layout, so column widths depend on which rows are mounted.
+  // Re-measuring on every resize closed a loop — mounting/unmounting a row at the range's edge
+  // changed the widths, which wrapped text and changed the other rows' heights, which moved the
+  // range's edge back — and the whole table flickered nonstop (2026-11-30, at the top of the
+  // table). A frozen height only affects the spacer rows' accuracy, never the real rows.
+  // An expanded row (accounts panel) is always measured live: its content loads async.
   const adminTableScrollRef = useRef(null);
+  const adminRowHeightsRef = useRef(new Map());
   const adminRowVirtualizer = useVirtualizer({
     count: sortedAdminSchools.length,
     getScrollElement: () => adminTableScrollRef.current,
     estimateSize: () => 49,
     overscan: 12,
     getItemKey: useCallback(i => sortedAdminSchools[i]?.id ?? i, [sortedAdminSchools]),
+    measureElement: useCallback((el) => {
+      const live = () => Math.round(el.getBoundingClientRect().height);
+      if (el.getAttribute("data-expanded") === "1") return live();
+      const key = el.getAttribute("data-row-key");
+      const cached = adminRowHeightsRef.current.get(key);
+      if (cached) return cached;
+      const h = live();
+      if (h > 0) adminRowHeightsRef.current.set(key, h);
+      return h;
+    }, []),
   });
+  // Real content/layout changes: forget the frozen heights and re-measure the mounted rows.
+  useLayoutEffect(() => {
+    adminRowHeightsRef.current.clear();
+    adminRowVirtualizer.elementsCache?.forEach(node => {
+      if (node.isConnected) adminRowVirtualizer.measureElement(node);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sortedAdminSchools, yearAdminData, quarterlyNotesSummary, visibleAdminColOrder, bulkEditMode, users, editingAdminNotesKey]);
 
   const tabs = [
     { id: "schools", label: "בתי ספר" },
@@ -5584,7 +5716,7 @@ export default function AdminPage() {
               <input ref={adminContractInputRef} type="file" className="hidden" onChange={handleContractFileChange} aria-label="העלאת קובץ חוזה" />
 
               <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
-                <div className="flex items-center gap-2 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap" ref={adminColToolbarRef}>
                   <label htmlFor="admin-schools-search" className="sr-only">חיפוש בתי ספר</label>
                   <input
                     id="admin-schools-search"
@@ -5595,29 +5727,61 @@ export default function AdminPage() {
                     className="input-field text-sm w-56"
                   />
                   <div className="relative" ref={adminColPickerRef}>
-                    <button type="button" onClick={() => setShowAdminColPicker(o => !o)} className="btn-ghost text-xs px-3 py-1.5"
+                    <button type="button" onClick={() => { setShowAdminColPicker(o => !o); setAdminColPickerQuery(""); }} className="btn-ghost text-xs px-3 py-1.5"
                       aria-haspopup="true" aria-expanded={showAdminColPicker}>
                       עמודות לתצוגה
                     </button>
-                    {showAdminColPicker && (
-                      <div className="absolute z-30 top-full mt-1 right-0 bg-white border border-slate-200 rounded-xl shadow-lg py-2 w-64 max-h-96 overflow-y-auto" dir="rtl">
-                        {adminColumnCategories.map(cat => (
-                          <div key={cat.title} className="px-3 py-1">
-                            <p className="text-xs font-semibold text-slate-400 mt-1 mb-1">{cat.title}</p>
-                            {cat.cols.map(col => (
-                              <label key={col.key} className="flex items-center gap-2 py-1 text-sm text-slate-700 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={!!adminColVisible[col.key]}
-                                  onChange={() => toggleAdminColVisible(col.key)}
-                                  className="w-4 h-4 rounded accent-blue-600"
-                                />
-                                {col.label}
-                              </label>
-                            ))}
-                          </div>
-                        ))}
-                      </div>
+                    {showAdminColPicker && adminColPickerPos && createPortal(
+                      <div
+                        ref={adminColPickerMenuRef}
+                        className="fixed z-50 bg-white border border-slate-200 rounded-xl py-2 shadow-lg"
+                        style={{ top: adminColPickerPos.top, right: adminColPickerPos.right, minWidth: 820, maxWidth: "95vw" }}
+                        dir="rtl"
+                      >
+                        <div className="px-3 pb-2">
+                          <input
+                            type="search"
+                            autoFocus
+                            value={adminColPickerQuery}
+                            onChange={e => setAdminColPickerQuery(e.target.value)}
+                            placeholder="חיפוש עמודה..."
+                            className="w-full text-sm border border-slate-200 rounded-lg px-3 py-1.5 outline-none focus:border-blue-400 bg-white"
+                            aria-label="חיפוש עמודה"
+                          />
+                        </div>
+                        <div className="px-2 max-h-[70vh] overflow-y-auto">
+                          {adminColumnCategories.map((cat, ci) => {
+                            const matches = cat.cols.filter(col =>
+                              !adminColPickerQuery.trim() || col.label.includes(adminColPickerQuery.trim())
+                            );
+                            if (matches.length === 0) return null;
+                            return (
+                              <div key={cat.title} className={ci === 0 ? "mb-2" : "mb-2 mt-5"}>
+                                <p className="text-xs font-semibold text-black px-2 pt-2 pb-1 text-center">{cat.title}</p>
+                                <div className="grid grid-cols-3 gap-x-6 gap-y-0.5">
+                                  {matches.map(col => (
+                                    <label key={col.key} className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={!!adminColVisible[col.key]}
+                                        onChange={() => toggleAdminColVisible(col.key)}
+                                        className="w-3.5 h-3.5 rounded accent-blue-600 flex-shrink-0"
+                                      />
+                                      <span className="text-sm text-slate-700 whitespace-nowrap">{col.label}</span>
+                                    </label>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        {adminColumnCategories.every(cat =>
+                          cat.cols.filter(col => !adminColPickerQuery.trim() || col.label.includes(adminColPickerQuery.trim())).length === 0
+                        ) && (
+                          <p className="text-xs text-slate-400 px-4 py-2">לא נמצאו עמודות</p>
+                        )}
+                      </div>,
+                      document.body
                     )}
                   </div>
                 </div>
@@ -5784,7 +5948,8 @@ export default function AdminPage() {
                               if (!school) return null;
                               const isExpanded = expandedSchool === school.id;
                               return (
-                                <tbody key={school.id} data-index={vi.index} ref={adminRowVirtualizer.measureElement}>
+                                <tbody key={school.id} data-index={vi.index} data-row-key={school.id}
+                                  data-expanded={isExpanded ? "1" : "0"} ref={adminRowVirtualizer.measureElement}>
                                   <SchoolRow
                                     school={school}
                                     yad={yearAdminData[school.id] || EMPTY_OBJ}

@@ -14,6 +14,7 @@ Usage (from backend/):
   python backfill_meeting_call_links.py             # does it
 """
 import sys
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -72,8 +73,19 @@ def _estimate(org_id: str, cfg: dict, days: dict, meetings_by_day: dict, auto_on
         if cfg.get("provider") != "exm":
             org_calls = _pull_org_calls(org_id, f"{day}T00:00:00", f"{day}T23:59:59")["calls"]
         for school_id in days[day]:
-            calls = (_calls_of_school(org_calls, school_id) if org_calls is not None
-                     else _pull_school_calls(org_id, school_id, f"{day}T00:00:00", f"{day}T23:59:59"))
+            if org_calls is not None:
+                calls = _calls_of_school(org_calls, school_id)
+            else:
+                calls = None
+                for attempt in range(3):  # a network blip must not end a run of thousands of pulls
+                    try:
+                        calls = _pull_school_calls(org_id, school_id, f"{day}T00:00:00", f"{day}T23:59:59")
+                        break
+                    except Exception as exc:
+                        print(f"  pull failed ({school_id} {day}, attempt {attempt + 1}): {exc}")
+                        time.sleep(5 * (attempt + 1))
+                if calls is None:
+                    continue
             calls = [c for c in calls if not c.get("pending_school_resolution")]
             meetings = meetings_by_day.get((school_id, day), [])
             seconds = defaultdict(int)

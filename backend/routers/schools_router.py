@@ -6488,7 +6488,8 @@ def get_meeting_reminder_status(
                 time.sleep(0.1)
             else:
                 logger.warning("get_meeting_reminder_status failed (non-fatal): %s", exc)
-                return {"reminders": []}
+                # ok:false — MeetingRow retries on its next poll instead of trusting an empty list.
+                return {"reminders": [], "ok": False}
 
 
 @router.get("/profile-update-requests")
@@ -7401,6 +7402,8 @@ def update_role(
                         detail="לא ניתן לשנות את תפקיד הבעלים היחיד. יש להגדיר בעלים אחר לפני שינוי תפקיד זה."
                     )
             db.table("profiles").update({"role": body.role}).eq("id", user_id).execute()
+            # A new owner can also change whose role defaults _get_owner_id reads.
+            invalidate_permission_cache()
             # Update user_metadata in Auth so the next JWT refresh reflects the new role
             try:
                 db.auth.admin.update_user_by_id(user_id, {"user_metadata": {"role": body.role}})
@@ -7526,6 +7529,7 @@ def delete_user(
             if not target.data or target.data[0].get("org_id") != user["org_id"]:
                 raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
             db.auth.admin.delete_user(user_id)
+            invalidate_permission_cache()
             break
         except HTTPException:
             raise
@@ -13085,21 +13089,59 @@ def _get_owner_id(db, user: dict) -> str:
     raise HTTPException(status_code=404, detail="לא נמצא בעלים בארגון")
 
 
+# Effective-permission cache. _check_permission costs up to 3 queries and ran ~80k times a day
+# (~13% of Supabase log ingestion), while permissions change rarely. Every write path that can
+# change an answer (role defaults, per-user overrides, role change, user deletion) calls
+# invalidate_permission_cache(), so a change made through the app applies at once, as before.
+# The TTL only bounds changes made outside this process (a manual DB edit) — same model as
+# auth._profile_cache. Role and org are part of the key, so a new role / another org never
+# reuses an answer.
+_PERMISSION_CACHE_TTL = 60  # seconds
+_permission_cache: dict = {}  # (user_id, role, org_id, permission) -> (allowed, monotonic time)
+_permission_cache_gen = 0
+_permission_cache_lock = threading.Lock()
+
+
+def invalidate_permission_cache() -> None:
+    """Drops every cached answer. Bumping the generation also stops a lookup that began before
+    the change from storing its (now stale) answer after it."""
+    global _permission_cache_gen
+    with _permission_cache_lock:
+        _permission_cache.clear()
+        _permission_cache_gen += 1
+
+
 def _check_permission(db, user: dict, permission: str) -> bool:
     """Resolve effective permission for a user: override → role default → system default.
     Owner always returns True. Errors fall through to system default (fail-open for non-destructive,
-    but callers decide whether to raise 403 or silently skip).
+    but callers decide whether to raise 403 or silently skip). An answer reached through an error
+    is never cached, so a transient failure doesn't outlive its own request.
     """
     if user["role"] == "owner":
         return True
+
+    key = (user["id"], user["role"], user.get("org_id"), permission)
+    cached = _permission_cache.get(key)
+    if cached and time.monotonic() - cached[1] < _PERMISSION_CACHE_TTL:
+        return cached[0]
+    gen = _permission_cache_gen
+
+    def _remember(allowed: bool) -> bool:
+        with _permission_cache_lock:
+            if gen == _permission_cache_gen:
+                _permission_cache[key] = (allowed, time.monotonic())
+        return allowed
+
+    lookups_ok = True
 
     # Layer 1: per-user override
     try:
         ov = db.table("user_permission_overrides").select("allowed") \
             .eq("user_id", user["id"]).eq("permission", permission).execute()
         if ov.data:
-            return ov.data[0]["allowed"]
+            return _remember(ov.data[0]["allowed"])
     except Exception as exc:
+        lookups_ok = False
         logger.warning("_check_permission override lookup failed (non-fatal): %s", exc)
 
     # Layer 2: org role default
@@ -13108,12 +13150,15 @@ def _check_permission(db, user: dict, permission: str) -> bool:
         rs = db.table("permission_settings").select("allowed") \
             .eq("owner_id", owner_id).eq("role", user["role"]).eq("permission", permission).execute()
         if rs.data:
-            return rs.data[0]["allowed"]
+            allowed = rs.data[0]["allowed"]
+            return _remember(allowed) if lookups_ok else allowed
     except Exception as exc:
+        lookups_ok = False
         logger.warning("_check_permission role default lookup failed (non-fatal): %s", exc)
 
     # Layer 3: system default
-    return PERMISSION_DEFAULTS.get(permission, {}).get(user["role"], False)
+    allowed = PERMISSION_DEFAULTS.get(permission, {}).get(user["role"], False)
+    return _remember(allowed) if lookups_ok else allowed
 
 
 @router.get("/permissions/defaults")
@@ -13173,6 +13218,7 @@ def set_permission_default(body: PermissionSettingIn, user: Annotated[dict, Depe
                 {"owner_id": owner_id, "role": body.role, "permission": body.permission, "allowed": body.allowed},
                 on_conflict="owner_id,role,permission",
             ).execute()
+            invalidate_permission_cache()
             return {"ok": True}
         except Exception as exc:
             if attempt == 0:
@@ -13605,6 +13651,7 @@ def set_user_override(user_id: str, body: UserPermissionOverrideIn, user: Annota
                     {"user_id": user_id, "owner_id": owner_id, "permission": body.permission, "allowed": body.allowed},
                     on_conflict="user_id,permission",
                 ).execute()
+            invalidate_permission_cache()
             return {"ok": True}
         except Exception as exc:
             if attempt == 0:

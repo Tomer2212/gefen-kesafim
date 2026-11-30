@@ -591,6 +591,10 @@ The years live in `backend/academic_years.py` (`ACADEMIC_YEARS`, `DEFAULT_ACADEM
 
 Role is stored in `profiles.role`. Also mirrored in `user_metadata.role` in Supabase auth for fast frontend checks.
 
+**Effective permissions are cached (`schools_router._check_permission`, 60 s, per user + role + org + permission; owners bypass it; an answer reached through a failed lookup is never cached).** Added 2026-11-30 to cut Supabase log ingestion (~80k lookups/day). **Any new code path that writes `permission_settings` or `user_permission_overrides`, changes a user's role, or can change who an org's owner is MUST call `invalidate_permission_cache()` after its write** — otherwise the change takes up to a minute to apply. Tests that write those tables directly must call it too (`tests/conftest.py` clears it between tests). Guarded by `tests/security/test_permission_cache.py`.
+
+**The "device disconnected?" check is cached too (`auth._is_device_revoked`, 60 s, was 5 s — ~66k `user_sessions` lookups/day).** Every path that revokes or re-registers a session must clear it right after its write: `auth.invalidate_device_cache(device_id, user_id)` for one device, `auth.clear_device_cache()` for a bulk revoke (as `sessions_router.auto_disconnect` does) — otherwise a disconnect takes up to a minute. A failed lookup is fail-open and kept only the old 5 s (`_DEVICE_FAILED_LOOKUP_TTL`) — never the full minute, but not 0 either, or every request during an outage would wait out its own 3 s query timeout. Guarded by `tests/test_device_revoked_cache.py`.
+
 **Approval delegation:** An owner can set `delegate_approvals_to_managers = true` in their profile. When set, managers are also included in the approver list and receive notifications for pending update requests.
 
 ---
@@ -1419,11 +1423,12 @@ The owner's biggest fear is a provider shutting the system down. Superadmin scre
 
 **Every Resend send is counted:** `send_resend_email(..., org_id=..., kind=...)` writes `email_send_log` with Resend's own `x-resend-monthly-quota` header. **Any new Resend call site MUST pass `org_id` and `kind`**, or its emails are not attributed to an org. `tests/conftest.py` disables the log in tests (marker `real_record_send` to test it).
 
-**Weekly manual check ("בדיקה שבועית") — egress + log ingestion have no API:**
+**Weekly manual check ("בדיקה שבועית") — egress + log-ingestion totals have no API (the per-source breakdown does, step 2a):**
 - Reminders go to support@gefenai.co.il at 09:00, 12:00 and 15:00 on every work day from Sunday until the week's `platform_manual_checks` row is no longer `pending`.
 - When the user sends Supabase Usage screenshots or writes "בדיקה שבועית", Claude:
   1. Reads egress, log ingestion and the billing-cycle dates, and reads Render (bandwidth, 7-day memory/CPU peak) locally via `_render_section`.
   2. Projects to the end of the cycle (linear, and also from the recent daily rate) and compares with earlier weeks (`platform_manual_checks`).
+  2a. Measures what produces the logs, locally (read-only): for each of the previous week's 5 full Israel workdays (Sun–Thu, 00:00–24:00 = 22:00Z–22:00Z in winter, 21:00Z in summer) — total `edge_logs` requests and the count per `request.path`, via the Management API logs endpoint (`GET /v1/projects/{ref}/analytics/endpoints/logs`, `SUPABASE_PAT`; one `logs` table with a `source` column, `count()` not `count(*)`, explicit `limit`, max 24 h per call, ~8 s between calls or 429). Never a rolling "last 24 h" or a single day: a Sunday-morning window is mostly Saturday (~4x quieter), and workdays differ by ~30% among themselves. Judge each table by its ratio to an untouched one (`/rest/v1/notifications` while it is unchanged) and compare week over week; put the per-day totals in `values` (`edge_requests_by_day`) and name any table that grew. The baseline and the 2026-11-30 cache fixes being measured are in Claude's memory (`project_log_ingestion_reduction`).
   3. If a screenshot is missing or unclear, asks for exactly what is missing, one step at a time (supabase.com → Usage icon in the left menu → "Usage Summary").
   4. Records the result: `POST https://gefen-kesafim-api.onrender.com/platform/manual-check` with header `X-Cron-Secret: <CRON_SECRET from .env>` and body `{status: "ok"|"attention", week_start, values: {egress_gb, log_ingestion_gb, cycle_start, cycle_end, projected_*, render_bandwidth_gb, render_projected_overage_usd, render_memory_max_7d_mb}, verdict: "<Hebrew>"}`. Use `ok` **only** when every value is within quota through the end of the cycle; otherwise use `attention` and explain the issue to the user in simple Hebrew.
   5. Reports back to the user in Hebrew.

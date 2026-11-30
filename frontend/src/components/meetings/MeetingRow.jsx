@@ -49,6 +49,20 @@ const BLUR_SAVED_FIELDS = [
   "meeting_service_type", "actual_duration", "notes", "primary_contact_key", "stage_scope",
 ];
 
+// Whether the daily reminder run could still log a reminder for a meeting on this date — it
+// sends for tomorrow..+3 days (backend _due_meeting_dates); -1..+4 leaves slack for clock and
+// timezone differences. Computed on each render, so a tab left open overnight stays correct.
+function localDateStr(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function isInReminderSendWindow(meetingDate) {
+  if (!meetingDate) return false;
+  const now = new Date();
+  const from = localDateStr(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+  const to = localDateStr(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 4));
+  return meetingDate >= from && meetingDate <= to;
+}
+
 // The meeting's time as the server is known to hold it — see performSave.
 function timesOf(meeting) {
   return {
@@ -436,6 +450,18 @@ function MeetingRowImpl({
     }
   }
 
+  // Polling hands this row a fresh `meeting` object every 20 s, so depending on object
+  // references here re-fetched every visible row's reminder status on every tick (~27k
+  // requests/day, a large share of Supabase log ingestion). New meeting_reminders rows are
+  // written only by the daily send_due_reminders run, for meetings due tomorrow..+3 days
+  // (_due_meeting_dates) — so only a meeting inside that window (widened to -1..+4 days for
+  // clock/timezone slack) keeps re-fetching on every poll; any other meeting fetches once and
+  // again only when something relevant really changes. A failed fetch is retried on the
+  // next poll (a ref, so the failure itself doesn't re-run the effect at once), keeping the
+  // last known badge meanwhile — logged reminders are never removed.
+  const participantsKey = JSON.stringify(meeting.participants || []);
+  const reminderFetchFailedRef = useRef(false);
+  const reminderPollKey = (isInReminderSendWindow(meeting.meeting_date) || reminderFetchFailedRef.current) ? meeting : null;
   useEffect(() => {
     // Fetch the sent/failed badge data when the toggle is on, OR for any non-שוטף meeting —
     // automation 2 can send the school's "אחראי/ת קבצי גפן" the file-upload request even with
@@ -444,10 +470,16 @@ function MeetingRowImpl({
     if (!meeting.reminder_enabled && !mightHaveUploadReminder) { setReminderStatus(null); return; }
     let cancelled = false;
     axios.get(`/schools/meetings/${meeting.id}/reminder-status`)
-      .then(res => { if (!cancelled) setReminderStatus(res.data?.reminders || []); })
-      .catch(() => { if (!cancelled) setReminderStatus(null); });
+      .then(res => {
+        if (cancelled) return;
+        if (res.data?.ok === false) { reminderFetchFailedRef.current = true; return; }
+        reminderFetchFailedRef.current = false;
+        setReminderStatus(res.data?.reminders || []);
+      })
+      .catch(() => { if (!cancelled) reminderFetchFailedRef.current = true; });
     return () => { cancelled = true; };
-  }, [meeting.id, meeting.reminder_enabled, meeting.meeting_service_type, meeting.participants]);
+  }, [meeting.id, meeting.reminder_enabled, meeting.meeting_service_type, participantsKey,
+      meeting.meeting_date, meeting.status, reminderPollKey]);
 
   function set(field, val) {
     setDraft(p => ({ ...p, [field]: val }));

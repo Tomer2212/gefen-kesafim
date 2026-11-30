@@ -19,5 +19,19 @@ def _no_live_email_send_log(request, monkeypatch):
     monkeypatch.setattr(email_resend, "_record_send", lambda *_a, **_k: None)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_permission_cache():
+    """Tests write permission rows straight to the DB (and switch a user's role between tests),
+    so no test may see another test's cached _check_permission answer. Only when the router is
+    already imported — pure unit tests must not pay for (or depend on) importing it."""
+    def _clear():
+        module = sys.modules.get("routers.schools_router")
+        if module is not None:
+            module.invalidate_permission_cache()
+    _clear()
+    yield
+    _clear()
+
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "real_record_send: run email_resend._record_send itself (with a fake db)")

@@ -38,10 +38,15 @@ ADMIN_CONTACT_COLUMN_LABELS = {
     "principal_phone": "טלפון מנהל/ת", "secretary_phone": "טלפון מנהלנ/ית", "finance_contact_phone": "טלפון אחראי/ת כספים",
     "meeting_coordinator_slots": "מתאם פגישות", "gefen_files_responsible_slots": "אחראי/ת קבצי גפן",
 }
-ADMIN_TEXT_COLUMNS = ["symbol", "city", "authority", "stage", "education_authority", "contract_file", "meeting_plan", *ADMIN_CONTACT_COLUMN_LABELS]
+ADMIN_TEXT_COLUMNS = [
+    "symbol", "city", "authority", "stage", "education_authority", "contract_file", "meeting_plan",
+    "control_letter_notes", "control_letter_original_file", "control_letter_response_file",
+    *ADMIN_CONTACT_COLUMN_LABELS,
+]
 ADMIN_NUMBER_COLUMNS = [
     "meetings_completed", "meetings_hours", "order_amount_gefen",
     "hours_ordered", "rate", "payment_received", "payment_requests_sent", "receipts_sent",
+    "control_letter_days_to_answer",
 ]
 ADMIN_SELECT_COLUMNS = {
     "ministry_stage": task_logic.MINISTRY_STAGE_OPTIONS,
@@ -51,6 +56,7 @@ ADMIN_SELECT_COLUMNS = {
     "order_method": ["private", "authority", "district", "other"],
     "contract_sent": ["yes", "no"],
     "contract_received": ["yes", "no"],
+    "control_letter_status": ["in_progress", "problem", "handled_1", "further_fix", "handled_2", "ok", "__none__"],
 }
 ADMIN_ALL_COLUMN_KEYS = ADMIN_TEXT_COLUMNS + ADMIN_NUMBER_COLUMNS + list(ADMIN_SELECT_COLUMNS.keys())
 ADMIN_COLUMN_LABELS = {
@@ -63,6 +69,9 @@ ADMIN_COLUMN_LABELS = {
     "contract_sent": "חוזה נשלח", "contract_received": "חוזה התקבל",
     "education_authority": "רשות חינוך", "sector": "מגזר", "client_status": "סטטוס לקוח",
     "meeting_plan": 'תוכנית עבודה (טקסט כמו "כל רבעון", "כל חודש", "ספט׳")',
+    "control_letter_notes": "מכתב בקרה - הערות", "control_letter_original_file": "מכתב בקרה - מכתב מקורי",
+    "control_letter_response_file": "מכתב בקרה - מכתב תשובה", "control_letter_days_to_answer": "מכתב בקרה - ימים לתשובה",
+    "control_letter_status": "מכתב בקרה - סטטוס (__none__ = ללא סטטוס)",
     **ADMIN_CONTACT_COLUMN_LABELS,
 }
 NUMBER_OPS = {"eq", "ne", "gt", "gte", "lt", "lte"}

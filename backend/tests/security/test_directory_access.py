@@ -6,6 +6,7 @@ at the end, and its directory_enabled flag is restored."""
 import pytest
 
 import school_directory
+from routers import schools_router
 from conftest import ORG_A_ID, ORG_A_MANAGER_USER, ORG_B_ID, ORG_B_MANAGER_USER, ORG_B_OWNER_USER, ORG_B_SCHOOL_ID
 
 
@@ -119,6 +120,7 @@ def add_school_override(admin_db):
             "user_id": ORG_B_MANAGER_USER["id"], "owner_id": ORG_B_OWNER_USER["id"],
             "permission": "can_add_school", "allowed": allowed,
         }).execute()
+        schools_router.invalidate_permission_cache()  # written straight to the DB, not via the app
     try:
         yield set_allowed
     finally:
@@ -176,6 +178,7 @@ def test_advisor_completes_directory_copy_only_with_add_permission(make_client, 
         "user_id": ORG_B_MANAGER_USER["id"], "owner_id": ORG_B_OWNER_USER["id"],
         "permission": "can_edit_school_directly", "allowed": False,
     }).execute()
+    schools_router.invalidate_permission_cache()  # written straight to the DB, not via the app
     try:
         assert advisor.put(f"/schools/{copy_id}", json=body).status_code == 403
     finally:
