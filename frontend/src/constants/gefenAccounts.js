@@ -11,11 +11,20 @@ const DIVISION_ORDER = { yesodi: 0, beinayim: 1, combined: 2, tikkon: 3, other: 
 const DEFAULT_COVERS = { tikkon: ["elyona"], beinayim: ["chativa"], yesodi: ["yesodi"], combined: ["chativa", "elyona"], other: [] };
 const STAGE_ACCOUNTS = { yesodi: [["yesodi"]], beinayim: [["chativa"]], tikkon: [["elyona"]], sheshshnati: [["chativa"], ["elyona"]] };
 
-// The 7 possible contents of one account, as a single <select> value ("yesodi+chativa").
+// The contents one account may have, as a single <select> value ("yesodi+chativa"). Elyona is
+// always an account of its own: report codes only tell elyona from not-elyona, so a mixed
+// account ("combined") left a check unsure which codes to expect. Combined accounts saved
+// earlier are still read (archive tabs, old checks) but never offered.
 export const ACCOUNT_TYPE_OPTIONS = [
-  ["yesodi"], ["chativa"], ["elyona"],
-  ["yesodi", "chativa"], ["chativa", "elyona"], ["yesodi", "elyona"], ["yesodi", "chativa", "elyona"],
+  ["yesodi"], ["chativa"], ["elyona"], ["yesodi", "chativa"],
 ].map(covers => ({ value: covers.join("+"), label: coversLabel(covers), covers }));
+
+export const ELYONA_SEPARATE_ERROR = 'עליונה צריכה להיות בחשבון נפרד — אין לשלב אותה עם יסודי או חט"ב באותו חשבון';
+
+export function isMixedElyona(covers) {
+  const layers = normalizeCovers(covers);
+  return layers.includes("elyona") && layers.length > 1;
+}
 
 export function normalizeCovers(covers) {
   const set = new Set(covers || []);
@@ -54,6 +63,7 @@ export function validateCoversList(coversList) {
   for (const covers of coversList) {
     const layers = normalizeCovers(covers);
     if (!layers.length) return "יש לבחור לכל חשבון אילו שכבות הוא כולל";
+    if (isMixedElyona(layers)) return ELYONA_SEPARATE_ERROR;
     const dup = layers.find(l => seen.has(l));
     if (dup) return `השכבה ${LAYER_LABELS[dup]} מופיעה ביותר מחשבון אחד`;
     layers.forEach(l => seen.add(l));

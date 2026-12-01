@@ -3546,8 +3546,10 @@ export default function SchoolPage() {
       const res = await axios.get(`/schools/${schoolId}/calls`, { params: { academic_year: academicYear } });
       setCalls(res.data?.calls || []);
       setVoicenterEnabled(res.data?.calls_enabled !== false);
-    } catch {
-      setCallsError("שגיאה בטעינת השיחות — נסה לרענן");
+    } catch (e) {
+      // 429 = the calls provider is busy (says to wait a minute).
+      const detail = e?.response?.data?.detail;
+      setCallsError(e?.response?.status === 429 && typeof detail === "string" ? detail : "שגיאה בטעינת השיחות — נסה לרענן");
       setCalls([]);
     } finally {
       setCallsLoading(false);
@@ -4571,7 +4573,7 @@ export default function SchoolPage() {
       )}
 
       <div style={{ marginRight: "var(--sidebar-w, 240px)", transition: "margin-right 0.25s cubic-bezier(0.4,0,0.2,1)" }}>
-        <div className={`mx-auto px-6 py-10 ${["checks", "meetings", "info", "closure", "control_letter", "tasks", "calls", "goals"].includes(activeTab) ? "max-w-[100rem]" : "max-w-4xl"}`}>
+        <div className={`mx-auto px-6 py-10 ${activeTab === "meetings" ? "max-w-none" : ["checks", "info", "closure", "control_letter", "tasks", "calls", "goals"].includes(activeTab) ? "max-w-[100rem]" : "max-w-4xl"}`}>
 
           {/* Page header */}
           <div className="mb-5 flex items-center justify-between">

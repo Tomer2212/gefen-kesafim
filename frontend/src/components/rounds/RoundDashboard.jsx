@@ -16,6 +16,7 @@ import {
   ROUND_STATUS_META, ROUND_STATUS_ORDER, ROUND_PROBLEM_LABELS, STALE_REQUEST_DAYS, requirementLabel, daysSince,
   PLAN_PART_LABELS,
   MEETING_KIND_ORDER, meetingKindOf, meetingKindLabel,
+  marksPerMeeting,
 } from "./roundsShared";
 
 // One "סבב פגישות": where every school stands, what to do next, and the round's tasks.
@@ -112,6 +113,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   }, [roundId]);
 
   const rnd = data?.round;
+  const perMeeting = marksPerMeeting(rnd);
   const schools = data?.schools || [];
   const names = data?.advisor_names || {};
   const totals = data?.totals;
@@ -455,7 +457,8 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   const selectedRows = schools.filter(s => selected.has(s.school_id));
   // Physical or remote task by where the school's MISSING meetings are held (location_need): a school
   // marked physical whose visiting advisor already booked needs only a remote meeting now.
-  const needsPhysical = s => (s.location_need ? s.location_need === "physical" : s.physical);
+  // A round marking each meeting needs one task for all: each request is sent in person or remote by its own mark.
+  const needsPhysical = s => !perMeeting && (s.location_need ? s.location_need === "physical" : s.physical);
   const physicalUntouched = untouched.filter(needsPhysical);
   const remoteUntouched = untouched.filter(s => !needsPhysical(s));
   const physicalPartial = partial.filter(needsPhysical);

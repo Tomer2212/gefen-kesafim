@@ -343,7 +343,8 @@ export default function ClientPage() {
     } catch (e) {
       // A permission refusal says why (refreshing won't help); anything else is transient.
       const detail = e?.response?.data?.detail;
-      setCallsError(e?.response?.status === 403 && typeof detail === "string" ? detail : "שגיאה בטעינת השיחות — נסה לרענן");
+      // 429 = the calls provider is busy (says to wait a minute).
+      setCallsError([403, 429].includes(e?.response?.status) && typeof detail === "string" ? detail : "שגיאה בטעינת השיחות — נסה לרענן");
       setCalls([]);
     } finally {
       setCallsLoading(false);
@@ -425,7 +426,7 @@ export default function ClientPage() {
     <div dir="rtl" className="bg-scene min-h-screen">
       <Sidebar dark />
       <div style={{ marginRight: "var(--sidebar-w, 240px)", transition: "margin-right 0.25s cubic-bezier(0.4,0,0.2,1)" }}>
-        <div className="max-w-[100rem] mx-auto px-6 py-8">
+        <div className={`${activeTab === "meetings" ? "max-w-none" : "max-w-[100rem]"} mx-auto px-6 py-8`}>
           <button type="button" onClick={() => navigate("/")} className="text-sm text-slate-500 hover:text-slate-700 mb-4">
             → חזרה למסך הבית
           </button>

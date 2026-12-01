@@ -525,7 +525,8 @@ export function ColumnHeaderFilter({ colDef, columnFilters, setColumnFilters, so
       {isOpen && menuPos && createPortal(
         <div
           ref={menuRef}
-          className="fixed z-50 border border-slate-200 rounded-xl bg-white shadow-xl text-right"
+          /* z-[100]: above full-screen surfaces too (the round setup screen is z-[60]) */
+          className="fixed z-[100] border border-slate-200 rounded-xl bg-white shadow-xl text-right"
           style={{ top: menuPos.top, left: menuPos.left, minWidth: 230, maxWidth: 280 }}
           dir="rtl"
           onMouseDown={e => e.stopPropagation()}

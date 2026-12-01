@@ -904,7 +904,8 @@ function MeetingRowImpl({
             {meeting.school_id ? (
               <button type="button"
                 onClick={() => navigate(isEntityClient ? `/client/${meeting.school_id}` : `/school/${meeting.school_id}`)}
-                className="w-full text-right text-sm px-1.5 py-0.5 rounded hover:bg-blue-50 hover:text-blue-700 transition-all cursor-pointer text-slate-700 whitespace-nowrap">
+                title={schoolLabel || undefined}
+                className="block w-full max-w-[260px] truncate text-right text-sm px-1.5 py-0.5 rounded hover:bg-blue-50 hover:text-blue-700 transition-all cursor-pointer text-slate-700 whitespace-nowrap">
                 {schoolLabel || <span className="text-slate-400 text-lg font-light leading-none">+</span>}
               </button>
             ) : (

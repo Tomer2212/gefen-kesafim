@@ -19,7 +19,7 @@ from routers import meeting_booking_router as mbr  # noqa: E402
 from routers import schools_router  # noqa: E402
 from tests.fake_supabase import FakeDb  # noqa: E402
 
-DAY = "2026-12-01"
+DAY = "2099-12-01"
 
 
 def token(i, advisor="a", **range_extra):

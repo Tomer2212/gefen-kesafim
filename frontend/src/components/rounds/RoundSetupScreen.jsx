@@ -14,7 +14,8 @@ import AdvisorExclusionsEditor from "../tasks/AdvisorExclusionsEditor";
 import { useRoundSave } from "./RoundConflictsModal";
 import MeetingRulesEditor, { RulesIntro } from "../meetingPlan/MeetingRulesEditor";
 import { EMPTY_RULE, cleanRule, firstMissing, isRuleComplete, ruleSummary } from "../../constants/meetingRules";
-import RoundPlanStep, { missingParts, partAnswer, partTotal, planPayload, schoolZone } from "./RoundPlanStep";
+import RoundPlanStep, { missingParts, partAnswer, partTotal, planPayload, physicalMeetings, schoolZone } from "./RoundPlanStep";
+import FieldDaysStep from "./FieldDaysStep";
 import RoundAudienceStep from "./RoundAudienceStep";
 import { formatDateDMY } from "../tasks/taskShared";
 import { PLAN_PART_LABELS } from "./roundsShared";
@@ -24,7 +25,7 @@ import { PLAN_PART_LABELS } from "./roundsShared";
 // or not, and a summary. A new round can be kept as a draft (routers/round_setup_router.py) — saved
 // only when asked. Everything else (wording, channel, advisor calendar rules) is decided per task
 // inside the round. See backend/routers/rounds_router.py.
-const STEP_LABELS = { name: "שם ותאריכים", schools: "בתי ספר", need: "מה הפגישה", advisors: "יועצים", plan: "כמה פגישות לכל בית ספר", constraints: "פיזי או מרחוק", summary: "סיכום" };
+const STEP_LABELS = { name: "שם ותאריכים", schools: "בתי ספר", need: "מה הפגישה", advisors: "יועצים", plan: "כמה פגישות לכל בית ספר", constraints: "פיזי או מרחוק", fielddays: "ימי שטח", summary: "סיכום" };
 const DEFAULT_CONDITIONS = [
   { type: "field", field: "client_status", op: "eq", value: "active" },
 ];
@@ -119,7 +120,9 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const [excludedIds, setExcludedIds] = useState(() => new Set(round?.excluded_school_ids || saved.excludedIds || []));
   // In-person months in the plans pre-mark schools in "אילוצים" — once, for a new round only.
   const physicalPrefilledRef = useRef(!!saved.physicalPrefilled);
-  const stepKeys = ["name", "schools", "need", "advisors", ...(planMode === "plan" ? ["plan"] : []), "constraints", "summary"];
+  // A round by the work plan marks each meeting as in person in its table (🏫), and then sets the
+  // advisors' field days; a fixed-count round marks whole schools ("פיזי או מרחוק").
+  const stepKeys = ["name", "schools", "need", "advisors", ...(planMode === "plan" ? ["plan", "fielddays"] : ["constraints"]), "summary"];
   const stepKey = stepKeys[Math.min(step, stepKeys.length) - 1];
   const [stageScope, setStageScope] = useState(req0.stage_scope || null);
   const [scopeBySchool, setScopeBySchool] = useState(req0.stage_scope_by_school || {});
@@ -252,6 +255,42 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   }, [physicalSchools, physicalMatches, physicalQuery, showOnlySelected, physicalIdSet]);
 
   const planActiveRows = planRows.filter(r => !excludedIds.has(r.school_id));
+  // "ימי שטח": the in-person meetings of the table, and whether each month has a field day (FieldDaysStep).
+  const fieldMeetings = useMemo(() => physicalMeetings(planRows, planAnswers, excludedIds), [planRows, planAnswers, excludedIds]);
+  const [fieldDaysStatus, setFieldDaysStatus] = useState({ ok: false, loading: true });
+  // "ימי שטח" board: the days one meeting ("sid|part|MM") may be booked on.
+  // One meeting's field days for its month, from the "ימי שטח" board: change = {days (what the
+  // school may book), offer (the dates its row offers it), hours / offerHours ({date: [from, to]})}
+  // — each optional; what's missing stays as it is.
+  function assignFieldDays(key, change) {
+    const [sid, part, month] = key.split("|");
+    setPlanAnswers(prev => {
+      const row = planRows.find(r => r.school_id === sid);
+      const a = prev[sid]?.[part] || {};
+      const base = field => a[field] ?? row?.parts?.[part]?.[field];
+      const next = { ...a };
+      const currentDays = base("field_days") ?? {};
+      if (change.days) next.field_days = { ...currentDays, [month]: change.days };
+      if (change.offer) next.field_day_offer = { ...(base("field_day_offer") ?? currentDays), [month]: change.offer };
+      if (change.hours) next.field_day_hours = { ...(base("field_day_hours") ?? {}), [month]: change.hours };
+      if (change.offerHours) next.field_day_offer_hours = { ...(base("field_day_offer_hours") ?? {}), [month]: change.offerHours };
+      return { ...prev, [sid]: { ...(prev[sid] || {}), [part]: next } };
+    });
+  }
+  function makeRemote(schools, month) {
+    setPlanAnswers(prev => {
+      const next = { ...prev };
+      for (const { school_id: sid, parts } of schools) {
+        const row = planRows.find(r => r.school_id === sid);
+        if (!row) continue;
+        for (const part of parts) {
+          const current = physicalMeetings([row], next, new Set())[sid]?.[part]?.physical || [];
+          next[sid] = { ...(next[sid] || {}), [part]: { ...(next[sid]?.[part] || {}), physical: current.filter(m => m !== month) } };
+        }
+      }
+      return next;
+    });
+  }
   const stepValid = {
     name: name.trim() && startDate && endDate && startDate <= endDate,
     schools: !audienceLoading && !audienceError && previewSchools.length > 0,
@@ -262,6 +301,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     plan: !planLoading && !planError && planActiveRows.length > 0 && planActiveRows.every(r => !missingParts(r, planAnswers).length)
       && planActiveRows.every(r => ["ok", "none"].includes(schoolZone(r, planAnswers, excludedIds, planFlags))) && planTodoCount === 0,
     constraints: hasPhysical === false || (hasPhysical === true && physicalIdsInRound.length > 0 && !visitorsMissing.length),
+    fielddays: fieldDaysStatus.ok,
     summary: true,
   };
   // A step can be opened from the top bar once everything before it is filled in.
@@ -289,7 +329,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const candidateIds = candidates.map(s => s.school_id);
   const planInputs = JSON.stringify([academicYear, startDate, endDate, type, split, stageScope, customScopes, [...candidateIds].sort(),
     exclusions, customRule, ruleOverride]);
-  const planNeeded = planMode === "plan" && ["plan", "constraints", "summary"].includes(stepKey);
+  const planNeeded = planMode === "plan" && ["plan", "fielddays", "summary"].includes(stepKey);
   function planBody(extra) {
     return {
       academic_year: academicYear, start_date: startDate, end_date: endDate, manual_school_ids: candidateIds,
@@ -421,7 +461,8 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   // Before creating: physical גפן+שוטף schools with two different advisors must say who visits.
   async function submit() {
     if (!canOpen(stepKeys.length - 1)) { setAttempted(true); return; }
-    if (hasPhysical && physicalIdsInRound.length && ["by_service", "gefen_current"].includes(type)) {
+    // A round by the work plan marks each meeting (who goes follows from it) — no "who visits" question.
+    if (planMode !== "plan" && hasPhysical && physicalIdsInRound.length && ["by_service", "gefen_current"].includes(type)) {
       setSaving(true);
       setError("");
       try {
@@ -456,8 +497,9 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
       const common = {
         name: name.trim(), start_date: startDate, end_date: endDate,
         requirement: requirementPayload(),
-        physical_school_ids: hasPhysical ? physicalIdsInRound : [],
-        physical_visitors: hasPhysical ? physicalVisitors : {},
+        // By plan: the server derives the in-person schools from the 🏫 marks in school_plan.
+        physical_school_ids: hasPhysical && planMode !== "plan" ? physicalIdsInRound : [],
+        physical_visitors: hasPhysical && planMode !== "plan" ? physicalVisitors : {},
         advisor_exclusions: exclusions || {},
         ...(customRule ? { meeting_rules: rulesPayload() } : {}),
         excluded_school_ids: [...excludedIds],
@@ -610,7 +652,14 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
           {(planTotals.added > 0 || planTotals.left > 0) && ` · חסרות מלפני הסבב: ${planTotals.added} נוספו, ${planTotals.left} לא`}
         </> }
       : { key: "need", text: <><b>{count === 1 ? "פגישה אחת" : `${count} פגישות`}</b> לכל בית ספר</> },
-    { key: "constraints", text: hasPhysical ? <><b>{physicalIdsInRound.length} בתי ספר</b> בפגישה פיזית</> : "כל הפגישות מרחוק" },
+    planMode === "plan"
+      ? { key: "fielddays", text: (() => {
+          const schools = Object.keys(fieldMeetings).length;
+          if (!schools) return "כל הפגישות מרחוק";
+          const n = fieldDaysStatus.meetings || 0;
+          return <><b>{n === 1 ? "פגישה פיזית אחת" : `${n} פגישות פיזיות`}</b> ב{schools === 1 ? "בית ספר אחד" : `־${schools} בתי ספר`} · {fieldDaysStatus.days || 0} ימי שטח</>;
+        })() }
+      : { key: "constraints", text: hasPhysical ? <><b>{physicalIdsInRound.length} בתי ספר</b> בפגישה פיזית</> : "כל הפגישות מרחוק" },
   ].map((row, i) => ({ ...row, id: i }));
   const wide = stepKey === "schools" || stepKey === "plan" || (stepKey === "constraints" && hasPhysical);
   return createPortal(
@@ -644,7 +693,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
         </header>
 
         <div className="flex-1 min-h-0 overflow-y-auto">
-        <div className={`mx-auto px-6 py-5 flex flex-col gap-4 text-sm ${stepKey === "schools" || stepKey === "plan" ? "h-full max-w-[1800px]" : wide ? "max-w-6xl" : "max-w-3xl"}`}>
+        <div className={`mx-auto px-6 py-5 flex flex-col gap-4 text-sm ${stepKey === "schools" || stepKey === "plan" || stepKey === "fielddays" ? "h-full max-w-[1800px]" : wide ? "max-w-6xl" : "max-w-3xl"}`}>
           {stepKey === "name" && (
             <>
               <p className="text-slate-600">
@@ -809,6 +858,21 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
               onDecide={decideMeeting} decideError={decideError} onRetry={() => setPlanReload(n => n + 1)}
               academicYear={academicYear} startDate={startDate} months={planMonths} onSchoolChanged={reloadPlanSchool}
               flags={planFlags} setFlags={setPlanFlags} onTodoCount={setPlanTodoCount} />
+          )}
+
+          {planMode === "plan" && ["fielddays", "summary"].includes(stepKey) && (
+            <div className={stepKey === "fielddays" ? "" : "hidden"}>
+              <FieldDaysStep meetings={fieldMeetings} onStatus={setFieldDaysStatus} onMakeRemote={makeRemote} onAssign={assignFieldDays}
+                body={{ academic_year: academicYear, start_date: startDate, end_date: endDate, requirement: requirementPayload(), advisor_exclusions: exclusions || {} }} />
+              {/* The step's one summary line */}
+              {stepKey === "fielddays" && !fieldDaysStatus.loading && (fieldDaysStatus.ok
+                ? <p role="status" className="mt-3 bg-emerald-50 text-emerald-800 rounded-lg px-3 py-2">✓ לכל הפגישות הפיזיות נבחרו תאריכים.</p>
+                : fieldDaysStatus.missing > 0 && (
+                  <p role={attempted ? "alert" : "status"} className="mt-3 bg-red-50 text-red-800 rounded-lg px-3 py-2">
+                    {fieldDaysStatus.missing === 1 ? "פגישה פיזית אחת עוד לא ניתנת לקביעה" : `${fieldDaysStatus.missing} פגישות פיזיות עוד לא ניתנות לקביעה`} (אין להן תאריך מתאים, והשורות שלהן מסומנות באדום). בחרו להן תאריכים, או הפכו אותן לפגישות מרחוק (בתפריט ⋯ שבשורה).
+                  </p>
+                ))}
+            </div>
           )}
 
           {stepKey === "constraints" && (

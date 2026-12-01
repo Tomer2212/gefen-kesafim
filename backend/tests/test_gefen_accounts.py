@@ -19,20 +19,34 @@ def _partitions(items):
         yield [[first]] + part
 
 
-def _valid_account_sets():
-    """Every valid set of accounts: any subset of the layers, partitioned into accounts."""
+def _all_account_sets():
+    """Every set of accounts: any subset of the layers, partitioned into accounts."""
     for n in range(0, len(LAYERS) + 1):
         for subset in combinations(LAYERS, n):
             yield from _partitions(list(subset))
 
 
-def test_division_type_is_unique_for_every_valid_account_set():
-    sets = list(_valid_account_sets())
+def test_division_type_is_unique_for_every_account_set():
+    # Including the legacy combined accounts — old rows must still resolve uniquely.
+    sets = list(_all_account_sets())
     assert len(sets) == 15  # 1 (none) + 3 + 2*3 + 5
     for accounts in sets:
-        assert ga.validate_covers_list(accounts) is None
         divisions = [ga.division_type_for(c) for c in accounts]
         assert len(divisions) == len(set(divisions)), accounts
+
+
+def test_valid_account_sets_keep_elyona_alone():
+    valid = [s for s in _all_account_sets() if ga.validate_covers_list(s) is None]
+    assert len(valid) == 10  # elyona absent or alone: 5 without it, 5 with it
+    for accounts in valid:
+        assert not any(ga.is_mixed_elyona(c) for c in accounts), accounts
+        assert "combined" not in {ga.division_type_for(c) for c in accounts}
+
+
+def test_validate_rejects_elyona_mixed_with_another_layer():
+    for mixed in (["chativa", "elyona"], ["yesodi", "elyona"], ["yesodi", "chativa", "elyona"]):
+        assert ga.validate_covers_list([mixed]) == ga.ELYONA_SEPARATE_ERROR
+    assert ga.validate_covers_list([["yesodi", "chativa"], ["elyona"]]) is None
 
 
 def test_division_type_for_each_account_kind():

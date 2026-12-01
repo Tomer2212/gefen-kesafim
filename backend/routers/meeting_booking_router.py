@@ -311,6 +311,26 @@ def _day_window(min_window: int, pending: list[dict] | None, day_iso: str, advis
     return min_window
 
 
+def _day_hours(range_row: dict, day: str) -> tuple[int, int] | None:
+    """The hours (minutes from midnight) a range may be booked in on `day`: set by a round's
+    "ימי שטח" board on one-day segments (start_time/end_time, tasks_router._build_meeting_ranges).
+    None = the whole working day (a segment of that day without hours, or none at all)."""
+    found = None
+    for seg in _range_segments(range_row):
+        if not (seg.get("start_date") or "") <= day <= (seg.get("end_date") or ""):
+            continue
+        lo, hi = _parse_hhmm_to_minutes(seg.get("start_time")), _parse_hhmm_to_minutes(seg.get("end_time"))
+        if lo is None or hi is None:
+            return None
+        found = (lo, hi) if found is None else (min(found[0], lo), max(found[1], hi))
+    return found
+
+
+def _clip_to_day(range_row: dict, day: str, start: int, end: int) -> tuple[int, int]:
+    hours = _day_hours(range_row, day)
+    return (max(start, hours[0]), min(end, hours[1])) if hours else (start, end)
+
+
 def _policy_dates(token_row: dict, range_row: dict) -> set[str]:
     """The dates the range may be booked on (its segments x the working days). Blocked dates are
     checked separately by the booking endpoint (_find_blocking_rule)."""
@@ -706,8 +726,16 @@ def _policy_freebusy(db, token_row: dict, range_row: dict, segments: list[dict],
     days, requested_days = [], []
     for d in dates:
         busy_today = _with_elapsed_time(d, {aid: slot_policy.day_intervals(d, blocks) for aid, blocks in busy.items()}, start_grid)
-        offer = slot_policy.offer_for_day(busy_today, work_start, work_end, duration,
-                                          _day_window(min_window, pending, d, advisor_ids, duration), start_grid, requested)
+        day_start, day_end = _clip_to_day(range_row, d, work_start, work_end)
+        if day_end - day_start < duration:
+            continue
+        day_requested = None
+        if requested:
+            day_requested = (max(requested[0], day_start), min(requested[1], day_end))
+            if day_requested[0] >= day_requested[1]:
+                day_requested = None
+        offer = slot_policy.offer_for_day(busy_today, day_start, day_end, duration,
+                                          _day_window(min_window, pending, d, advisor_ids, duration), start_grid, day_requested)
         if offer["regular"]:
             days.append({"date": d, "slots": [
                 {"start_time": slot_policy.hhmm(s), "end_time": slot_policy.hhmm(e)} for s, e in offer["regular"]
@@ -778,11 +806,12 @@ def get_booking_freebusy(token: str, month: str | None = None, range_key: str | 
         days = []
         today = _now_il()
         for d in dates:
-            day_window = window
+            lo, hi = _clip_to_day(range_row, d, window["start_minute"], window["end_minute"])
+            day_window = {**window, "start_minute": lo, "end_minute": hi}
             if d == today.date().isoformat():
                 # Today: start from the next half hour, never offering a time already gone.
                 next_half_hour = -(-(today.hour * 60 + today.minute + 1) // 30) * 30
-                day_window = {**window, "start_minute": max(window["start_minute"], next_half_hour)}
+                day_window = {**day_window, "start_minute": max(day_window["start_minute"], next_half_hour)}
             slots = _slots_for_day(d, day_window, busy)
             if slots:
                 days.append({"date": d, "slots": slots})
@@ -975,6 +1004,8 @@ def _book_range_slot(db, token_row: dict, range_key: str, body: dict) -> dict:
     if (
         start_min is None or end_min is None or meeting_date not in _policy_dates(token_row, range_row)
         or end_min - start_min != range_row["duration_minutes"] or start_min < work_start or end_min > work_end
+        or (_day_hours(range_row, meeting_date) and not (
+            _day_hours(range_row, meeting_date)[0] <= start_min and end_min <= _day_hours(range_row, meeting_date)[1]))
     ):
         raise HTTPException(status_code=409, detail="המועד הזה כבר לא זמין. נא לבחור מועד אחר.")
     # Outlook is read before the lock (slow, and unaffected by concurrent bookings, whose rows
@@ -984,6 +1015,7 @@ def _book_range_slot(db, token_row: dict, range_key: str, body: dict) -> dict:
         raise HTTPException(status_code=503, detail="לא ניתן לאמת זמינות כרגע, נסה שוב")
     if uses_policy:
         work_start_p, work_end_p, duration_p, min_window_p, start_grid_p = _policy_args(token_row, range_row)
+        work_start_p, work_end_p = _clip_to_day(range_row, meeting_date, work_start_p, work_end_p)
         pending = _pending_demand(db, token_row, range_row, advisor_ids, meeting_date, meeting_date) if min_window_p == slot_policy.AUTO_MIN_FREE_WINDOW else None
         day_window = _day_window(min_window_p, pending, meeting_date, advisor_ids, duration_p)
 

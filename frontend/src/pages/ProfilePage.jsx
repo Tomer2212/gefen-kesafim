@@ -404,7 +404,7 @@ export default function ProfilePage() {
           </div>
         </div>
 
-        <div className={`mx-auto px-6 pb-10 ${["personal", "connections"].includes(activeTab) ? "max-w-4xl" : "max-w-[100rem]"}`}>
+        <div className={`mx-auto px-6 pb-10 ${["personal", "connections"].includes(activeTab) ? "max-w-4xl" : activeTab === "meetings" ? "max-w-none" : "max-w-[100rem]"}`}>
           {loading ? (
             <div role="status" aria-label="טוען פרטים" className="flex items-center gap-3 text-slate-400 text-sm">
               <span aria-hidden="true" className="w-4 h-4 border-2 border-slate-200 border-t-slate-500 rounded-full inline-block animate-spin" />

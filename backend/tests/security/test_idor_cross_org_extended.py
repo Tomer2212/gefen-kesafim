@@ -2273,3 +2273,67 @@ def test_control_letter_download_with_hebrew_file_name(org_a_client, admin_db):
     assert resp.status_code == 200, resp.text
     assert resp.content[:4] == b"%PDF"
     assert "filename*=UTF-8''" in resp.headers["content-disposition"]
+
+
+# ימי שטח while preparing a round (/rounds/field-days, /rounds/field-days-preview): no round yet,
+# so the org check is on the advisor, the day id and the schools.
+
+def test_setup_field_days_never_for_another_orgs_advisor(org_b_client, admin_db):
+    resp = org_b_client.post("/rounds/field-days", json={"advisor_id": ORG_A_MANAGER_ID, "days": ["2099-12-12"]})
+    assert resp.status_code == 404, resp.text
+    assert admin_db.table("advisor_field_days").select("id").eq("advisor_id", ORG_A_MANAGER_ID).eq("day", "2099-12-12").execute().data == []
+
+
+def test_setup_field_days_same_org_works_and_foreign_ids_are_not_deleted(org_b_client, admin_db):
+    try:
+        resp = org_b_client.post("/rounds/field-days", json={"advisor_id": ORG_B_MANAGER_ID, "days": ["2099-12-12"]})
+        assert resp.status_code == 200, resp.text
+        own = admin_db.table("advisor_field_days").select("id").eq("advisor_id", ORG_B_MANAGER_ID).eq("day", "2099-12-12").execute().data
+        assert own
+        foreign = admin_db.table("advisor_field_days").insert({
+            "org_id": str(uuid.uuid4()), "advisor_id": ORG_B_OWNER_ID, "day": "2099-12-13",
+        }).execute().data[0]
+        assert org_b_client.delete(f"/rounds/field-days/{foreign['id']}").status_code == 200
+        assert admin_db.table("advisor_field_days").select("id").eq("id", foreign["id"]).execute().data  # still there
+        assert org_b_client.delete(f"/rounds/field-days/{own[0]['id']}").status_code == 200
+        assert not admin_db.table("advisor_field_days").select("id").eq("id", own[0]["id"]).execute().data
+    finally:
+        admin_db.table("advisor_field_days").delete().in_("day", ["2099-12-12", "2099-12-13"]).in_("advisor_id", [ORG_B_MANAGER_ID, ORG_B_OWNER_ID]).execute()
+
+
+def test_field_days_preview_never_reads_another_orgs_school(org_b_client):
+    resp = org_b_client.post("/rounds/field-days-preview", json={
+        "school_ids": [ORG_A_SCHOOL_ID], "requirement": {"meeting_service_type": "gefen"},
+        "start_date": "2026-12-01", "end_date": "2026-12-31",
+        "meetings": {ORG_A_SCHOOL_ID: {"gefen": {"months": {"12": 1}, "physical": ["12"]}}},
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["months"] == [] and resp.json()["advisors"] == {}
+
+
+def test_field_days_preview_own_org_school_works(org_b_client):
+    resp = org_b_client.post("/rounds/field-days-preview", json={
+        "school_ids": [ORG_B_SCHOOL_ID], "requirement": {"meeting_service_type": "gefen"},
+        "start_date": "2026-12-01", "end_date": "2026-12-31",
+        "meetings": {ORG_B_SCHOOL_ID: {"gefen": {"months": {"12": 1}, "physical": ["12"]}}},
+    })
+    assert resp.status_code == 200, resp.text
+
+
+def test_field_days_suggest_never_reads_another_orgs_school(org_b_client):
+    resp = org_b_client.post("/rounds/field-days-suggest", json={
+        "school_ids": [ORG_A_SCHOOL_ID], "requirement": {"meeting_service_type": "gefen"}, "month": "12",
+        "start_date": "2026-12-01", "end_date": "2026-12-31",
+        "meetings": {ORG_A_SCHOOL_ID: {"gefen": {"months": {"12": 1}, "physical": ["12"]}}},
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"days": []}
+
+
+def test_field_days_suggest_own_org_school_works(org_b_client):
+    resp = org_b_client.post("/rounds/field-days-suggest", json={
+        "school_ids": [ORG_B_SCHOOL_ID], "requirement": {"meeting_service_type": "gefen"}, "month": "12",
+        "start_date": "2026-12-01", "end_date": "2026-12-31",
+        "meetings": {ORG_B_SCHOOL_ID: {"gefen": {"months": {"12": 1}, "physical": ["12"]}}},
+    })
+    assert resp.status_code == 200, resp.text

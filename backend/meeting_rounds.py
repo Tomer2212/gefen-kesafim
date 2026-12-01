@@ -142,6 +142,105 @@ def _advisor_ids_for(school: dict, types: list[str]) -> list[str]:
     return out
 
 
+def marks_per_meeting(rnd: dict, school_id: str) -> bool:
+    """The round marks this school's meetings as physical / remote one by one (school_plan[sid][part]
+    ["physical"], rounds set up by month). Older rounds mark whole schools (physical_school_ids)."""
+    entry = (rnd.get("school_plan") or {}).get(school_id) or {}
+    return any(isinstance(e, dict) and isinstance(e.get("physical"), list) for e in entry.values())
+
+
+def physical_parts(rnd: dict, school_id: str) -> set[str] | None:
+    """The parts with at least one in-person meeting in the round, or None for a round that marks
+    whole schools."""
+    if not marks_per_meeting(rnd, school_id):
+        return None
+    entry = (rnd.get("school_plan") or {}).get(school_id) or {}
+    return {p for p, e in entry.items() if isinstance(e, dict) and e.get("physical")}
+
+
+def marked_physical(rnd: dict, school_id: str, parts: list[str], month: str | None) -> bool:
+    """Whether the round holds this meeting in person: the month marked 🏫 for one of its parts (a
+    combined גפן+שוטף meeting — either part; a whole-round request, month None — never), or, in a
+    round that marks whole schools, the school being physical. Who of its advisors actually goes
+    is decided after (visiting_advisors)."""
+    if not marks_per_meeting(rnd, school_id):
+        return school_id in set(rnd.get("physical_school_ids") or [])
+    if month is None:
+        return False
+    entry = (rnd.get("school_plan") or {}).get(school_id) or {}
+    return any(month in ((entry.get(p) or {}).get("physical") or []) for p in parts)
+
+
+def assigned_field_days(rnd: dict, school_id: str, parts: list[str], month: str | None) -> list[str] | None:
+    """The field days an in-person meeting may be booked on, as assigned in the round's "ימי שטח"
+    board (school_plan[sid][part].field_days[month]; a combined meeting — any of its parts'), or
+    None when the round doesn't assign days (any field day of its advisors, as before)."""
+    entry = (rnd.get("school_plan") or {}).get(school_id) or {}
+    lists = [((entry.get(p) or {}).get("field_days")) for p in parts]
+    if not any(isinstance(x, dict) for x in lists) or month is None:
+        return None
+    return sorted({d for x in lists if isinstance(x, dict) for d in (x.get(month) or [])})
+
+
+def _hhmm(value) -> int | None:
+    if not isinstance(value, str) or len(value) != 5 or value[2] != ":" or not (value[:2] + value[3:]).isdigit():
+        return None
+    h, m = int(value[:2]), int(value[3:])
+    return h * 60 + m if h < 24 and m < 60 else None
+
+
+def clean_field_day_hours(hours, days_by_month: dict[str, list[str]], limit: dict | None = None) -> dict:
+    """{"MM": {"YYYY-MM-DD": ["HH:MM", "HH:MM"]}} kept only for the given days, with a valid
+    start before its end; cut to `limit` (the row's hours, same shape) where it has that day."""
+    out: dict = {}
+    if not isinstance(hours, dict):
+        return out
+    for month, days in days_by_month.items():
+        given = hours.get(month)
+        if not isinstance(given, dict):
+            continue
+        for day in days:
+            pair = given.get(day)
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            lo, hi = _hhmm(pair[0]), _hhmm(pair[1])
+            bound = ((limit or {}).get(month) or {}).get(day)
+            if bound and lo is not None and hi is not None:
+                b_lo, b_hi = _hhmm(bound[0]), _hhmm(bound[1])
+                if b_lo is not None and b_hi is not None:
+                    lo, hi = max(lo, b_lo), min(hi, b_hi)
+            if lo is None or hi is None or lo >= hi:
+                continue
+            out.setdefault(month, {})[day] = [f"{lo // 60:02d}:{lo % 60:02d}", f"{hi // 60:02d}:{hi % 60:02d}"]
+    return out
+
+
+def assigned_field_day_hours(rnd: dict, school_id: str, parts: list[str], month: str | None) -> dict[str, list[str]]:
+    """The hours an in-person meeting may be booked in on each of its assigned field days
+    ({"YYYY-MM-DD": ["HH:MM", "HH:MM"]}): the school's own hours (field_day_hours), else its row's
+    on the "ימי שטח" board (field_day_offer_hours); a day with neither = the whole working day."""
+    entry = (rnd.get("school_plan") or {}).get(school_id) or {}
+    out: dict[str, list[str]] = {}
+    if month is None:
+        return out
+    for field in ("field_day_offer_hours", "field_day_hours"):  # the school's own wins
+        for p in parts:
+            given = ((entry.get(p) or {}).get(field) or {})
+            if isinstance(given, dict) and isinstance(given.get(month), dict):
+                out.update(given[month])
+    days = set(assigned_field_days(rnd, school_id, parts, month) or [])
+    return {d: h for d, h in out.items() if d in days}
+
+
+def derived_physical_school_ids(school_plan: dict | None) -> list[str] | None:
+    """A round marking each meeting: its in-person schools (any marked meeting), kept in
+    physical_school_ids so every reader of it works as before. None when nothing is marked per meeting."""
+    plan = school_plan or {}
+    if not any(isinstance(e, dict) and isinstance(e.get("physical"), list) for parts in plan.values() for e in parts.values()):
+        return None
+    return [sid for sid, parts in plan.items() if any(isinstance(e, dict) and e.get("physical") for e in parts.values())]
+
+
 def visiting_advisors(advisor_ids: list[str], exempt: set[str] | None, visitors: list[str] | None) -> list[str]:
     """The advisors of a physical meeting who actually go to the school: not exempted from field
     days in the round, and — when the round recorded who visits this school (a גפן+שוטף school
@@ -364,6 +463,7 @@ def school_status(
     msg: dict | None, token: dict | None, note: dict | None, now_iso: str, advisor_choices: dict | None = None,
     plan: dict | None = None, physical: bool = False, visitors: list[str] | None = None,
     exempt: set[str] | None = None, needed: set | None = None, asked: set | None = None,
+    marked_parts: set[str] | None = None,
 ) -> dict:
     """One school's row in the round: what it needs, what it has, and where its request stands.
     advisor_choices = the round's remembered "which of several card advisors" answers for this
@@ -412,7 +512,9 @@ def school_status(
             "type": c["meeting_service_type"], "advisor_ids": part_ids,
             "required": part_required, "booked": part_booked,
             # Held in person only when one of its advisors visits (no advisor yet → as marked).
-            "physical": physical and (not part_ids or bool(visiting_advisors(part_ids, exempt, visitors))),
+            # marked_parts (a round marking each meeting): only a part with an in-person month.
+            "physical": physical and (marked_parts is None or bool(set(task_logic.meeting_parts(c["meeting_service_type"])) & marked_parts))
+                        and (not part_ids or bool(visiting_advisors(part_ids, exempt, visitors))),
         })
     if not expanded:
         # No service type yet (or self-scheduled) → every advisor on its card, so it still shows
@@ -570,6 +672,7 @@ def compute_round(db, rnd: dict, prefetched: tuple | None = None) -> dict:
             (rnd.get("advisor_choices") or {}).get(s["id"]), plan,
             s["id"] in physical, visitors.get(s["id"]), exempt, *_needed_and_asked(
                 rnd, s, school_meetings, year_map.get(s["id"]), token_ids, msg, tokens, tasks_by_id, now_iso),
+            marked_parts=physical_parts(rnd, s["id"]),
         )
         row["physical"] = s["id"] in physical
         rows.append(row)
@@ -687,24 +790,25 @@ def with_round_plan(rnd: dict | None, cond: dict, school: dict, school_meetings:
 
 
 def plan_request_windows(rnd: dict, cond: dict, school: dict, school_meetings: list[dict],
-                         year_row: dict | None, today: date) -> list[tuple[date, date]]:
-    """The dates of each request still to send to the school for one plain meeting condition.
-    A combined גפן+שוטף meeting follows whichever part needs more."""
+                         year_row: dict | None, today: date, tagged: bool = False) -> list[tuple]:
+    """The dates of each request still to send to the school for one plain meeting condition
+    (tagged: with each one's month too, None = whole round). A combined גפן+שוטף meeting follows
+    whichever part needs more."""
     entry = (rnd.get("school_plan") or {}).get(school["id"]) or {}
     start, end = date.fromisoformat(rnd["start_date"]), date.fromisoformat(rnd["end_date"])
     in_round = [m["meeting_date"] for m in task_logic._matching_meetings(cond, school_meetings, None)
                 if rnd["start_date"] <= (m.get("meeting_date") or "")[:10] <= rnd["end_date"]]
-    best: list[tuple[date, date]] = []
+    best: list[tuple] = []
     for part in meeting_plan.MEETING_TYPE_PARTS.get(cond.get("meeting_service_type"), []):
         e = entry.get(part)
         if not isinstance(e, dict):
             continue
-        windows = meeting_plan.request_windows(
+        windows = meeting_plan.request_windows_tagged(
             (year_row or {}).get("meeting_plan"), e, part, rnd["academic_year"], start, end, in_round, today,
         )
         if len(windows) > len(best):
             best = windows
-    return best
+    return best if tagged else [(a, b) for a, b, _m in best]
 
 
 def remaining_need(db, rnd: dict, school_id: str, service_type: str) -> tuple[int, dict | None]:

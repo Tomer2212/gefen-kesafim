@@ -1,4 +1,4 @@
-import { ACCOUNT_TYPE_OPTIONS, MAX_ACCOUNTS, normalizeCovers, validateCoversList } from "../constants/gefenAccounts";
+import { ACCOUNT_TYPE_OPTIONS, MAX_ACCOUNTS, coversLabel, isMixedElyona, normalizeCovers, validateCoversList } from "../constants/gefenAccounts";
 
 // "חשבונות במערכת גפן" — 0-3 accounts, each with the grade layers it covers. Shared by the
 // school card (SchoolPage), the admin school modal (AdminPage) and AddSchoolPage. `value` is a
@@ -22,6 +22,10 @@ export function GefenAccountsEditor({ value, onChange, idPrefix = "gefen-account
             value={normalizeCovers(row.covers).join("+")}
             onChange={e => setRow(idx, e.target.value ? e.target.value.split("+") : [])}>
             <option value="">בחר מה החשבון כולל</option>
+            {/* A combined account saved before it was retired: shown, never offered. */}
+            {isMixedElyona(row.covers) && (
+              <option value={normalizeCovers(row.covers).join("+")} disabled>{coversLabel(row.covers)} (לא ניתן עוד)</option>
+            )}
             {ACCOUNT_TYPE_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
           <button type="button"

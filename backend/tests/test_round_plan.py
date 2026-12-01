@@ -406,3 +406,161 @@ def test_months_clip_to_a_round_that_starts_mid_month():
     s, e = D("2026-12-10"), D("2027-01-31")
     entry = {"planned_before": 0, "planned_in": 1, "offer": False, "manual": True, "source": "|", "months": {"12": 1}, "carried": 0}
     assert meeting_plan.request_windows(None, entry, "gefen", YEAR, s, e, [], s) == [(s, D("2026-12-31"))]
+
+
+# --- In person per meeting (🏫 per month in the setup table) --------------------------------------
+
+def _per_meeting_round(physical_by_part, months_by_part, carried=0, offer=False):
+    plan = {}
+    for part, months in months_by_part.items():
+        plan[part] = {"planned_before": 0, "planned_in": sum(months.values()), "months": months, "offer": offer,
+                      "manual": True, "source": "|", "carried": carried, "physical": physical_by_part.get(part, [])}
+    return make_round({"s1": plan})
+
+
+def test_windows_keep_their_month_also_when_moved_to_the_rest_of_the_round():
+    entry = {"planned_before": 0, "planned_in": 2, "offer": True, "manual": True, "source": "|", "months": {"12": 1, "01": 1}, "carried": 1}
+    tagged = meeting_plan.request_windows_tagged(None, entry, "gefen", YEAR, D(START), D(END), [], D("2027-01-05"))
+    assert [(a.isoformat(), b.isoformat(), m) for a, b, m in tagged] == [
+        ("2027-01-05", "2027-01-31", "01"), ("2027-01-05", "2027-02-28", "12"), ("2027-01-05", "2027-02-28", None)]
+
+
+def test_marked_physical_rule():
+    rnd = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1, "01": 1}, "current": {"12": 1}})
+    assert meeting_rounds.marks_per_meeting(rnd, "s1")
+    assert meeting_rounds.marked_physical(rnd, "s1", ["gefen"], "12")
+    assert not meeting_rounds.marked_physical(rnd, "s1", ["gefen"], "01")
+    assert not meeting_rounds.marked_physical(rnd, "s1", ["current"], "12")
+    assert meeting_rounds.marked_physical(rnd, "s1", ["gefen", "current"], "12")  # combined: either part
+    assert not meeting_rounds.marked_physical(rnd, "s1", ["gefen"], None)  # a whole-round request
+    assert meeting_rounds.physical_parts(rnd, "s1") == {"gefen"}
+    assert meeting_rounds.derived_physical_school_ids(rnd["school_plan"]) == ["s1"]
+    # A round that marks whole schools is unchanged.
+    old = {**make_round({"s1": snapshot({"gefen": {"12": 1}}, ["gefen"])}), "physical_school_ids": ["s1"]}
+    assert not meeting_rounds.marks_per_meeting(old, "s1")
+    assert meeting_rounds.marked_physical(old, "s1", ["gefen"], "01")
+    assert meeting_rounds.derived_physical_school_ids(old["school_plan"]) is None
+    assert meeting_rounds.physical_parts(old, "s1") is None
+
+
+def test_one_task_sends_a_physical_december_and_a_remote_january():
+    from routers.tasks_router import _build_meeting_ranges, _round_plan_requests
+    sch = {**school(), "principal_name": "מנהלת", "principal_email": "p@example.com", "principal_phone": "050"}
+    rnd = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1, "01": 1}})
+    cond = {"type": "meeting", "meeting_service_type": "gefen", "round_plan": True, "meeting_type": "remote",
+            "participant_roles": ["principal"], "advisor_mode": "default", "duration_mode": "manual", "duration_minutes": 60,
+            "date_segments": [{"date_from": START, "date_to": END}]}
+    reqs = _round_plan_requests(rnd, [cond], sch, [], {"service_type": "gefen"}, D(START))
+    assert [(r["round_month"], r["meeting_type"], r["use_field_days"]) for r in reqs] == [("12", "physical", True), ("01", "remote", False)]
+    ranges = _build_meeting_ranges(sch, reqs, {"gefen": ["g"]}, {}, None, {"g": ["2026-12-14"]}, set(), None, None)
+    assert [(r["meeting_type"], r["round_month"]) for r in ranges] == [("physical", "12"), ("remote", "01")]
+    assert ranges[0]["segments"][0]["start_date"] == "2026-12-14"
+
+
+def test_round_law_follows_each_meetings_mark():
+    import round_requests
+    before = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1, "01": 1}})
+    after = _per_meeting_round({"gefen": ["01"]}, {"gefen": {"12": 1, "01": 1}})
+    dec = {"service_type": "gefen", "round_month": "12"}
+    jan = {"service_type": "gefen", "round_month": "01"}
+    assert round_requests.expected_location(before, "s1", ["g"], dec) == "physical"
+    assert round_requests.expected_location(after, "s1", ["g"], dec) == "remote"
+    assert round_requests.expected_location(after, "s1", ["g"], jan) == "physical"
+
+
+def test_round_status_marks_only_the_part_with_an_in_person_month():
+    sch = {**school(), "advisor_gefen": ["g"], "advisor_current": ["c"]}
+    rnd = {**_per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1}, "current": {"12": 1}}), "physical_school_ids": ["s1"]}
+    rnd["requirement"] = {"meeting_service_type": "by_service", "gefen_current_split": "separate", "count_per_school": 1}
+    cond = meeting_rounds.round_condition(rnd)
+    year_row = {"service_type": "gefen_current"}
+    plan = meeting_rounds.plan_detail(rnd, cond, sch, [], year_row)
+    row = meeting_rounds.school_status(cond, sch, [], year_row, set(), None, None, None, NOW, None, plan,
+                                       True, None, set(), marked_parts=meeting_rounds.physical_parts(rnd, "s1"))
+    assert {p["type"]: p["physical"] for p in row["parts"]} == {"gefen": True, "current": False}
+
+
+def test_a_meeting_is_offered_only_its_assigned_field_days():
+    from routers.tasks_router import _build_meeting_ranges, _round_plan_requests
+    sch = {**school(), "principal_name": "מנהלת", "principal_email": "p@example.com", "principal_phone": "050"}
+    rnd = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1}})
+    rnd["school_plan"]["s1"]["gefen"]["field_days"] = {"12": ["2026-12-14"]}
+    cond = {"type": "meeting", "meeting_service_type": "gefen", "round_plan": True, "meeting_type": "remote",
+            "participant_roles": ["principal"], "advisor_mode": "default", "duration_mode": "manual", "duration_minutes": 60,
+            "date_segments": [{"date_from": START, "date_to": END}]}
+    reqs = _round_plan_requests(rnd, [cond], sch, [], {"service_type": "gefen"}, D(START))
+    assert reqs[0]["field_day_dates"] == ["2026-12-14"]
+    ranges = _build_meeting_ranges(sch, reqs, {"gefen": ["g"]}, {}, None, {"g": ["2026-12-07", "2026-12-14", "2027-01-11"]}, set(), None, None)
+    assert [s["start_date"] for s in ranges[0]["segments"]] == ["2026-12-14"]
+    # The assigned day isn't a field day (anymore): nothing is offered — never another day of the round.
+    assert not _build_meeting_ranges(sch, reqs, {"gefen": ["g"]}, {}, None, {"g": ["2026-12-07", "2027-01-11"]}, set(), None, None)
+
+
+def test_changing_the_assigned_days_drops_the_request():
+    import round_requests
+    before = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1}})
+    before["school_plan"]["s1"]["gefen"]["field_days"] = {"12": ["2026-12-14"]}
+    after = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1}})
+    after["school_plan"]["s1"]["gefen"]["field_days"] = {"12": ["2026-12-21"]}
+    before["school_ids"] = after["school_ids"] = ["s1"]
+    rng = {"key": "a", "service_type": "gefen", "meeting_type": "physical", "round_month": "12", "advisor_ids": ["g"],
+           "round_plan_request": True, "start_date": "2026-12-14", "end_date": "2026-12-14", "label": "a"}
+    data = {"tasks": [{"id": "t", "status": "active", "success_criteria": {}}],
+            "links": [{"id": "k", "task_id": "t", "school_id": "s1", "date_ranges": [rng], "booked_ranges": []}],
+            "schools": {"s1": school()}, "meetings": {"s1": []}, "year": {"s1": {"service_type": "gefen"}},
+            "requests": {}, "tokens": {}, "token_ids": {"k"}, "now": "2026-11-01T00:00:00+00:00", "round": before}
+    whys = [x["why"] for c in round_requests.stale_requests(before, after, data) for x in c["ranges"]]
+    assert "days" in whys
+    assert not round_requests.stale_requests(before, before, data)
+
+
+def test_field_day_hours_are_cleaned_and_cut_to_the_row():
+    days = {"12": ["2026-12-14", "2026-12-21"]}
+    row = {"12": {"2026-12-14": ["08:00", "12:00"]}}
+    assert meeting_rounds.clean_field_day_hours(row, days) == row
+    own = {"12": {"2026-12-14": ["07:00", "10:00"], "2026-12-21": ["13:00", "12:00"], "2026-12-28": ["08:00", "09:00"]}}
+    # Cut to the row's hours; a start after its end and a day not in the list are dropped.
+    assert meeting_rounds.clean_field_day_hours(own, days, row) == {"12": {"2026-12-14": ["08:00", "10:00"]}}
+    assert meeting_rounds.clean_field_day_hours({"12": {"2026-12-14": ["8:00", "x"]}}, days) == {}
+
+
+def test_a_field_day_with_hours_is_offered_only_in_them():
+    from routers.tasks_router import _build_meeting_ranges, _round_plan_requests
+    sch = {**school(), "principal_name": "מנהלת", "principal_email": "p@example.com", "principal_phone": "050"}
+    rnd = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1}})
+    entry = rnd["school_plan"]["s1"]["gefen"]
+    entry["field_days"] = {"12": ["2026-12-14", "2026-12-21"]}
+    entry["field_day_offer_hours"] = {"12": {"2026-12-14": ["08:00", "12:00"], "2026-12-21": ["12:00", "16:00"], "2026-12-28": ["08:00", "09:00"]}}
+    entry["field_day_hours"] = {"12": {"2026-12-14": ["09:00", "11:00"]}}  # the school's own wins
+    assert meeting_rounds.assigned_field_day_hours(rnd, "s1", ["gefen"], "12") == {
+        "2026-12-14": ["09:00", "11:00"], "2026-12-21": ["12:00", "16:00"]}
+    cond = {"type": "meeting", "meeting_service_type": "gefen", "round_plan": True, "meeting_type": "remote",
+            "participant_roles": ["principal"], "advisor_mode": "default", "duration_mode": "manual", "duration_minutes": 60,
+            "date_segments": [{"date_from": START, "date_to": END}]}
+    reqs = _round_plan_requests(rnd, [cond], sch, [], {"service_type": "gefen"}, D(START))
+    ranges = _build_meeting_ranges(sch, reqs, {"gefen": ["g"]}, {}, None, {"g": ["2026-12-14", "2026-12-21"]}, set(), None, None)
+    assert [(s["start_date"], s.get("start_time"), s.get("end_time")) for s in ranges[0]["segments"]] == [
+        ("2026-12-14", "09:00", "11:00"), ("2026-12-21", "12:00", "16:00")]
+    from routers.meeting_booking_router import _day_hours
+    assert _day_hours(ranges[0], "2026-12-14") == (540, 660)
+    assert _day_hours(ranges[0], "2026-12-21") == (720, 960)
+    # A link without hours (any older one): the whole working day.
+    assert _day_hours({"segments": [{"start_date": "2026-12-14", "end_date": "2026-12-14"}]}, "2026-12-14") is None
+
+
+def test_changing_a_days_hours_drops_the_request():
+    import round_requests
+    before = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1}})
+    after = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1}})
+    for rnd, hours in ((before, ["08:00", "12:00"]), (after, ["12:00", "16:00"])):
+        rnd["school_plan"]["s1"]["gefen"]["field_days"] = {"12": ["2026-12-14"]}
+        rnd["school_plan"]["s1"]["gefen"]["field_day_offer_hours"] = {"12": {"2026-12-14": hours}}
+        rnd["school_ids"] = ["s1"]
+    rng = {"key": "a", "service_type": "gefen", "meeting_type": "physical", "round_month": "12", "advisor_ids": ["g"],
+           "round_plan_request": True, "start_date": "2026-12-14", "end_date": "2026-12-14", "label": "a"}
+    data = {"tasks": [{"id": "t", "status": "active", "success_criteria": {}}],
+            "links": [{"id": "k", "task_id": "t", "school_id": "s1", "date_ranges": [rng], "booked_ranges": []}],
+            "schools": {"s1": school()}, "meetings": {"s1": []}, "year": {"s1": {"service_type": "gefen"}},
+            "requests": {}, "tokens": {}, "token_ids": {"k"}, "now": "2026-11-01T00:00:00+00:00", "round": before}
+    whys = [x["why"] for c in round_requests.stale_requests(before, after, data) for x in c["ranges"]]
+    assert "days" in whys

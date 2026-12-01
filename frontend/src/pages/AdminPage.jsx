@@ -4620,7 +4620,8 @@ export default function AdminPage() {
 
         <div className={`mx-auto px-6 pb-10 ${
           activeTab === "users" ? "max-w-[95rem]" :
-          ["schools", "meetings", "calls", "performance", "collection", "tasks", "attendance"].includes(activeTab) ? "max-w-[100rem]" : "max-w-4xl"
+          activeTab === "meetings" ? "max-w-none" :
+          ["schools", "calls", "performance", "collection", "tasks", "attendance"].includes(activeTab) ? "max-w-[100rem]" : "max-w-4xl"
         }`}>
           {/* Schools Tab */}
           {activeTab === "schools" && (

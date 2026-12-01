@@ -105,3 +105,11 @@ export function daysSince(iso) {
   if (!iso) return null;
   return Math.floor((Date.now() - new Date(iso).getTime()) / 86400000);
 }
+
+// A round by the work plan that marks each meeting as in person / remote (🏫 per month,
+// school_plan[sid][part].physical): one task sends each meeting where the round says, so there is
+// no separate physical task and no "physical / remote mismatch" (meeting_rounds.marked_physical).
+export function marksPerMeeting(round) {
+  return round?.plan_mode === "plan" && Object.values(round.school_plan || {})
+    .some(parts => Object.values(parts || {}).some(e => Array.isArray(e?.physical)));
+}

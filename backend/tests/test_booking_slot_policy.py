@@ -16,7 +16,7 @@ from routers import meeting_booking_router as mbr  # noqa: E402
 from routers import schools_router  # noqa: E402
 from tests.fake_supabase import FakeDb  # noqa: E402
 
-DAY = "2026-12-01"  # a Tuesday
+DAY = "2099-12-01"  # a Tuesday
 
 
 def token(**range_extra):
@@ -99,7 +99,7 @@ def test_booking_a_time_the_rule_forbids_is_rejected(booking, db):
 
 @pytest.mark.parametrize("body", [
     {"meeting_date": DAY, "start_time": "13:00", "end_time": "14:30"},          # wrong length
-    {"meeting_date": "2026-12-02", "start_time": "13:00", "end_time": "14:00"},  # outside the range's dates
+    {"meeting_date": "2099-12-02", "start_time": "13:00", "end_time": "14:00"},  # outside the range's dates
     {"meeting_date": "garbage", "start_time": "13:00", "end_time": "14:00"},
 ])
 def test_booking_outside_what_was_offered_is_rejected(booking, db, body):
@@ -126,7 +126,7 @@ def _clock(monkeypatch, iso):
 
 def test_past_days_are_never_offered(booking, monkeypatch):
     booking({}, min_free_window_minutes=0, start_grid_minutes=60)
-    _clock(monkeypatch, "2026-12-02T07:00:00")
+    _clock(monkeypatch, "2099-12-02T07:00:00")
     assert mbr.get_booking_freebusy("tok", range_key="r1")["days"] == []
     booking({})  # an older link too
     assert mbr.get_booking_freebusy("tok", range_key="r1")["days"] == []
@@ -151,7 +151,7 @@ def test_booking_a_time_already_gone_is_rejected(booking, monkeypatch, db):
 
 @pytest.mark.parametrize("body", [
     {"meeting_date": DAY, "start_time": "13:00", "end_time": "15:00"},          # not the request's length
-    {"meeting_date": "2026-12-05", "start_time": "13:00", "end_time": "14:00"},  # a Saturday, outside the range
+    {"meeting_date": "2099-12-05", "start_time": "13:00", "end_time": "14:00"},  # a Saturday, outside the range
     {"meeting_date": DAY, "start_time": "22:00", "end_time": "23:00"},          # outside working hours
 ])
 def test_older_links_also_reject_times_never_offered(booking, db, body):
@@ -166,3 +166,24 @@ def test_older_links_accept_a_narrowed_off_grid_time(booking, db):
     # "אפשרויות נוספות" on an older link may start at e.g. 14:15 — still a valid booking.
     tok = booking({})
     assert mbr._book_range_slot(db, tok, "r1", {"meeting_date": DAY, "start_time": "14:15", "end_time": "15:15"})["ok"]
+
+
+# --- hours a round's "ימי שטח" board gave a field day ---
+HOURS_SEG = [{"start_date": DAY, "end_date": DAY, "start_time": "12:00", "end_time": "15:00"}]
+
+
+@pytest.mark.parametrize("policy", [{}, {"min_free_window_minutes": 120, "start_grid_minutes": 60}])
+def test_a_day_with_hours_is_offered_only_inside_them(booking, policy):
+    booking({}, segments=HOURS_SEG, **policy)
+    res = mbr.get_booking_freebusy("tok", range_key="r1")
+    assert res["days"][0]["slots"][0]["start_time"] == "12:00"
+    assert all("12:00" <= s["start_time"] and s["end_time"] <= "15:00" for s in res["days"][0]["slots"])
+
+
+@pytest.mark.parametrize("policy", [{}, {"min_free_window_minutes": 120, "start_grid_minutes": 60}])
+def test_booking_outside_the_days_hours_is_rejected(booking, db, policy):
+    tok = booking({}, segments=HOURS_SEG, **policy)
+    with pytest.raises(HTTPException) as exc:
+        mbr._book_range_slot(db, tok, "r1", {"meeting_date": DAY, "start_time": "09:00", "end_time": "10:00"})
+    assert exc.value.status_code == 409
+    assert mbr._book_range_slot(db, tok, "r1", {"meeting_date": DAY, "start_time": "12:00", "end_time": "13:00"})["ok"]

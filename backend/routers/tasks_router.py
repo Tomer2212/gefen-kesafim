@@ -1347,9 +1347,23 @@ def _round_plan_requests(rnd: dict, conditions: list[dict], school: dict, school
             # it by month too would ask for twice as many.
             out.append(c)
             continue
-        windows = meeting_rounds.plan_request_windows(rnd, c, school, school_meetings, year_row, today)
-        for a, b in windows:
-            out.append({**c, "date_segments": [{"date_from": a.isoformat(), "date_to": b.isoformat()}],
+        windows = meeting_rounds.plan_request_windows(rnd, c, school, school_meetings, year_row, today, tagged=True)
+        per_meeting = meeting_rounds.marks_per_meeting(rnd, school["id"])
+        parts = task_logic.meeting_parts(c.get("meeting_service_type"))
+        for a, b, month in windows:
+            where = {}
+            if per_meeting:
+                # The round marks each meeting: in person only in a month marked 🏫 (offered on the
+                # advisor's field days), remote otherwise — whatever the task said.
+                physical = meeting_rounds.marked_physical(rnd, school["id"], parts, month)
+                where = {"use_field_days": physical, "meeting_type": "physical" if physical else "remote"}
+                assigned = meeting_rounds.assigned_field_days(rnd, school["id"], parts, month) if physical else None
+                if assigned is not None:
+                    where["field_day_dates"] = assigned  # booked only on these days (none → no request)
+                    hours = meeting_rounds.assigned_field_day_hours(rnd, school["id"], parts, month)
+                    if hours:
+                        where["field_day_hours"] = hours  # and only inside these hours on a day that has them
+            out.append({**c, **where, "round_month": month, "date_segments": [{"date_from": a.isoformat(), "date_to": b.isoformat()}],
                         "round_plan_request": True, "round_id": rnd["id"], "label_suffix": _window_label(a, b),
                         # A physical request whose month has none of the advisor's field days falls
                         # back to the rest of the round (_build_meeting_ranges) instead of vanishing.
@@ -3135,8 +3149,17 @@ def _build_meeting_ranges(
                 if not _visiting_advisors(advisor_ids, field_exempt, field_visitors):
                     held_remotely = True
                 else:
-                    range_segments = _field_day_segments([(s["start_date"], s["end_date"]) for s in segments], advisor_ids, field_days or {}, field_exempt, field_visitors)
-                    rest = c.get("round_rest")
+                    windows = [(s["start_date"], s["end_date"]) for s in segments]
+                    if c.get("field_day_dates") is not None:
+                        # The round assigned this meeting its own field days ("ימי שטח" board): only those.
+                        windows = [(d, d) for d in c["field_day_dates"] if any(lo <= d <= hi for lo, hi in windows)]
+                    range_segments = _field_day_segments(windows, advisor_ids, field_days or {}, field_exempt, field_visitors) if windows else []
+                    for seg in range_segments:
+                        # The hours the round gave this day (one-day segments) — meeting_booking_router._day_hours.
+                        hours = (c.get("field_day_hours") or {}).get(seg["start_date"]) if seg["start_date"] == seg["end_date"] else None
+                        if hours:
+                            seg["start_time"], seg["end_time"] = hours[0], hours[1]
+                    rest = None if c.get("field_day_dates") is not None else c.get("round_rest")
                     if not range_segments and rest:
                         range_segments = _field_day_segments([(rest["date_from"], rest["date_to"])], advisor_ids, field_days or {}, field_exempt, field_visitors)
                         if range_segments:
@@ -3201,6 +3224,7 @@ def _build_meeting_ranges(
                 # the round is met, however its meetings were booked (meeting_booking_router).
                 range_row["round_plan_request"] = True
                 range_row["round_id"] = c.get("round_id")
+                range_row["round_month"] = c.get("round_month")  # decides physical / remote (round_requests)
             if service_type == "gefen_current" and override.get("coordinator_type"):
                 # Which coordinator gets a combined meeting when גפן and שוטף have different
                 # ones — see _resolve_range_coordinator.
@@ -3422,7 +3446,8 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
         for school_id, by_type in advisor_map.items():
             by_type["takuma"] = by_type.get("gefen", [])
     field_days = None
-    if needs_booking_link and any(c.get("use_field_days") for c in meeting_conditions):
+    # A round may mark single meetings as in person, whatever the task's own conditions say.
+    if needs_booking_link and (task.get("round_id") or any(c.get("use_field_days") for c in meeting_conditions)):
         candidate_ids = {aid for by_type in advisor_map.values() for ids in by_type.values() for aid in ids}
         candidate_ids |= {aid for c in meeting_conditions for aid in (c.get("advisor_ids") or [])}
         candidate_ids |= {aid for o in meeting_overrides.values() for k, t in (o or {}).items() if k != "advisor_choices" for aid in ((t or {}).get("advisor_ids") or [])}
@@ -3516,7 +3541,7 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
             if ranges_data and round_ctx and ((task.get("round_exceptions") or {}).get(school["id"]) or {}).get("follow_location"):
                 # The round moved this school's meeting to in person / remote after it was asked here.
                 ranges_data = [r for r in ranges_data if r["meeting_type"] == round_requests.expected_location(
-                    round_ctx["round"], school["id"], r.get("advisor_ids"))]
+                    round_ctx["round"], school["id"], r.get("advisor_ids"), r)]
                 if not ranges_data:
                     continue
             ranges_data = ranges_data or None

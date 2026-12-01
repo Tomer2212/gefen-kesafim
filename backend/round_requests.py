@@ -38,7 +38,7 @@ ROUND_SETTINGS = {
     "manual_add_ids": "school_ids → conflict 'school'",
     "excluded_school_ids": "live (is_out_of_round) + conflict 'school'",
     "advisor_exclusions": "needed_keys + conflict 'parts'",
-    "school_plan": "needed_keys + conflict 'requests'",
+    "school_plan": "needed_keys + conflict 'requests' (incl. location / field days per meeting)",
     "meeting_rules": "needed_keys (counting) + conflict 'requests'",
     "physical_school_ids": "conflict 'requests' (location)", "physical_visitors": "conflict 'requests' (location)",
     "field_exempt_advisor_ids": "conflict 'requests' (location)",
@@ -67,9 +67,14 @@ def range_keys(range_row: dict, school: dict) -> set:
     return {(p, d) for p in task_logic.meeting_parts(range_row.get("service_type")) for d in divisions}
 
 
-def expected_location(rnd: dict, school_id: str, advisor_ids: list[str]) -> str:
-    """Where the round holds this school's meeting with these advisors."""
-    if school_id not in set(rnd.get("physical_school_ids") or []):
+def expected_location(rnd: dict, school_id: str, advisor_ids: list[str], range_row: dict | None = None) -> str:
+    """Where the round holds this school's meeting with these advisors. In a round that marks each
+    meeting, the request's own part and month (range_row service_type / round_month) decide."""
+    if meeting_rounds.marks_per_meeting(rnd, school_id):
+        parts = task_logic.meeting_parts((range_row or {}).get("service_type"))
+        if not meeting_rounds.marked_physical(rnd, school_id, parts, (range_row or {}).get("round_month")):
+            return "remote"
+    elif school_id not in set(rnd.get("physical_school_ids") or []):
         return "remote"
     visiting = meeting_rounds.visiting_advisors(
         advisor_ids or [], set(rnd.get("field_exempt_advisor_ids") or []), (rnd.get("physical_visitors") or {}).get(school_id))
@@ -155,8 +160,19 @@ def stale_requests(before: dict, after: dict, data: dict) -> list[dict]:
                     and r["stage_scope"] not in task_logic.range_split_scopes(school, scope_after):
                 add(r, "division")
             kind = r.get("meeting_type") or "remote"
-            if kind == expected_location(before, sid, r.get("advisor_ids")) != expected_location(after, sid, r.get("advisor_ids")):
+            if kind == expected_location(before, sid, r.get("advisor_ids"), r) != expected_location(after, sid, r.get("advisor_ids"), r):
                 add(r, "location")
+            elif kind == "physical" and r.get("round_month"):
+                # The "ימי שטח" board changed the days (or their hours) this meeting may be booked
+                # on: the link offers the old ones, so it goes (a new request offers the new ones).
+                parts = task_logic.meeting_parts(r.get("service_type"))
+                days_after = meeting_rounds.assigned_field_days(after, sid, parts, r["round_month"])
+                if days_after is not None and (
+                    days_after != meeting_rounds.assigned_field_days(before, sid, parts, r["round_month"])
+                    or meeting_rounds.assigned_field_day_hours(after, sid, parts, r["round_month"])
+                    != meeting_rounds.assigned_field_day_hours(before, sid, parts, r["round_month"])
+                ):
+                    add(r, "days")
         for service_type in {r.get("service_type") for r in open_ranges if r.get("round_plan_request")}:
             same = [r for r in open_ranges if r.get("service_type") == service_type and r.get("round_plan_request")
                     and not any(x["key"] == r["key"] for x in out)]

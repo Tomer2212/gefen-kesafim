@@ -6,7 +6,7 @@ elyona). Its `division_type` is derived from those layers and is unique per scho
 valid set of accounts (each layer belongs to at most one account):
 
     elyona only            -> tikkon
-    elyona + another layer -> combined
+    elyona + another layer -> combined   (legacy only — no longer created, see is_mixed_elyona)
     yesodi only            -> yesodi
     any other (no elyona)  -> beinayim   (chativa, or yesodi + chativa)
 
@@ -73,6 +73,17 @@ def account_label(account: dict) -> str:
     return covers_label(account_covers(account)) or (account.get("custom_label") or "")
 
 
+# Report codes only tell elyona from not-elyona, so an account mixing elyona with another layer
+# leaves a check unsure which codes to expect. Such accounts ("combined") are no longer created;
+# the ones saved earlier are still read (archive tabs, old checks).
+ELYONA_SEPARATE_ERROR = "עליונה צריכה להיות בחשבון נפרד — אין לשלב אותה עם יסודי או חט\"ב באותו חשבון"
+
+
+def is_mixed_elyona(covers) -> bool:
+    layers = set(normalize_covers(covers))
+    return "elyona" in layers and len(layers) > 1
+
+
 def validate_covers_list(covers_list: list) -> str | None:
     """Hebrew error for an invalid set of accounts, else None."""
     if len(covers_list) > MAX_ACCOUNTS:
@@ -82,6 +93,8 @@ def validate_covers_list(covers_list: list) -> str | None:
         layers = normalize_covers(covers)
         if not layers:
             return "יש לבחור לכל חשבון אילו שכבות הוא כולל"
+        if is_mixed_elyona(layers):
+            return ELYONA_SEPARATE_ERROR
         dup = seen.intersection(layers)
         if dup:
             return f"השכבה {LAYER_LABELS[sorted(dup)[0]]} מופיעה ביותר מחשבון אחד"

@@ -32,6 +32,19 @@ export function DatePickerPopover({ value, onChange, onClose, advisorId, ownEven
     setPos({ top: rect.bottom + 4, right: window.innerWidth - rect.right });
   }, [anchorRef]);
 
+  // Never off screen: it opens leftward from the anchor's right edge; when that runs past the
+  // left edge it opens rightward from the anchor's left edge instead, and upward when it runs
+  // past the bottom.
+  useLayoutEffect(() => {
+    if (!pos || pos.fitted || !ref.current || !anchorRef?.current) return;
+    const box = ref.current.getBoundingClientRect();
+    const anchor = anchorRef.current.getBoundingClientRect();
+    const next = { ...pos, fitted: true };
+    if (box.left < 8) next.right = Math.max(8, window.innerWidth - anchor.left - box.width);
+    if (box.bottom > window.innerHeight - 8) next.top = Math.max(8, anchor.top - 4 - box.height);
+    setPos(next);
+  }, [pos, anchorRef]);
+
   useEffect(() => {
     function handler(e) {
       if (ref.current && !ref.current.contains(e.target) && !anchorRef?.current?.contains(e.target)) onClose();

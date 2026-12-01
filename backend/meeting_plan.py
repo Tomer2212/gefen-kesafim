@@ -289,50 +289,63 @@ def split_evenly(start: date, end: date, n: int) -> list[tuple[date, date]]:
 
 def in_round_windows(card_plan: dict | None, entry: dict, part: str, academic_year: str,
                      start: date, end: date) -> list[tuple[date, date]]:
-    """One window per meeting planned inside the round: the round's own months when the manager
-    set them per month (entry["months"]), else the plan's months (clipped to the round) while the
-    card still matches the round's snapshot, else the round split evenly (a round from before the
-    months, with a number typed in)."""
+    return [(a, b) for a, b, _m in _in_round_tagged(card_plan, entry, part, academic_year, start, end)]
+
+
+def _in_round_tagged(card_plan: dict | None, entry: dict, part: str, academic_year: str,
+                     start: date, end: date) -> list[tuple[date, date, str | None]]:
+    """One window per meeting planned inside the round, with its month ("MM"; None when the round
+    is split evenly): the round's own months when the manager set them per month (entry["months"]),
+    else the plan's months (clipped to the round) while the card still matches the round's
+    snapshot, else the round split evenly (a round from before the months, with a number typed in)."""
     n = int(entry.get("planned_in") or 0)
-    windows: list[tuple[date, date]] = []
+    windows: list[tuple[date, date, str | None]] = []
     if isinstance(entry.get("months"), dict):
-        for m in ACADEMIC_MONTHS:
-            count = int(entry["months"].get(m) or 0)
-            a, b = max(month_date(academic_year, m), start), min(month_end(academic_year, m), end)
-            if count and a <= b:
-                windows.extend([(a, b)] * count)
+        source = entry["months"]
     elif not entry.get("manual") and plan_source(card_plan, part) == entry.get("source"):
-        for m in ACADEMIC_MONTHS:
-            count = ((card_plan or {}).get(part) or {}).get(m, 0)
-            a, b = max(month_date(academic_year, m), start), min(month_end(academic_year, m), end)
-            if count and a <= b:
-                windows.extend([(a, b)] * count)
-    return windows if len(windows) == n else split_evenly(start, end, n)
+        source = (card_plan or {}).get(part) or {}
+    else:
+        source = {}
+    for m in ACADEMIC_MONTHS:
+        count = int(source.get(m) or 0)
+        a, b = max(month_date(academic_year, m), start), min(month_end(academic_year, m), end)
+        if count and a <= b:
+            windows.extend([(a, b, m)] * count)
+    if len(windows) == n:
+        return windows
+    return [(a, b, None) for a, b in split_evenly(start, end, n)]
 
 
 def request_windows(card_plan: dict | None, entry: dict, part: str, academic_year: str, start: date,
                     end: date, in_round_dates: list[str], today: date) -> list[tuple[date, date]]:
-    """The windows of the requests still to send for one part: the round's meetings (in-round
-    windows, plus whole-round windows for the missed meetings the manager chose to ask), minus one window per meeting already in the round (the window
-    holding its date, else a whole-round one, else the earliest). Windows already over move to
-    the rest of the round; nothing is sent once the round is over."""
+    return [(a, b) for a, b, _m in request_windows_tagged(card_plan, entry, part, academic_year, start, end, in_round_dates, today)]
+
+
+def request_windows_tagged(card_plan: dict | None, entry: dict, part: str, academic_year: str, start: date,
+                           end: date, in_round_dates: list[str], today: date) -> list[tuple[date, date, str | None]]:
+    """The windows of the requests still to send for one part, each with the month it was planned
+    in (None = a whole-round one): the round's meetings (in-round windows, plus whole-round windows
+    for the missed meetings the manager chose to ask), minus one window per meeting already in the
+    round (the window holding its date, else a whole-round one, else the earliest). Windows already
+    over move to the rest of the round, keeping their month (it decides physical / remote);
+    nothing is sent once the round is over."""
     if today > end:
         return []
     need = part_need(entry)
-    windows = in_round_windows(card_plan, entry, part, academic_year, start, end)
-    windows += [(start, end)] * (need["carried"] if entry.get("offer") else 0)
+    windows = _in_round_tagged(card_plan, entry, part, academic_year, start, end)
+    windows += [(start, end, None)] * (need["carried"] if entry.get("offer") else 0)
     for d in sorted(in_round_dates):
         dd = date.fromisoformat(d[:10])
-        idx = next((i for i, (a, b) in enumerate(windows) if a <= dd <= b and (a, b) != (start, end)), None)
+        idx = next((i for i, (a, b, _m) in enumerate(windows) if a <= dd <= b and (a, b) != (start, end)), None)
         if idx is None:
-            idx = next((i for i, w in enumerate(windows) if w == (start, end)), None)
+            idx = next((i for i, (a, b, _m) in enumerate(windows) if (a, b) == (start, end)), None)
         if idx is None and windows:
             idx = 0
         if idx is not None:
             windows.pop(idx)
     out = []
-    for a, b in windows:
+    for a, b, m in windows:
         if b < today:
             a, b = today, end  # its month is over — any day left in the round
-        out.append((max(a, today), b))
-    return sorted(out)
+        out.append((max(a, today), b, m))
+    return sorted(out, key=lambda w: (w[0], w[1]))

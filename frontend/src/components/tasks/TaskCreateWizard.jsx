@@ -1,3 +1,4 @@
+import { marksPerMeeting } from "../rounds/roundsShared";
 import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
@@ -480,7 +481,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
       else if (row.request?.open) out.open.push(row);
       // Where its MISSING meetings are held (meeting_rounds.school_status location_need): a school
       // marked physical whose visiting advisor already booked needs only a remote meeting now.
-      else if ((row.location_need ? row.location_need === "physical" : physical.has(row.school_id)) !== taskIsPhysical) out.mismatch.push(row);
+      else if (!marksPerMeeting(roundContext.round) && (row.location_need ? row.location_need === "physical" : physical.has(row.school_id)) !== taskIsPhysical) out.mismatch.push(row);
       else out.send.push(row);
     }
     return out;

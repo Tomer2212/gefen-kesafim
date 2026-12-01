@@ -945,17 +945,72 @@ def collapse_school_calls(calls: list[dict]) -> list[dict]:
     ]
 
 
+# Fields of a provider call (before enrichment) kept on a manual link — see _pull_school_calls.
+_LINK_SNAPSHOT_FIELDS = (
+    "call_id", "direction", "counterpart_phone", "agent_key", "agent_label", "start_time",
+    "duration_seconds", "status", "recording_available", "ai_summary_available",
+)
+# EXM requests of one school's pull run at most this many at once (it answers bursts with 429).
+_PARALLEL_EXM_REQUESTS = 3
+
+
+def _link_snapshot(call: dict) -> dict:
+    """A call as the provider returned it, from either a raw or an enriched call (the enriched
+    shape renamed agent_key/agent_label to representative_code/representative_name)."""
+    raw = {
+        **call,
+        "agent_key": call.get("agent_key", call.get("representative_code")),
+        "agent_label": call.get("agent_label", call.get("representative_name")),
+    }
+    return {k: raw.get(k) for k in _LINK_SNAPSHOT_FIELDS}
+
+
+# A call is snapshotted only this long after it ended: a recording may still be processing,
+# and a snapshot taken too early would show "no recording" for good. Before that the link is
+# simply fetched again (it is in today's range anyway).
+_SNAPSHOT_MIN_AGE = timedelta(hours=1)
+
+
+def _snapshot_is_final(call: dict) -> bool:
+    try:
+        start = datetime.fromisoformat(str(call.get("start_time")).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    ended = start + timedelta(seconds=call.get("duration_seconds") or 0)
+    return datetime.now(timezone.utc) - ended >= _SNAPSHOT_MIN_AGE
+
+
+def _store_link_snapshots(org_id: str, calls: list[dict]) -> None:
+    """Saves each call's snapshot + time on its manual links (every card it is linked to), so
+    it is never asked from the provider again: an ended call doesn't change. Non-fatal."""
+    try:
+        db = get_admin_client()
+        for c in calls:
+            if not c.get("call_id") or not c.get("start_time") or not _snapshot_is_final(c):
+                continue
+            db.table("calls_call_school_links").update({
+                "call_time": c["start_time"], "call_snapshot": _link_snapshot(c),
+            }).eq("org_id", org_id).eq("call_id", c["call_id"]).execute()
+    except Exception as exc:
+        logger.warning("calls: saving manual-link snapshots failed (non-fatal): %s", exc)
+
+
 def _pull_school_calls(org_id: str, school_id: str, date_from: str, date_to: str) -> list[dict]:
     """One school's calls for [date_from, date_to] (naive Israel-local), same shape and
     same filtering as taking _pull_org_calls and keeping c.school_id == school_id or
     manually-linked, minus manually-excluded.
 
-    For EXM it asks the provider only about the school's own contact numbers (plus its
-    manually-linked call ids) instead of pulling the whole org's volume — a few requests
-    of ~0.5s each, independent of how many calls the org makes. Every returned call is then
-    re-checked against the school's numbers, since free-text search may over-match.
-    Providers whose number search isn't verified yet (Voicenter) fall back to the org-wide
-    pull. Raises HTTPException(400) when the integration isn't configured/enabled."""
+    For EXM it asks the provider only about the school's own contact numbers instead of
+    pulling the whole org's volume — a few requests of ~0.5s each, independent of how many
+    calls the org makes. Every returned call is then re-checked against the school's numbers,
+    since free-text search may over-match. A manually-linked call comes from the snapshot
+    saved on its link (calls_call_school_links.call_snapshot); only a link without one is
+    asked from the provider, once, and only when its time (if known) is in the range — a
+    district card with ~65 linked calls used to send ~70 requests per load and got 429s
+    (2026-12-01). Providers whose number search isn't verified yet (Voicenter) fall back to
+    the org-wide pull. Raises HTTPException(400) when the integration isn't configured/enabled."""
     from routers.schools_router import _CONTACT_PHONES_SELECT, _school_phone_suffixes
 
     cfg = _get_integration_config(org_id)
@@ -984,12 +1039,25 @@ def _pull_school_calls(org_id: str, school_id: str, date_from: str, date_to: str
         .eq("id", school_id).eq("org_id", org_id).limit(1).execute()
     ).data or []
     suffixes = _school_phone_suffixes(school_rows[0] if school_rows else None)
-    linked_ids = [
-        r["call_id"] for r in (
-            db.table("calls_call_school_links").select("call_id")
-            .eq("org_id", org_id).eq("school_id", school_id).eq("state", "linked").execute()
-        ).data or []
-    ]
+    link_rows = (
+        db.table("calls_call_school_links").select("call_id, call_time, call_snapshot")
+        .eq("org_id", org_id).eq("school_id", school_id).eq("state", "linked").execute()
+    ).data or []
+
+    def _in_range(call_time) -> bool:
+        return date_from <= _israel_naive(call_time) <= date_to
+
+    raw_by_id: dict = {}
+    to_fetch: list[str] = []
+    for r in link_rows:
+        # An unreadable stored time counts as unknown (fetched), never as "out of range".
+        if _israel_naive(r.get("call_time")) and not _in_range(r.get("call_time")):
+            continue
+        snapshot = r.get("call_snapshot")
+        if snapshot and snapshot.get("call_id") == r["call_id"] and snapshot.get("start_time"):
+            raw_by_id[r["call_id"]] = snapshot
+        else:
+            to_fetch.append(r["call_id"])
 
     provider_config = cfg.get("config") or {}
 
@@ -1002,20 +1070,24 @@ def _pull_school_calls(org_id: str, school_id: str, date_from: str, date_to: str
     def _fetch_linked(call_id: str) -> list[dict]:
         return [
             c for c in exm_adapter.pull_calls(provider_config, date_from, date_to, call_id=call_id)
-            if c.get("call_id") == call_id and date_from <= _israel_naive(c.get("start_time")) <= date_to
+            if c.get("call_id") == call_id and _in_range(c.get("start_time"))
         ]
 
     # Short codes (e.g. "*3") would free-text-match half the call log — real numbers only.
     # Each number / linked call is an independent provider request, so they run concurrently
     # (provider-only threads, same as _pull_raw_calls).
     tasks = [(_search_number, s) for s in sorted(s for s in suffixes if len(s) >= 7)]
-    tasks += [(_fetch_linked, cid) for cid in linked_ids]
-    raw_by_id: dict = {}
+    tasks += [(_fetch_linked, cid) for cid in to_fetch]
+    fetched_linked: list[dict] = []
     if tasks:
-        with ThreadPoolExecutor(max_workers=min(_PARALLEL_DAY_PULLS, len(tasks))) as pool:
-            for found in pool.map(lambda t: t[0](t[1]), tasks):
+        with ThreadPoolExecutor(max_workers=min(_PARALLEL_EXM_REQUESTS, len(tasks))) as pool:
+            for (fn, _arg), found in zip(tasks, pool.map(lambda t: t[0](t[1]), tasks)):
                 for c in found:
                     raw_by_id[c["call_id"]] = c
+                if fn is _fetch_linked:
+                    fetched_linked.extend(found)
+    if fetched_linked:
+        _store_link_snapshots(org_id, fetched_linked)
 
     raw_calls = sorted(raw_by_id.values(), key=lambda c: c.get("start_time") or "", reverse=True)
     return _for_school(_enrich_raw_calls(org_id, provider, raw_calls))
@@ -1159,6 +1231,15 @@ class LinkCallSchoolIn(BaseModel):
     call_time: str | None = None
 
 
+def _link_time_fields(call: dict | None) -> dict:
+    """Snapshot + time for a manual link row, only from the provider's own data — a link's
+    call_time decides which days it is looked up for, so a client-sent time (unverified for a
+    manager) is never stored: a wrong one would hide the call from the card for good."""
+    if call and call.get("start_time") and _snapshot_is_final(call):
+        return {"call_time": call["start_time"], "call_snapshot": _link_snapshot(call)}
+    return {}
+
+
 def _is_own_call(call: dict, user_id: str) -> bool:
     """Same rule as /my-calls: the user's own line, or an office line they handle."""
     return call.get("advisor_id") == user_id or user_id in (call.get("handler_ids") or [])
@@ -1267,6 +1348,7 @@ def link_call_school(
     # of the call's day, never trusted from the client. A manager's day is pulled only after
     # the write (for the meeting recompute), so their link never waits on the provider.
     day_calls = None
+    call = None
     if not is_manager:
         call, day_calls = _find_call_on_day(user["org_id"], call_id, body.call_time)
         if not call or not _is_own_call(call, user["id"]):
@@ -1281,6 +1363,7 @@ def link_call_school(
                 "school_id": body.school_id,
                 "linked_by": user["id"],
                 "state": "linked",
+                **_link_time_fields(call),
             }, on_conflict="org_id,call_id,school_id").execute()
             break
         except Exception as exc:
@@ -1466,6 +1549,8 @@ def resolve_call_contact_school(
                     "school_id": body.school_id,
                     "linked_by": user["id"],
                     "state": "linked",
+                    # Server-stored from the provider at scan time (never from the client).
+                    **({"call_time": resolution["call_time"]} if resolution.get("call_time") else {}),
                 }, on_conflict="org_id,call_id,school_id").execute()
             # Mark the notification tied to this call as read only for the recipient who
             # actually resolved it — other owners/managers notified as a fallback (unmapped
@@ -1520,6 +1605,7 @@ def _after_manual_school_attribution(org_id: str, school_id: str, call_time_iso,
             if school_id not in (c.get("excluded_school_ids") or [])
             and (c.get("school_id") == school_id or school_id in (c.get("linked_school_ids") or []))
         ]
+        _store_link_snapshots(org_id, [c for c in calls_for_school if school_id in (c.get("linked_school_ids") or [])])
         db = get_admin_client()
         affected = _recompute_meeting_call_activity(db, org_id, school_id, date_str, calls_for_school)
         for mid in affected:
@@ -2260,6 +2346,7 @@ def _process_org_new_calls(db, org: dict, now: datetime) -> dict | None:
         _attribute_new_calls_to_meetings,
         _create_notifications,
         _sweep_auto_complete_meetings,
+        retry_failed_day_syncs,
     )
 
     org_id = org["org_id"]
@@ -2536,6 +2623,8 @@ def _process_org_new_calls(db, org: dict, now: datetime) -> dict | None:
     # already have a school).
     retry_call_ids |= _attribute_new_calls_to_meetings(db, org_id, new_calls)
     _sweep_auto_complete_meetings(db, org_id)
+    # Days whose call sync failed earlier (a meeting logged for a past day, provider 429).
+    retry_failed_day_syncs(org_id)
 
     processed_rows =[{"org_id": org_id, "call_id": c["call_id"]} for c in new_calls if c["call_id"] not in retry_call_ids]
     if processed_rows:

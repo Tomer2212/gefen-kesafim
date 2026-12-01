@@ -9514,6 +9514,8 @@ def _sync_school_days_calls(org_id: str, pairs) -> int:
                 day_calls = _pull_org_calls(org_id, day_from, day_to)["calls"]
             except Exception as exc:
                 logger.warning("day call sync: pull failed org=%s date=%s: %s", org_id, day, getattr(exc, "detail", exc))
+                for school_id in by_date[day]:
+                    _queue_day_sync_retry(org_id, school_id, day, exc)
                 continue
         for school_id in sorted(by_date[day]):
             try:
@@ -9525,11 +9527,71 @@ def _sync_school_days_calls(org_id: str, pairs) -> int:
                 affected = _recompute_meeting_call_activity(db, org_id, school_id, day, calls_for_school)
             except Exception as exc:
                 logger.warning("day call sync: failed school=%s date=%s: %s", school_id, day, getattr(exc, "detail", exc))
+                _queue_day_sync_retry(org_id, school_id, day, exc)
                 continue
             for mid in affected:
                 _maybe_auto_complete_meeting(db, org_id, mid)
             synced += 1
     return synced
+
+
+# A failed day sync (e.g. the provider answered 429) is retried by the calls scan
+# (process-new-calls, every 5 min) after these delays, then given up. Before this queue a
+# failure was only logged, and a meeting logged for a past day never got its calls
+# (districts, 2026-11-30/12-01).
+_DAY_SYNC_RETRY_DELAYS_MINUTES = (5, 10, 20, 40, 80, 160)
+_DAY_SYNC_RETRIES_PER_SCAN = 5
+
+
+def _queue_day_sync_retry(org_id: str, school_id: str, day: str, error) -> None:
+    """Records (or re-schedules) a failed (school, day) sync; drops it after the last retry."""
+    try:
+        db = get_admin_client()
+        rows = (
+            db.table("calls_day_sync_retry").select("id, attempts")
+            .eq("org_id", org_id).eq("school_id", school_id).eq("day", day).limit(1).execute()
+        ).data or []
+        attempts = rows[0]["attempts"] if rows else 0
+        if attempts >= len(_DAY_SYNC_RETRY_DELAYS_MINUTES):
+            logger.error("day call sync: giving up school=%s date=%s after %d retries: %s",
+                         school_id, day, attempts, getattr(error, "detail", error))
+            db.table("calls_day_sync_retry").delete().eq("id", rows[0]["id"]).execute()
+            return
+        next_try = datetime.now(timezone.utc) + timedelta(minutes=_DAY_SYNC_RETRY_DELAYS_MINUTES[attempts])
+        db.table("calls_day_sync_retry").upsert({
+            "org_id": org_id, "school_id": school_id, "day": day, "attempts": attempts + 1,
+            "next_try_at": next_try.isoformat(), "last_error": str(getattr(error, "detail", error))[:500],
+        }, on_conflict="org_id,school_id,day").execute()
+    except Exception as exc:
+        logger.warning("day call sync: queueing a retry failed school=%s date=%s: %s", school_id, day, exc)
+
+
+def _clear_day_sync_retry(db, org_id: str, school_id: str, day: str) -> None:
+    try:
+        db.table("calls_day_sync_retry").delete() \
+            .eq("org_id", org_id).eq("school_id", school_id).eq("day", day).execute()
+    except Exception as exc:
+        logger.warning("day call sync: clearing a retry failed school=%s date=%s: %s", school_id, day, exc)
+
+
+def retry_failed_day_syncs(org_id: str) -> int:
+    """Called by the calls scan: re-runs the org's due failed day syncs, a few per scan.
+    Returns how many were attempted. Non-fatal."""
+    try:
+        db = get_admin_client()
+        due = (
+            db.table("calls_day_sync_retry").select("school_id, day")
+            .eq("org_id", org_id).lte("next_try_at", datetime.now(timezone.utc).isoformat())
+            .order("next_try_at").limit(_DAY_SYNC_RETRIES_PER_SCAN).execute()
+        ).data or []
+    except Exception as exc:
+        logger.warning("day call sync: loading retries failed org=%s: %s", org_id, exc)
+        return 0
+    for r in due:
+        # Synced (or a day no longer needing it) → done; a new failure re-queued itself.
+        if _sync_school_days_calls(org_id, [(r["school_id"], r["day"])]) == 1:
+            _clear_day_sync_retry(get_admin_client(), org_id, r["school_id"], r["day"])
+    return len(due)
 
 
 def _detach_other_day_links(db, meeting_id: str, school_id: str, meeting_date) -> list[tuple]:

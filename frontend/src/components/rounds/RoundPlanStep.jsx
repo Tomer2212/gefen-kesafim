@@ -67,6 +67,52 @@ export function missingParts(row, answers) {
 }
 
 // What the server gets: every part's number and offer/defer answer.
+// The months of a part held in person (🏫): what the manager marked, else what the round saved,
+// else the card's 🏫 months — only months that still have a meeting of it.
+export function partPhysical(row, part, answers) {
+  const p = row.parts[part];
+  const a = answers[row.school_id]?.[part] || {};
+  const marked = a.physical !== undefined ? a.physical : (p.physical ?? p.physical_months ?? []);
+  const months = partMonths(row, part, answers);
+  return marked.filter(m => !months || Number(months[m]) > 0);
+}
+
+// The field days each in-person month of a part may be booked on ({"MM": [dates]}, the "ימי שטח"
+// board): what the manager assigned, else what the round saved.
+export function partFieldDays(row, part, answers) {
+  const a = answers[row.school_id]?.[part] || {};
+  return a.field_days !== undefined ? a.field_days : (row.parts[part].field_days || {});
+}
+// The dates offered to a meeting on the "ימי שטח" board (its row's dates) — the supply its
+// field_days are picked from. Without one (older drafts/rounds): its field_days.
+export function partFieldDayOffer(row, part, answers) {
+  const a = answers[row.school_id]?.[part] || {};
+  return a.field_day_offer ?? row.parts[part].field_day_offer ?? partFieldDays(row, part, answers);
+}
+// Hours of those dates ({"MM": {"YYYY-MM-DD": ["HH:MM", "HH:MM"]}}): the row's, and the school's own.
+export function partFieldDayOfferHours(row, part, answers) {
+  return answers[row.school_id]?.[part]?.field_day_offer_hours ?? row.parts[part].field_day_offer_hours ?? {};
+}
+export function partFieldDayHours(row, part, answers) {
+  return answers[row.school_id]?.[part]?.field_day_hours ?? row.parts[part].field_day_hours ?? {};
+}
+
+// The in-person meetings for the "ימי שטח" step: {school_id: {part: {months, physical, field_days, field_day_offer,
+// field_day_offer_hours, field_day_hours}}}.
+export function physicalMeetings(rows, answers, excludedIds) {
+  const out = {};
+  for (const row of rows) {
+    if (excludedIds.has(row.school_id)) continue;
+    for (const part of Object.keys(row.parts)) {
+      const physical = partPhysical(row, part, answers);
+      if (!physical.length) continue;
+      out[row.school_id] = { ...(out[row.school_id] || {}), [part]: { months: partMonths(row, part, answers) || {}, physical, field_days: partFieldDays(row, part, answers), field_day_offer: partFieldDayOffer(row, part, answers),
+        field_day_offer_hours: partFieldDayOfferHours(row, part, answers), field_day_hours: partFieldDayHours(row, part, answers) } };
+    }
+  }
+  return out;
+}
+
 export function planPayload(rows, answers, excludedIds) {
   const out = {};
   for (const row of rows) {
@@ -77,6 +123,12 @@ export function planPayload(rows, answers, excludedIds) {
       if (plannedIn === null || plannedIn === undefined || plannedIn === "") continue;
       parts[part] = { planned_in: Number(plannedIn), offer };
       if (months) parts[part].months = Object.fromEntries(Object.entries(months).filter(([, n]) => Number(n) > 0).map(([m, n]) => [m, Number(n)]));
+      // Always sent: the round then marks each meeting as in person / remote (meeting_rounds.marked_physical).
+      parts[part].physical = partPhysical(row, part, answers);
+      parts[part].field_days = Object.fromEntries(Object.entries(partFieldDays(row, part, answers)).filter(([m]) => parts[part].physical.includes(m)));
+      parts[part].field_day_offer = Object.fromEntries(Object.entries(partFieldDayOffer(row, part, answers)).filter(([m]) => parts[part].physical.includes(m)));
+      parts[part].field_day_offer_hours = Object.fromEntries(Object.entries(partFieldDayOfferHours(row, part, answers)).filter(([m]) => parts[part].physical.includes(m)));
+      parts[part].field_day_hours = Object.fromEntries(Object.entries(partFieldDayHours(row, part, answers)).filter(([m]) => parts[part].physical.includes(m)));
     }
     if (Object.keys(parts).length) out[row.school_id] = parts;
   }
@@ -286,6 +338,10 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
     const base = partMonths(row, part, answers) || {};
     const n = value === "" ? 0 : Math.max(0, Math.min(9, Math.round(Number(value) || 0)));
     setPart(row.school_id, part, { months: { ...base, [month]: n }, planned_in: undefined });
+  }
+  function togglePhysical(row, part, month) {
+    const list = partPhysical(row, part, answers);
+    setPart(row.school_id, part, { physical: list.includes(month) ? list.filter(m => m !== month) : [...list, month] });
   }
   function setPart(sid, part, patch) {
     setAnswers(prev => ({ ...prev, [sid]: { ...(prev[sid] || {}), [part]: { ...(prev[sid]?.[part] || {}), ...patch } } }));
@@ -516,11 +572,17 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
           <span aria-hidden="true" className={`pointer-events-none absolute inset-0 flex items-center justify-center text-red-500 font-bold peer-focus:hidden ${attempted ? "text-base" : "text-sm"}`}>✕</span>
         )}
         </span>
-        {p.physical_months?.includes(month) && (
-          <span className="block text-xs" title="פגישה פיזית בתוכנית העבודה">
-            <span aria-hidden="true">🏫</span><span className="sr-only">פגישה פיזית בתוכנית</span>
-          </span>
-        )}
+        {Number(value) > 0 && (() => {
+          const on = partPhysical(row, part, answers).includes(month);
+          return (
+            <button type="button" aria-pressed={on} onClick={() => togglePhysical(row, part, month)}
+              aria-label={`${label}: ${on ? "פגישה פיזית" : "פגישה מרחוק"}. לחצו כדי להחליף`}
+              title={on ? "פיזית: היועץ מגיע לבית הספר. לחצו כדי להפוך למרחוק." : "מרחוק. לחצו כדי להפוך לפיזית."}
+              className={`block mx-auto mt-0.5 w-6 h-6 rounded-full border text-xs leading-none ${on ? "bg-amber-100 border-amber-400" : "border-slate-200 grayscale opacity-40 hover:opacity-100"}`}>
+              <span aria-hidden="true">🏫</span>
+            </button>
+          );
+        })()}
         {changed && <span className="block text-xs text-blue-700 whitespace-nowrap">בכרטיס: {p.card_months?.[month] || 0}</span>}
       </td>
     );
@@ -793,6 +855,9 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
       <p className="text-slate-700">
         כאן קובעים כמה פגישות כל בית ספר צריך לקבוע בסבב. המספרים נלקחו מתוכנית העבודה בכרטיס של כל בית ספר.
         מטפלים רק בבתי הספר שב"דורשים התייחסות", עד שכולם עוברים ל"תקינים".
+      </p>
+      <p className="text-slate-700">
+        <span aria-hidden="true">🏫</span> צבעוני = פגישה פיזית (היועץ מגיע לבית הספר); אפור = מרחוק. לחיצה על הבית בתא מחליפה. את ימי השטח קובעים בשלב הבא.
       </p>
 
       {decideError && <p role="alert" className="text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2">{decideError}</p>}

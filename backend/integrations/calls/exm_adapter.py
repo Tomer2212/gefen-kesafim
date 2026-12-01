@@ -1,4 +1,5 @@
 import logging
+import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -11,6 +12,55 @@ _BASE_URL = "https://api.exm.co.il/v1"
 _PAGE_ITEMS = 100
 _MAX_PAGES = 50  # safety cap — 50 * 100 = 5,000 calls per pull, far above any realistic window
 _IL_TZ = ZoneInfo("Asia/Jerusalem")
+# EXM rate-limits bursts with 429 and an empty body (2026-12-01: a district card's ~70 requests).
+_BUSY_RETRY_DELAYS = (1, 2, 4)
+_MAX_RETRY_AFTER_SECONDS = 5
+# One pooled client: a new client per request paid a fresh TLS handshake every time. Thread-safe.
+_client = httpx.Client(timeout=15)
+
+PROVIDER_BUSY_MESSAGE = "ספק השיחות עמוס כרגע — נסו שוב בעוד דקה"
+
+
+class ProviderBusy(HTTPException):
+    """EXM kept refusing with 429 after the retries. 429 on purpose: the frontend retries
+    502/503/504 by itself, which would only multiply the load that caused it."""
+
+    def __init__(self):
+        super().__init__(status_code=429, detail=PROVIDER_BUSY_MESSAGE)
+
+
+def _send(path: str, body: dict, headers: dict) -> httpx.Response:
+    """One POST; a dropped pooled connection (the server closed it while idle) is retried once —
+    safe, every EXM call here is a read."""
+    try:
+        return _client.post(f"{_BASE_URL}{path}", json=body, headers=headers)
+    except httpx.TransportError as exc:
+        logger.warning("exm_adapter: request to %s dropped (%s) — retrying once", path, exc)
+        return _client.post(f"{_BASE_URL}{path}", json=body, headers=headers)
+
+
+def _post(path: str, body: dict, headers: dict) -> dict:
+    """POST to EXM and return its JSON, waiting and retrying on a rate-limit refusal (HTTP 429,
+    which comes with an empty body). Raises ProviderBusy once retries run out, and
+    HTTPException(502) on a network failure or any other non-JSON answer — as before."""
+    for attempt in range(len(_BUSY_RETRY_DELAYS) + 1):
+        try:
+            resp = _send(path, body, headers)
+            if resp.status_code != 429:
+                return resp.json()
+        except Exception as exc:
+            logger.error("exm_adapter: request to %s failed: %s", path, exc, exc_info=True)
+            raise HTTPException(status_code=502, detail="לא ניתן היה לשלוף שיחות מ-EXM כרגע — נסה שוב")
+        if attempt == len(_BUSY_RETRY_DELAYS):
+            break
+        delay = _BUSY_RETRY_DELAYS[attempt]
+        try:
+            delay = min(float(resp.headers.get("Retry-After") or delay), _MAX_RETRY_AFTER_SECONDS)
+        except ValueError:
+            pass
+        time.sleep(delay)
+    logger.warning("exm_adapter: %s still refused (HTTP %s) after %d retries", path, resp.status_code, len(_BUSY_RETRY_DELAYS))
+    raise ProviderBusy()
 
 
 def _to_exm_timestamp(naive_local_str: str) -> str:
@@ -106,12 +156,7 @@ def pull_calls_checked(config: dict, date_from: str, date_to: str, freetext: str
             **({"freetext": freetext} if freetext else {}),
             **({"id": call_id} if call_id else {}),
         }
-        try:
-            resp = httpx.post(f"{_BASE_URL}/calls/", json=body, headers=headers, timeout=15)
-            data = resp.json()
-        except Exception as exc:
-            logger.error("exm_adapter.pull_calls: request to Calls API failed: %s", exc, exc_info=True)
-            raise HTTPException(status_code=502, detail="לא ניתן היה לשלוף שיחות מ-EXM כרגע — נסה שוב")
+        data = _post("/calls/", body, headers)
 
         if data.get("success") is False:
             err = data.get("error") or {}
@@ -168,10 +213,10 @@ def get_recording_url(config: dict, call_id: str) -> str | None:
     body = {"ids": [call_id], "config": {"ttl": 10}}
 
     try:
-        resp = httpx.post(f"{_BASE_URL}/calls/get-recording-urls/", json=body, headers=headers, timeout=15)
-        data = resp.json()
-    except Exception as exc:
-        logger.error("exm_adapter.get_recording_url: request failed for call=%s: %s", call_id, exc, exc_info=True)
+        data = _post("/calls/get-recording-urls/", body, headers)
+    except ProviderBusy:
+        raise
+    except HTTPException:
         raise HTTPException(status_code=502, detail="לא ניתן היה לטעון את ההקלטה כרגע")
 
     if data.get("success") is False:
