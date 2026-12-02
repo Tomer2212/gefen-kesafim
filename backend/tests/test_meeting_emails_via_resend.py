@@ -68,7 +68,7 @@ class _FakeRequest:
 
 @pytest.fixture
 def harness(monkeypatch):
-    from datetime import date
+    from datetime import date, datetime
 
     due = date(2026, 11, 1)
     db = _FakeDB({
@@ -98,6 +98,7 @@ def harness(monkeypatch):
     monkeypatch.setattr(schools_router, "send_resend_email", fake_resend)
     monkeypatch.setattr(smtplib, "SMTP", no_smtp)
     monkeypatch.setattr(schools_router, "_due_meeting_dates", lambda _today: [due])
+    monkeypatch.setattr(schools_router, "_reminder_now", lambda: datetime(2026, 10, 29, 8, 30))
     monkeypatch.setattr(schools_router, "_gefen_files_slots_for_meeting", lambda _s, _scope: ["main"])
     monkeypatch.setattr(
         schools_router, "_resolve_gefen_files_responsible_for_slot",

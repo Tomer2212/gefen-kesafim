@@ -157,6 +157,61 @@ def _safe_upload_name(filename: str | None) -> str:
     return name if name not in ("", ".", "..") else "upload"
 
 
+async def inspect_and_store_uploads(files: list[UploadFile], academic_year: str, expected_symbol: str | None,
+                                    commit: bool, store, temp_prefix: str) -> tuple[list[dict], list[dict], list[dict]]:
+    """The per-file part of a public upload, shared by the meeting link and the check file request
+    link: validates each file and, on commit, saves the ones that pass through `store(dest,
+    filename, classification) -> row` (which uploads to Storage and inserts the row). Returns
+    (saved_rows, rejected, file_results)."""
+    run_dir = Path(tempfile.mkdtemp(prefix=temp_prefix))
+    saved_rows = []
+    rejected = []
+    file_results = []
+    try:
+        for i, uf in enumerate(files):
+            filename = _safe_upload_name(uf.filename)
+            content = await uf.read()
+            if len(content) > MAX_UPLOAD_SIZE_BYTES:
+                message = "הקובץ גדול מדי (מקסימום 50MB)."
+                file_results.append({"filename": filename, "kind": None, "valid": False, "reason": message, "status": "too_large", "detected_academic_year": None})
+                rejected.append({"filename": filename, "reason": message})
+                continue
+            # Numbered subdirectory: two uploaded files may share a name (doch.xlsx).
+            dest = run_dir / str(i) / filename
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+            # Parsing a workbook is CPU work with no Supabase calls — off the event loop so
+            # it doesn't stall every other request on this worker.
+            classification, validation = await run_in_threadpool(_inspect_uploaded_file, dest, academic_year, expected_symbol)
+            # "warn" has no acknowledgment UI on this public portal — treated as valid.
+            is_valid = validation["severity"] != "block"
+            message = None if is_valid else validation["message"]
+            file_results.append({
+                "filename": filename,
+                "kind": classification["identified_type"],
+                "valid": is_valid,
+                "reason": message,
+                "status": validation["status"],
+                "detected_academic_year": validation["detected_academic_year"],
+            })
+            if not is_valid:
+                rejected.append({"filename": filename, "reason": message})
+                continue
+            if not commit:
+                continue
+            try:
+                row = store(dest, filename, classification)
+            except Exception as exc:
+                logger.error("upload: saving failed for %s: %s", filename, exc)
+                rejected.append({"filename": filename, "reason": "שגיאה בהעלאת הקובץ לאחסון — נסו שוב."})
+                file_results[-1] = {**file_results[-1], "valid": False, "reason": "שגיאה בהעלאת הקובץ לאחסון — נסו שוב."}
+                continue
+            saved_rows.append(row)
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+    return saved_rows, rejected, file_results
+
+
 def _load_upload_context(token: str) -> tuple[dict, dict, dict]:
     """(token row, meeting, school) for a magic-link upload, with the standard retry so a stale
     pooled connection doesn't reach the secretary as a failed upload."""
@@ -188,7 +243,7 @@ def _year_date_range_label(academic_year: str) -> str:
     return f"ספטמבר {start.year} – אוגוסט {end.year}"
 
 
-def _reclassify_gefen_budgets(meeting_id: str, academic_year: str) -> None:
+def _reclassify_gefen_budgets(meeting_id: str, academic_year: str, table: str = "meeting_upload_files", key_column: str = "meeting_id") -> None:
     """Background task: runs the real identify() engine (the same one the main
     check-creation flow trusts) once per still-unconfirmed gefen/doch file uploaded for
     this meeting+year, cross-referencing it against every tikhnun/plan file uploaded so
@@ -196,13 +251,15 @@ def _reclassify_gefen_budgets(meeting_id: str, academic_year: str) -> None:
     combined identify() call) to avoid touching zihuy_core.py's shared row-dedup logic,
     which has no per-source-file provenance today. Never raises — a failure just leaves
     budgets unconfirmed for this cycle; this task is re-triggered the next time a new
-    tikhnun or gefen file is saved for this meeting+year, so it's naturally retried."""
+    tikhnun or gefen file is saved for this meeting+year, so it's naturally retried.
+    table/key_column: a check file request (check_request_files, batch_id) keeps its files the
+    same way, keyed by its batch instead of a meeting."""
     try:
         db = get_admin_client()
         rows_res = (
-            db.table("meeting_upload_files")
+            db.table(table)
             .select("id, storage_key, original_filename, identified_type, budgets")
-            .eq("meeting_id", meeting_id).eq("academic_year", academic_year)
+            .eq(key_column, meeting_id).eq("academic_year", academic_year)
             .in_("identified_type", ["tikhnun", "gefen"])
             .execute()
         )
@@ -235,7 +292,7 @@ def _reclassify_gefen_budgets(meeting_id: str, academic_year: str) -> None:
                 except Exception as exc:
                     logger.warning("meeting-upload: identify() failed for %s (non-fatal): %s", r["original_filename"], exc)
                 try:
-                    db.table("meeting_upload_files").update({"budgets": budgets}).eq("id", r["id"]).execute()
+                    db.table(table).update({"budgets": budgets}).eq("id", r["id"]).execute()
                 except Exception as exc:
                     logger.warning("meeting-upload: failed to save classified budgets for %s: %s", r["original_filename"], exc)
         finally:
@@ -439,62 +496,24 @@ async def upload_meeting_files(
     expected_symbol = _normalize_symbol(school.get("symbol"))
 
     db = get_admin_client()
-    run_dir = Path(tempfile.mkdtemp(prefix=f"meetingupload_{meeting_id}_"))
-    saved_rows = []
-    rejected = []
-    file_results = []
-    try:
-        for i, uf in enumerate(files):
-            filename = _safe_upload_name(uf.filename)
-            content = await uf.read()
-            if len(content) > MAX_UPLOAD_SIZE_BYTES:
-                message = "הקובץ גדול מדי (מקסימום 50MB)."
-                file_results.append({"filename": filename, "kind": None, "valid": False, "reason": message, "status": "too_large", "detected_academic_year": None})
-                rejected.append({"filename": filename, "reason": message})
-                continue
-            # Numbered subdirectory: two uploaded files may share a name (doch.xlsx).
-            dest = run_dir / str(i) / filename
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(content)
-            # Parsing a workbook is CPU work with no Supabase calls — off the event loop so
-            # it doesn't stall every other request on this worker.
-            classification, validation = await run_in_threadpool(_inspect_uploaded_file, dest, academic_year, expected_symbol)
-            # "warn" has no acknowledgment UI on this public portal — treated as valid.
-            is_valid = validation["severity"] != "block"
-            message = None if is_valid else validation["message"]
-            file_results.append({
-                "filename": filename,
-                "kind": classification["identified_type"],
-                "valid": is_valid,
-                "reason": message,
-                "status": validation["status"],
-                "detected_academic_year": validation["detected_academic_year"],
-            })
-            if not is_valid:
-                rejected.append({"filename": filename, "reason": message})
-                continue
-            if not commit:
-                continue
-            storage_key = f"meeting-uploads/{meeting_id}/{secrets.token_hex(8)}{dest.suffix}"
-            try:
-                db.storage.from_("check-files").upload(storage_key, dest.read_bytes())
-                row = {
-                    "meeting_id": meeting_id,
-                    "token_id": token_row["id"],
-                    "storage_key": storage_key,
-                    "original_filename": filename,
-                    "academic_year": academic_year,
-                    **classification,
-                }
-                db.table("meeting_upload_files").insert(row).execute()
-            except Exception as exc:
-                logger.error("meeting-upload: saving failed for %s: %s", filename, exc)
-                rejected.append({"filename": filename, "reason": "שגיאה בהעלאת הקובץ לאחסון — נסו שוב."})
-                file_results[-1] = {**file_results[-1], "valid": False, "reason": "שגיאה בהעלאת הקובץ לאחסון — נסו שוב."}
-                continue
-            saved_rows.append(row)
-    finally:
-        shutil.rmtree(run_dir, ignore_errors=True)
+
+    def store(dest: Path, filename: str, classification: dict) -> dict:
+        storage_key = f"meeting-uploads/{meeting_id}/{secrets.token_hex(8)}{dest.suffix}"
+        db.storage.from_("check-files").upload(storage_key, dest.read_bytes())
+        row = {
+            "meeting_id": meeting_id,
+            "token_id": token_row["id"],
+            "storage_key": storage_key,
+            "original_filename": filename,
+            "academic_year": academic_year,
+            **classification,
+        }
+        db.table("meeting_upload_files").insert(row).execute()
+        return row
+
+    saved_rows, rejected, file_results = await inspect_and_store_uploads(
+        files, academic_year, expected_symbol, commit, store, f"meetingupload_{meeting_id}_",
+    )
 
     # Secondary to the per-file results above: a failure here must not hide them, least of all
     # after files were really saved. The page refreshes its checklist right after a send.
@@ -745,7 +764,7 @@ def get_meeting_messages(meeting_id: str, user: Annotated[dict, Depends(get_curr
         try:
             db = get_admin_client()
             meeting = _require_meeting_access(db, user, meeting_id, "participants, meeting_date, meeting_service_type, academic_year, requested_upload_years")
-            reminders = db.table("meeting_reminders").select(_MESSAGE_COLUMNS).eq("meeting_id", meeting_id).execute().data or []
+            reminders = db.table("meeting_reminders").select(f"{_MESSAGE_COLUMNS}, meeting_date").eq("meeting_id", meeting_id).execute().data or []
             followups = (
                 db.table("meeting_upload_followups").select(f"{_MESSAGE_COLUMNS}, missing_items")
                 .eq("meeting_id", meeting_id).execute().data or []
@@ -801,6 +820,8 @@ def get_meeting_messages(meeting_id: str, user: Annotated[dict, Depends(get_curr
             "sent_at": row.get("sent_at"),
             "opened_at": row.get("opened_at"),
             "missing_items": row.get("missing_items"),
+            # Set only when the send was for a date the meeting has since been moved from.
+            "previous_date": row["meeting_date"] if row.get("meeting_date") and row["meeting_date"] != meeting.get("meeting_date") else None,
             "uploads": None,
             "can_request_again": False,
         })

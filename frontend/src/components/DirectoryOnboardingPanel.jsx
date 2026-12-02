@@ -18,6 +18,7 @@ const TYPED_SERVICE_TYPES = [
 export default function DirectoryOnboardingPanel({
   draft, onChange, serviceType, serviceTypeOptions, requiredAdvisorTypes, showAdvisors,
   advisorIds, onAdvisorsChange, users, loadingUsers, onRetryUsers, triedSave, schoolId,
+  pendingTypes = [], onPendingTypesChange,
 }) {
   const statusMissing = triedSave && !draft.client_status;
   const selectCls = invalid => `w-full text-sm border rounded-md px-2 py-1 bg-white ${invalid ? "border-red-400" : "border-slate-300"}`;
@@ -58,7 +59,8 @@ export default function DirectoryOnboardingPanel({
         <div className="grid grid-cols-3 gap-4 mt-4">
           {TYPED_SERVICE_TYPES.map(({ key, label }) => {
             const required = draft.client_status === "active" && requiredAdvisorTypes.includes(key);
-            const invalid = triedSave && required && advisorIds[key].length === 0;
+            const pending = pendingTypes.includes(key) && advisorIds[key].length === 0;
+            const invalid = triedSave && required && advisorIds[key].length === 0 && !pending;
             return (
               <div key={key} className="min-w-0">
                 <span className="block text-xs font-semibold text-slate-600 mb-1">
@@ -66,8 +68,11 @@ export default function DirectoryOnboardingPanel({
                 </span>
                 <AdvisorSearch compact schoolId={schoolId} selectedIds={advisorIds[key]} users={users}
                   loadingUsers={loadingUsers} onRetry={onRetryUsers} invalid={invalid}
-                  onChange={ids => onAdvisorsChange({ ...advisorIds, [key]: ids })} />
-                {invalid && <span role="alert" className="text-xs text-red-500 mt-1 block">יש לבחור לפחות יועץ אחד</span>}
+                  onChange={ids => onAdvisorsChange({ ...advisorIds, [key]: ids })}
+                  pending={pending}
+                  onPendingChange={onPendingTypesChange && (on => onPendingTypesChange(
+                    on ? [...new Set([...pendingTypes, key])] : pendingTypes.filter(t => t !== key), on ? key : null))} />
+                {invalid && <span role="alert" className="text-xs text-red-500 mt-1 block">יש לבחור לפחות יועץ אחד, או לסמן "טרם הוגדר"</span>}
               </div>
             );
           })}

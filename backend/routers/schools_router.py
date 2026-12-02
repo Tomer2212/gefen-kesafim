@@ -65,6 +65,8 @@ from meeting_labels import (
     resolve_participant_role_token,
 )
 from meeting_upload_logic import build_upload_checklist, get_or_create_upload_token, recipient_division_scope
+import advisor_pending
+import advisor_pending_alerts
 import booking_lock
 import booking_requests
 import call_conversations
@@ -276,8 +278,20 @@ class SchoolIn(BaseModel):
     grade_levels: list[str] | None = None
     study_days: list[str] | None = None
     student_count: int | None = None
+    # יועץ מלווה "טרם הוגדר" — advisor types deliberately left without an advisor (advisor_pending.py).
+    advisor_pending_types: list[str] | None = None
     # Not a column — handled by create_school only (excluded from every schools write).
     onboarding: OnboardingIn | None = None
+
+    @field_validator("advisor_pending_types", mode="before")
+    @classmethod
+    def _clean_pending_types(cls, v):
+        if v is None:
+            return None
+        try:
+            return advisor_pending.clean_types(v)
+        except ValueError:
+            raise ValueError("סוג יועץ לא תקין")
 
 
 class SchoolYearAdminDataIn(BaseModel):
@@ -770,15 +784,7 @@ def _slots_for_school(school: dict, service_type: str | None) -> list[str]:
 
 _ONBOARDING_CLIENT_STATUSES = {"active", "inactive", "in_progress", "former"}
 _ONBOARDING_SERVICE_TYPES = {"gefen", "current", "district", "gefen_current", "takuma", "other"}
-MISSING_ADVISOR_MESSAGE = "יש לבחור לפחות יועץ מלווה אחד עבור כל סוג שירות פעיל (גפן/שוטף/מחוז)."
-
-
-def _active_advisor_types(service_type: str | None) -> list[str]:
-    """Typed advisor lists an active client must have — mirrors the frontend's activeServiceTypes."""
-    return {
-        "gefen": ["gefen"], "current": ["current"], "district": ["district"],
-        "gefen_current": ["gefen", "current"], "takuma": ["gefen"],
-    }.get(service_type or "", [])
+MISSING_ADVISOR_MESSAGE = "יש לבחור לפחות יועץ מלווה אחד עבור כל סוג שירות פעיל (גפן/שוטף/מחוז), או לסמן \"טרם הוגדר\"."
 
 
 def _clean_onboarding_advisors(db, user: dict, onboarding: OnboardingIn) -> dict[str, list[str]]:
@@ -801,9 +807,10 @@ def _clean_onboarding_advisors(db, user: dict, onboarding: OnboardingIn) -> dict
 
 
 def _require_onboarding_complete(school: dict, service_type: str | None, client_status: str | None,
-                                 advisors: dict[str, list[str]], check_slots: bool) -> None:
+                                 advisors: dict[str, list[str]], check_slots: bool, pending=None) -> None:
     """The same mandatory fields as adding a school by hand: a meeting coordinator per slot, and
-    an accompanying advisor per active service type when the client is active."""
+    an accompanying advisor per active service type when the client is active — or the type marked
+    "טרם הוגדר" (`pending` = schools.advisor_pending_types)."""
     if check_slots:
         coordinators = school.get("meeting_coordinators") or {}
         missing = [s for s in _slots_for_school(school, service_type) if not coordinators.get(s)]
@@ -812,7 +819,7 @@ def _require_onboarding_complete(school: dict, service_type: str | None, client_
                 "code": "missing_coordinators",
                 "message": f"יש לבחור אחראי/ת לתיאום פגישות עבור: {', '.join(_SLOT_LABELS.get(s, s) for s in missing)}.",
             })
-    if client_status == "active" and any(not advisors.get(t) for t in _active_advisor_types(service_type)):
+    if advisor_pending.required_gaps(service_type, client_status, advisors, pending)["missing"]:
         raise HTTPException(status_code=400, detail={"code": "missing_advisor", "message": MISSING_ADVISOR_MESSAGE})
 
 
@@ -846,6 +853,7 @@ def _apply_onboarding(db, user: dict, school_id: str, onboarding: OnboardingIn, 
         before = school_activity.fetch_typed_advisors(db, table, [school_id])
         db.table(table).upsert([{"advisor_id": i, "school_id": school_id} for i in ids]).execute()
         db.table("advisor_schools").upsert([{"advisor_id": i, "school_id": school_id} for i in ids]).execute()
+        advisor_pending.clear_pending(db, [school_id], t)
         _log_typed_advisor_changes(db, user, t, before, [school_id], source)
         newly_assigned.update(i for i in ids if i not in ((before or {}).get(school_id) or []))
     recipients = [i for i in newly_assigned if i != user["id"]]
@@ -1468,7 +1476,7 @@ def create_school(
     if body.onboarding:
         onboarding_advisors = _clean_onboarding_advisors(db, user, body.onboarding)
         _require_onboarding_complete({}, body.onboarding.service_type, body.onboarding.client_status,
-                                     onboarding_advisors, check_slots=False)
+                                     onboarding_advisors, check_slots=False, pending=body.advisor_pending_types)
     existing = _find_existing_school_by_symbol(db, user["org_id"], body.symbol)
     if existing:
         raise HTTPException(status_code=409, detail={
@@ -1589,6 +1597,61 @@ def bulk_update_school_field(
             else:
                 logger.error("bulk_update_school_field failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+
+
+class AdvisorPendingIn(BaseModel):
+    school_ids: list[str]
+    advisor_type: str
+    pending: bool
+
+
+# Literal path — must stay registered before PUT /{school_id}.
+@router.put("/advisor-pending")
+def set_advisor_pending(
+    body: AdvisorPendingIn,
+    user: Annotated[dict, Depends(get_current_user)],
+    x_client_surface: Annotated[str | None, Header()] = None,
+):
+    """Marks / unmarks one advisor type as "טרם הוגדר" on many schools (ניהול → בתי ספר grid,
+    single cell or bulk). Marking skips a school that has an advisor of that type — the grid
+    removes its advisors first. Returns the schools changed and those skipped."""
+    _require_manager(user)
+    if body.advisor_type not in advisor_pending.ADVISOR_TYPES:
+        raise HTTPException(status_code=400, detail="סוג יועץ לא תקין")
+    if not body.school_ids:
+        raise HTTPException(status_code=400, detail="לא נבחרו בתי ספר")
+    db = get_admin_client()
+    rows = (
+        db.table("schools").select("id, advisor_pending_types")
+        .eq("org_id", user["org_id"]).in_("id", body.school_ids).execute().data or []
+    )
+    with_advisor: set[str] = set()
+    if body.pending and rows:
+        with_advisor = {
+            r["school_id"] for r in db.table(_TYPED_ADVISOR_TABLES[body.advisor_type])
+            .select("school_id").in_("school_id", [r["id"] for r in rows]).execute().data or []
+        }
+    before_by_id = school_activity.fetch_schools(db, [r["id"] for r in rows])
+    updated, skipped = [], []
+    for r in rows:
+        marked = r.get("advisor_pending_types") or []
+        if body.pending and r["id"] in with_advisor:
+            skipped.append(r["id"])
+            continue
+        new = sorted(set(marked) | {body.advisor_type}) if body.pending else [t for t in marked if t != body.advisor_type]
+        if set(new) == set(marked):
+            continue
+        res = db.table("schools").update({"advisor_pending_types": new or None}).eq("id", r["id"]).eq("org_id", user["org_id"]).execute()
+        if res.data:
+            updated.append(res.data[0])
+    school_activity.log_school_activity_bulk(db, [
+        dict(school_id=u["id"], org_id=user["org_id"], actor_id=user["id"],
+             source=school_activity.client_surface(x_client_surface), action="updated",
+             before=before_by_id.get(u["id"]), after=u, fields=("advisor_pending_types",))
+        for u in updated
+    ])
+    return {"updated": [{"school_id": u["id"], "advisor_pending_types": u.get("advisor_pending_types")} for u in updated],
+            "skipped_with_advisor": skipped}
 
 
 @router.put("/{school_id}")
@@ -2887,7 +2950,91 @@ def _replace_gefen_accounts(db, school_id: str, academic_year: str, specs: list[
 
     current_year = gefen_accounts.resolve_year_accounts(db, school_id, DEFAULT_ACADEMIC_YEAR)
     db.table("schools").update({"stage": gefen_accounts.derive_stage(current_year)}).eq("id", school_id).execute()
+    if not catalog and not old and new:
+        _rebuild_goals_after_accounts_defined(db, school_id)
     return {"before": old, "after": [{"division_type": e["division_type"], "covers": e["covers"]} for e in new]}
+
+
+def _rebuild_goals_after_accounts_defined(db, school_id: str) -> None:
+    """A school's first accounts were just saved. Its earlier checks were filed under a
+    division guessed from report codes (יסודי vs חט"ב can't be told apart) and wrote no goals
+    (analyze_router._maybe_auto_update_goals skips a school with no accounts). Per academic
+    year whose accounts are now known: re-file each (division, budget) of the latest checks
+    under the real account in check_metrics, drop automation-only goals and metrics left
+    under a guessed division, and run the goal automation from the latest check — as if that
+    check had just run, with no popup. Non-fatal: never fails the accounts save."""
+    try:
+        from routers.analyze_router import _compute_check_metrics_rows
+        from goals_logic import apply_goal_automation, normalize_metric_rows
+
+        logs = (
+            db.table("check_logs")
+            .select("run_at, academic_year, gefen_account_id, summary")
+            .eq("school_id", school_id)
+            .order("run_at", desc=True)
+            .execute()
+            .data
+        ) or []
+        if not logs:
+            return
+
+        org_flag_on = True
+        try:
+            sch = db.table("schools").select("org_id").eq("id", school_id).single().execute().data or {}
+            if sch.get("org_id"):
+                org = db.table("organizations").select("goal_auto_update_enabled").eq("id", sch["org_id"]).single().execute().data or {}
+                org_flag_on = org.get("goal_auto_update_enabled", True)
+        except Exception:
+            pass
+
+        by_year: dict[str, list[dict]] = {}
+        for log in logs:
+            by_year.setdefault(log.get("academic_year") or DEFAULT_ACADEMIC_YEAR, []).append(log)
+
+        for ay, year_logs in by_year.items():
+            active = {a["division_type"] for a in gefen_accounts.resolve_year_accounts(db, school_id, ay)}
+            if not active:
+                continue  # this year still has no accounts — leave it as it is
+            latest: dict[tuple[str, str], tuple[str, dict]] = {}
+            for log in year_logs:  # newest first: the first hit per combo is its latest check
+                rows = _compute_check_metrics_rows(
+                    school_id, log.get("gefen_account_id"), ay, _pseudo_run_from_summary(log.get("summary")), db=db
+                )
+                for r in rows:
+                    latest.setdefault((r["division_type"], r["budget_name"]), (log.get("run_at"), r))
+
+            guessed = sorted(
+                {r["division_type"] for r in (
+                    db.table("check_metrics").select("division_type")
+                    .eq("school_id", school_id).eq("academic_year", ay).execute().data or []
+                )} - active
+            )
+            if guessed:
+                db.table("check_metrics").delete().eq("school_id", school_id).eq("academic_year", ay).in_("division_type", guessed).execute()
+            for _run_at, row in latest.values():
+                db.table("check_metrics").upsert(row, on_conflict="school_id,division_type,budget_name,academic_year").execute()
+
+            goal_rows = (
+                db.table("school_goals").select("id, division_type, notes")
+                .eq("school_id", school_id).eq("academic_year", ay).execute().data or []
+            )
+            stale_ids = [
+                g["id"] for g in goal_rows
+                if g["division_type"] not in active
+                and not any((n or {}).get("source") == "manual" for n in (g.get("notes") or []))
+            ]
+            if stale_ids:
+                db.table("school_goals").delete().in_("id", stale_ids).execute()
+
+            if not org_flag_on:
+                continue
+            for run_at, row in latest.values():
+                apply_goal_automation(
+                    db, school_id=school_id, metric_rows=normalize_metric_rows([dict(row)]),
+                    check_run_at=run_at, academic_year=ay, org_flag_on=True,
+                )
+    except Exception as exc:
+        logger.warning("_rebuild_goals_after_accounts_defined failed (non-fatal) for school %s: %s", school_id, exc)
 
 
 def _can_complete_directory_copy(db, user: dict, school_id: str) -> bool:
@@ -4086,6 +4233,7 @@ def assign_typed_advisor(
     advisors_before = school_activity.fetch_typed_advisors(db, table, [school_id])
     db.table(table).upsert({"advisor_id": body.advisor_id, "school_id": school_id}).execute()
     db.table("advisor_schools").upsert({"advisor_id": body.advisor_id, "school_id": school_id}).execute()
+    advisor_pending.clear_pending(db, [school_id], service_type)
     _log_typed_advisor_changes(db, user, service_type, advisors_before, [school_id],
                                school_activity.client_surface(x_client_surface))
     try:
@@ -4213,6 +4361,7 @@ def bulk_assign_typed_advisor(
         advisors_before = school_activity.fetch_typed_advisors(db, table, newly_assigned)
         db.table(table).upsert(rows).execute()
         db.table("advisor_schools").upsert(rows).execute()
+        advisor_pending.clear_pending(db, newly_assigned, service_type)
         _log_typed_advisor_changes(db, user, service_type, advisors_before, newly_assigned,
                                    school_activity.client_surface(x_client_surface))
         try:
@@ -5416,6 +5565,8 @@ def _day_phrases(meeting_date: str, today: "date") -> tuple[str, str]:
     one day ahead (Thursday's run absorbing Saturday/Sunday meetings)."""
     from datetime import date, timedelta
     d = date.fromisoformat(meeting_date)
+    if d == today:
+        return "להיום", "היום"
     if d == today + timedelta(days=1):
         return "למחר", "מחר"
     day_name = _HEBREW_WEEKDAY_NAMES[d.weekday()]
@@ -5709,12 +5860,88 @@ def _build_secretary_upload_email_html(recipient_name: str, when_bet: str, schoo
 </html>"""
 
 
+# The reminders run every hour (pg_cron `meeting-send-due-reminders`); Israel time decides.
+# 08:00 is the main send; later hours only find meetings created/moved into the window since.
+REMINDER_FIRST_HOUR = 8
+REMINDER_LAST_HOUR = 20
+REMINDER_SAME_DAY_MIN_LEAD_MINUTES = 180
+REMINDER_CLAIM_STALE_MINUTES = 10
+# A row from before meeting_reminders.meeting_date existed counts for a date only if it was
+# sent this close before it (Thursday's run reaches Sunday = 3 days ahead).
+_LEGACY_REMINDER_LOOKBACK_DAYS = 4
+
+
+def _reminder_now() -> datetime:
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("Asia/Jerusalem"))
+
+
+def _reminder_window_open(now_il: datetime) -> bool:
+    """Sun-Thu (Python weekday 6, 0-3), 08:00 through the 20:00 run."""
+    return now_il.weekday() in (6, 0, 1, 2, 3) and REMINDER_FIRST_HOUR <= now_il.hour <= REMINDER_LAST_HOUR
+
+
+def _same_day_far_enough(meeting: dict, now_il: datetime) -> bool:
+    """A meeting of today is reminded only when it has a start time at least 3 hours away."""
+    try:
+        hh, mm = str(meeting.get("start_time") or "").split(":")[:2]
+        start = now_il.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+    except (ValueError, TypeError):
+        return False
+    return start - now_il >= timedelta(minutes=REMINDER_SAME_DAY_MIN_LEAD_MINUTES)
+
+
+def _reminded_for_date(rows: list, meeting_date: str) -> bool:
+    """True when meeting_reminders already holds a row for the meeting's current date."""
+    target = date.fromisoformat(meeting_date)
+    for r in rows:
+        if r.get("meeting_date"):
+            if str(r["meeting_date"])[:10] == meeting_date:
+                return True
+            continue
+        try:
+            sent_on = date.fromisoformat(str(r.get("sent_at") or "")[:10])
+        except ValueError:
+            continue
+        if target - timedelta(days=_LEGACY_REMINDER_LOOKBACK_DAYS) <= sent_on <= target:
+            return True
+    return False
+
+
+def _claim_meeting_reminder(db, meeting_id: str, meeting_date: str) -> bool:
+    """Takes the (meeting, date) claim; False = another run has it. A claim left unfinished by
+    a run that died mid-send (older than 10 min) is taken over once; a finished one never is —
+    even if logging its rows failed, which would otherwise resend every hour."""
+    row = {"meeting_id": meeting_id, "meeting_date": meeting_date}
+    for attempt in range(2):
+        try:
+            db.table("meeting_reminder_claims").insert(row).execute()
+            return True
+        except Exception as exc:
+            if "duplicate" not in str(exc).lower() and "23505" not in str(exc):
+                logger.error("send_due_reminders: claim failed for meeting %s: %s", meeting_id, exc)
+                return False
+            if attempt:
+                return False
+            cutoff = (datetime.now(timezone.utc) - timedelta(minutes=REMINDER_CLAIM_STALE_MINUTES)).isoformat()
+            try:
+                db.table("meeting_reminder_claims").delete() \
+                    .eq("meeting_id", meeting_id).eq("meeting_date", meeting_date) \
+                    .lt("claimed_at", cutoff).is_("finished_at", "null").execute()
+            except Exception as del_exc:
+                logger.warning("send_due_reminders: stale claim cleanup failed for %s: %s", meeting_id, del_exc)
+                return False
+    return False
+
+
 @router.post("/meetings/send-due-reminders")
 def send_due_reminders(request: Request, school_id: str | None = None):
-    """Cron-triggered (GitHub Actions, daily Sun-Thu). Sends a reminder email
-    to each participant of meetings scheduled for the relevant 'due' date(s),
-    per _due_meeting_dates(). Tracked per-recipient in meeting_reminders so a
-    meeting is only ever attempted once and per-recipient failures are visible.
+    """Cron-triggered every hour (pg_cron; GitHub Actions as a backup); sends only Sun-Thu
+    08:00-20:00 Israel time. Sends a reminder email to each participant of meetings scheduled
+    for the 'due' date(s) per _due_meeting_dates(), plus today's meetings at least 3 hours
+    ahead. Tracked per-recipient in meeting_reminders with the meeting's date, so a meeting is
+    attempted once per date — a moved meeting is reminded again for its new date — and
+    per-recipient failures are visible. meeting_reminder_claims keeps overlapping runs apart.
 
     `school_id` is an optional manual-testing filter (NOT used by the real cron
     trigger, which never passes it): when set, only that school's due meetings
@@ -5723,11 +5950,13 @@ def send_due_reminders(request: Request, school_id: str | None = None):
     if not CRON_SECRET or request.headers.get("X-Cron-Secret") != CRON_SECRET:
         raise HTTPException(status_code=401, detail="unauthorized")
 
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
-    today_il = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
-    due_dates = [d.isoformat() for d in _due_meeting_dates(today_il)]
+    now_il = _reminder_now()
+    today_il = now_il.date()
+    # The manual test filter (school_id) is never held back by the send window.
+    if not school_id and not _reminder_window_open(now_il):
+        return {"ok": True, "sent": 0, "failed": 0, "skipped_meetings": 0, "outside_hours": True}
+    # Tomorrow (Thursday: through Sunday) + today's meetings still far enough ahead.
+    due_dates = [d.isoformat() for d in _due_meeting_dates(today_il)] + [today_il.isoformat()]
 
     meetings = []
     for attempt in range(2):
@@ -5752,6 +5981,31 @@ def send_due_reminders(request: Request, school_id: str | None = None):
             else:
                 logger.error("send_due_reminders failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת")
+
+    meetings = [
+        m for m in meetings
+        if m["meeting_date"] != today_il.isoformat() or _same_day_far_enough(m, now_il)
+    ]
+    # A שוטף meeting with its toggle off has nobody to email (no file request for שוטף).
+    meetings = [m for m in meetings if m.get("reminder_enabled") or m.get("meeting_service_type") != "current"]
+
+    # Hourly runs: drop every meeting already handled for its CURRENT date before loading
+    # anything else, so a run with no new/moved meeting costs just these two small queries.
+    # A meeting moved after its reminder has no row for the new date → it is due again.
+    if meetings:
+        try:
+            db = get_admin_client()
+            r_rows = (
+                db.table("meeting_reminders").select("meeting_id, meeting_date, sent_at")
+                .in_("meeting_id", [m["id"] for m in meetings]).execute().data or []
+            )
+        except Exception as exc:
+            logger.error("send_due_reminders: sent-reminders lookup failed: %s", exc, exc_info=True)
+            raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת")
+        rows_by_meeting: dict[str, list] = {}
+        for r in r_rows:
+            rows_by_meeting.setdefault(r["meeting_id"], []).append(r)
+        meetings = [m for m in meetings if not _reminded_for_date(rows_by_meeting.get(m["id"], []), m["meeting_date"])]
 
     if not meetings:
         return {"ok": True, "sent": 0, "failed": 0, "skipped_meetings": 0}
@@ -5883,10 +6137,6 @@ def send_due_reminders(request: Request, school_id: str | None = None):
                 continue
 
             db = get_admin_client()
-            already = db.table("meeting_reminders").select("id").eq("meeting_id", m["id"]).execute()
-            if already.data:
-                skipped_meetings += 1
-                continue
 
             when_lamed, when_bet = _day_phrases(m["meeting_date"], today_il)
             advisor_name = _hebrew_join([advisor_names_map.get(aid) for aid in (m.get("advisor_ids") or [])])
@@ -5910,6 +6160,11 @@ def send_due_reminders(request: Request, school_id: str | None = None):
             has_upload_contact = bool(upload_contacts_by_email)
             if not row_on and not (upload_request_on and has_upload_contact):
                 # Nothing to send for this meeting — skip before touching meeting_reminders.
+                continue
+
+            # Two overlapping runs (pg_cron + the GitHub backup) must never both send.
+            if not _claim_meeting_reminder(db, m["id"], m["meeting_date"]):
+                skipped_meetings += 1
                 continue
 
             for p in participants:
@@ -5937,6 +6192,7 @@ def send_due_reminders(request: Request, school_id: str | None = None):
                     try:
                         db.table("meeting_reminders").insert({
                             "meeting_id": m["id"], "school_id": m["school_id"],
+                            "meeting_date": m["meeting_date"],
                             "recipient_email": email_addr, "recipient_name": p.get("name"),
                             "recipient_role": _participant_role_label(p, school),
                             "message_type": "upload_request" if is_upload_contact else "reminder",
@@ -6027,6 +6283,7 @@ def send_due_reminders(request: Request, school_id: str | None = None):
                     db.table("meeting_reminders").insert({
                         "meeting_id": m["id"],
                         "school_id": m["school_id"],
+                        "meeting_date": m["meeting_date"],
                         "recipient_email": email_addr,
                         "recipient_name": p.get("name"),
                         "recipient_role": _participant_role_label(p, school),
@@ -6040,6 +6297,10 @@ def send_due_reminders(request: Request, school_id: str | None = None):
                 except Exception as log_exc:
                     logger.error("send_due_reminders: failed to log reminder for meeting %s / %s: %s",
                                  m["id"], email_addr, log_exc)
+            try:
+                db.table("meeting_reminder_claims").update({"finished_at": datetime.now(timezone.utc).isoformat()})                     .eq("meeting_id", m["id"]).eq("meeting_date", m["meeting_date"]).execute()
+            except Exception as fin_exc:
+                logger.error("send_due_reminders: failed to mark claim finished for meeting %s: %s", m["id"], fin_exc)
         except Exception as exc:
             logger.error("send_due_reminders: meeting %s failed: %s", m["id"], exc, exc_info=True)
 
@@ -6475,7 +6736,7 @@ def get_meeting_reminder_status(
         try:
             db = get_admin_client()
             m_res = (
-                db.table("meetings").select("school_id, schools!inner(id, restrict_access_to, org_id)")
+                db.table("meetings").select("school_id, meeting_date, schools!inner(id, restrict_access_to, org_id)")
                 .eq("id", meeting_id).eq("schools.org_id", user["org_id"]).execute()
             )
             if not m_res.data:
@@ -6485,12 +6746,16 @@ def get_meeting_reminder_status(
                 return {"reminders": []}
             res = (
                 db.table("meeting_reminders")
-                .select("recipient_email, recipient_name, status, error_message, sent_at")
+                .select("recipient_email, recipient_name, status, error_message, sent_at, meeting_date")
                 .eq("meeting_id", meeting_id)
                 .order("sent_at")
                 .execute()
             )
-            return {"reminders": res.data or []}
+            # The row's badge describes the meeting's current date: a send for a date the
+            # meeting was moved from isn't "sent" for it (the popover still lists it).
+            current = m_res.data[0].get("meeting_date")
+            rows = [r for r in (res.data or []) if not r.get("meeting_date") or r["meeting_date"] == current]
+            return {"reminders": rows}
         except Exception as exc:
             if attempt == 0:
                 reset_admin_client()
@@ -6535,6 +6800,25 @@ def list_profile_update_requests(user: Annotated[dict, Depends(get_current_user)
 # in registration order, so a literal route registered after this one would
 # never be reached; the request would hit get_school(school_id="...") instead
 # and fail with a Postgres "invalid input syntax for type uuid" error.
+
+# Literal path — must stay registered before GET /{school_id}.
+@router.get("/advisor-pending")
+def list_advisor_pending_schools(user: Annotated[dict, Depends(get_current_user)]):
+    """Client schools whose accompanying advisor is "טרם הוגדר" (or missing) — the daily popup /
+    bell row of owners and managers, read live (advisor_pending_alerts.schools_without_advisor)."""
+    _require_manager(user)
+    for attempt in range(2):
+        try:
+            return {"schools": advisor_pending_alerts.schools_without_advisor(get_admin_client(), user["org_id"])}
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("list_advisor_pending_schools attempt 1 failed: %s — resetting and retrying", exc)
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("list_advisor_pending_schools failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+
 
 @router.get("/{school_id}")
 def get_school(
@@ -9231,7 +9515,7 @@ def _recompute_meeting_call_activity(db, org_id: str, school_id: str, meeting_da
     existing = []
     if call_ids:
         existing = (
-            db.table("meeting_call_links").select("call_id, source")
+            db.table("meeting_call_links").select("call_id, source, meeting_id")
             .eq("org_id", org_id).in_("call_id", call_ids).execute()
         ).data or []
     manual_call_ids = {r["call_id"] for r in existing if r.get("source") == "manual"}
@@ -9273,7 +9557,14 @@ def _recompute_meeting_call_activity(db, org_id: str, school_id: str, meeting_da
         db.table("meeting_call_links").upsert(rows, on_conflict="org_id,call_id").execute()
 
     meeting_ids = [m["id"] for m in meetings_for_day]
-    for mid in meeting_ids:
+    # A call is in one meeting only: one linked to another card too (e.g. a district and a
+    # school) moves here, and the meeting it left must drop it from its totals as well.
+    moved_ids = {r["call_id"] for r in rows}
+    left_meetings = {
+        r["meeting_id"] for r in existing
+        if r["call_id"] in moved_ids and r.get("meeting_id") and r["meeting_id"] not in meeting_ids
+    }
+    for mid in [*meeting_ids, *sorted(left_meetings)]:
         _recompute_meeting_aggregates(db, mid)
     return meeting_ids
 
@@ -11571,6 +11862,15 @@ def send_direct_coordination_request(
     if not school_res.data:
         raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
     school = school_res.data[0]
+    # יועץ מלווה "טרם הוגדר": a link offers an advisor's calendar — none for those meetings yet.
+    if school.get("advisor_pending_types"):
+        lists = {t: [r["advisor_id"] for r in db.table(table).select("advisor_id").eq("school_id", school_id).execute().data or []]
+                 for t, table in _TYPED_ADVISOR_TABLES.items()}
+        if advisor_pending.blocked_parts([r.meeting_service_type for r in body.ranges], lists, school["advisor_pending_types"]):
+            raise HTTPException(status_code=400, detail={
+                "code": "advisor_pending",
+                "message": "היועץ המלווה של בית הספר טרם הוגדר — לא ניתן לשלוח קישור לקביעת פגישה. יש להגדיר יועץ מלווה בכרטיס בית הספר.",
+            })
 
     import task_logic  # local import — task_logic imports from this module at module level
 
@@ -13405,21 +13705,26 @@ def set_meeting_automations(body: MeetingAutomationsIn, user: Annotated[dict, De
 # bell notifications / popups, and the status update from them.
 
 @router.get("/meetings/overdue-status/popup-due")
-def get_overdue_popup_due(user: Annotated[dict, Depends(get_current_user)]):
-    """Polled every minute by the sidebar — one small query, never raises (§9)."""
+def get_overdue_popup_due(user: Annotated[dict, Depends(get_current_user)], include_advisor_pending: bool = False):
+    """Polled every minute by the sidebar — one small query, never raises (§9). The daily
+    "יועץ מלווה טרם הוגדר" popup is checked only when asked (the sidebar asks every 5 minutes)."""
     for attempt in range(2):
         try:
-            due = overdue_status_alerts.popups_due(get_admin_client(), user["org_id"], user["id"],
-                                                   overdue_status_alerts.il_now())
+            db = get_admin_client()
+            due = overdue_status_alerts.popups_due(db, user["org_id"], user["id"], overdue_status_alerts.il_now())
+            is_manager = user["role"] in ("owner", "manager")
+            # The daily "יועץ מלווה טרם הוגדר" popup rides on the same poll (no second request a minute).
             return {"popup_due": overdue_status_alerts.KIND_PERSONAL in due,
-                    "summary_popup_due": user["role"] in ("owner", "manager") and overdue_status_alerts.KIND_SUMMARY in due}
+                    "summary_popup_due": is_manager and overdue_status_alerts.KIND_SUMMARY in due,
+                    "advisor_pending_popup_due": bool(include_advisor_pending and is_manager
+                                                      and advisor_pending_alerts.popup_due(db, user["org_id"], user["id"]))}
         except Exception as exc:
             if attempt == 0:
                 reset_admin_client()
                 time.sleep(0.1)
             else:
                 logger.warning("get_overdue_popup_due failed after 2 attempts: %s", exc)
-    return {"popup_due": False, "summary_popup_due": False}
+    return {"popup_due": False, "summary_popup_due": False, "advisor_pending_popup_due": False}
 
 
 @router.get("/meetings/overdue-status/my")
@@ -13470,10 +13775,13 @@ class OverduePopupShownIn(BaseModel):
 
 @router.post("/meetings/overdue-status/popup-shown")
 def mark_overdue_popup_shown(body: OverduePopupShownIn, user: Annotated[dict, Depends(get_current_user)]):
-    if body.kind not in (overdue_status_alerts.KIND_PERSONAL, overdue_status_alerts.KIND_SUMMARY):
+    if body.kind not in (overdue_status_alerts.KIND_PERSONAL, overdue_status_alerts.KIND_SUMMARY, "advisor_pending"):
         raise HTTPException(status_code=400, detail="סוג לא תקין")
     try:
-        overdue_status_alerts.mark_popup_shown(get_admin_client(), user["org_id"], user["id"], body.kind)
+        if body.kind == "advisor_pending":
+            advisor_pending_alerts.mark_popup_shown(get_admin_client(), user["org_id"], user["id"])
+        else:
+            overdue_status_alerts.mark_popup_shown(get_admin_client(), user["org_id"], user["id"], body.kind)
     except Exception as exc:
         logger.warning("mark_overdue_popup_shown failed (non-fatal): %s", exc)
     return {"ok": True}

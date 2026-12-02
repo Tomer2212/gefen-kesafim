@@ -227,3 +227,19 @@ def test_new_hours_on_a_future_day_schedule_nothing(monkeypatch):
     env.meeting("m1", day=TOMORROW)
     before = {"meeting_date": TOMORROW, "school_id": SCHOOL, "meeting_service_type": None}
     assert _put(monkeypatch, env, before, sr.MeetingIn(start_time="13:30")) == []
+
+
+def test_call_moving_to_another_school_meeting_leaves_the_old_total(monkeypatch):
+    # A call linked to two cards (district + school) sits in one meeting; when it moves, the
+    # meeting it left must not keep showing its minutes (2026-12-01, ברל כצנלסון / מחוז צפון).
+    env = Env(monkeypatch)
+    env.meeting("m_other", school_id=OTHER_SCHOOL)
+    env.link("m_other", "a", school_id=OTHER_SCHOOL)
+    sr._recompute_meeting_aggregates(env.db, "m_other")
+    assert env.seconds("m_other") == 600
+    env.calls[(SCHOOL, DAY)] = [call("a")]
+    env.meeting("m1")
+    sr._resync_meeting_calls_after_move(ORG, "m1")
+    assert env.links() == {"a": "m1"}
+    assert env.seconds("m1") == 600
+    assert env.seconds("m_other") == 0

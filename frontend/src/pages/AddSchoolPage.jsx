@@ -340,6 +340,8 @@ export default function AddSchoolPage() {
   // its "פרטי ליווי" fields).
   const schoolStage = deriveStage(accountsDraft);
   const [typedAdvisorIds, setTypedAdvisorIds] = useState({ gefen: [], current: [], district: [] });
+  // יועץ מלווה "טרם הוגדר" per type (schools.advisor_pending_types) — kept only while a type has no advisor.
+  const [pendingAdvisorTypes, setPendingAdvisorTypes] = useState([]);
   const [yearAdminForm, setYearAdminForm] = useState({
     client_status: null, service_type: null, order_method: [], order_method_other_text: null, order_amount_gefen: null,
     meeting_allocation_gefen: null, meeting_allocation_current: null, meeting_allocation_district: null,
@@ -446,10 +448,12 @@ export default function AddSchoolPage() {
     if (!schoolForm.name || validateSymbol(schoolForm.symbol)) return;
     if (existingSymbols.includes(schoolForm.symbol)) return;
     const requiredTypes = activeServiceTypes(yearAdminForm.service_type);
-    if (yearAdminForm.client_status === "active" && requiredTypes.some(t => typedAdvisorIds[t].length === 0)) {
-      setSaveError("יש לבחור לפחות יועץ מלווה אחד עבור כל סוג שירות פעיל (גפן/שוטף/מחוז).");
+    if (yearAdminForm.client_status === "active"
+        && requiredTypes.some(t => typedAdvisorIds[t].length === 0 && !pendingAdvisorTypes.includes(t))) {
+      setSaveError('יש לבחור לפחות יועץ מלווה אחד עבור כל סוג שירות פעיל (גפן/שוטף/מחוז), או לסמן "טרם הוגדר".');
       return;
     }
+    const pendingToSave = pendingAdvisorTypes.filter(t => !typedAdvisorIds[t]?.length);
     if (validateCoversList(accountsDraft.map(d => d.covers))) return;
     if (schoolForm.principal_phone    && validateSecretaryPhone(schoolForm.principal_phone))    return;
     if (schoolForm.secretary_phone    && validateSecretaryPhone(schoolForm.secretary_phone))    return;
@@ -525,7 +529,8 @@ export default function AddSchoolPage() {
             typed_advisors: typedAdvisorIds,
           },
         };
-        res = await axios.post("/schools/", { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, stage: null, student_count: studentCountValue, ...onboarding }, SURFACE_HEADERS);
+        res = await axios.post("/schools/", { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, stage: null, student_count: studentCountValue,
+          ...(pendingToSave.length ? { advisor_pending_types: pendingToSave } : {}), ...onboarding }, SURFACE_HEADERS);
       } catch (err) {
         const detail = err?.response?.data?.detail;
         if (err?.response?.status === 409 && detail?.code === "duplicate_symbol") {
@@ -1150,7 +1155,8 @@ export default function AddSchoolPage() {
                   <div className="grid grid-cols-3 gap-4">
                   {TYPED_SERVICE_TYPES.map(({ key, label }) => {
                     const isRequired = activeServiceTypes(yearAdminForm.service_type).includes(key);
-                    const invalid = triedSave && isRequired && typedAdvisorIds[key].length === 0;
+                    const isPending = pendingAdvisorTypes.includes(key) && typedAdvisorIds[key].length === 0;
+                    const invalid = triedSave && isRequired && typedAdvisorIds[key].length === 0 && !isPending;
                     return (
                       <div key={key} className="bg-slate-50/70 border border-slate-200/70 rounded-xl p-3">
                         <p className="text-sm font-semibold text-slate-700 text-center mb-3">
@@ -1161,9 +1167,13 @@ export default function AddSchoolPage() {
                           <div className="py-0.5">
                             <AdvisorSearch compact schoolId="new" selectedIds={typedAdvisorIds[key]} users={users} loadingUsers={loadingUsers}
                               onChange={ids => setTypedAdvisorIds(p => ({ ...p, [key]: ids }))}
-                              invalid={invalid} />
+                              invalid={invalid} pending={isPending}
+                              onPendingChange={on => {
+                                if (on) setTypedAdvisorIds(p => ({ ...p, [key]: [] }));
+                                setPendingAdvisorTypes(p => on ? [...new Set([...p, key])] : p.filter(t => t !== key));
+                              }} />
                             {invalid && (
-                              <span className="text-xs text-red-500 mt-1 block" role="alert">יש לבחור לפחות יועץ אחד</span>
+                              <span className="text-xs text-red-500 mt-1 block" role="alert">יש לבחור לפחות יועץ אחד, או לסמן "טרם הוגדר"</span>
                             )}
                           </div>
 

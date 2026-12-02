@@ -2,10 +2,10 @@ name: Send Due Meeting Reminders
 
 on:
   schedule:
-    # 03:00 UTC, Sunday-Thursday only (day-of-week: 0=Sunday ... 4=Thursday).
-    # The endpoint computes "today" using Asia/Jerusalem time itself, so the
-    # exact UTC firing time doesn't need to track DST.
-    - cron: '0 3 * * 0-4'
+    # BACKUP only — the real trigger is pg_cron `meeting-send-due-reminders` (every hour).
+    # The endpoint decides by Israel time (Sun-Thu 08:00-20:00) and claims each meeting,
+    # so these runs (GitHub's schedule lags hours) only ever fill a gap, never resend.
+    - cron: '30 6,10,14 * * 0-4'
   workflow_dispatch: {}
 
 jobs:

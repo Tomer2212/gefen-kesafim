@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 # Corporate mail scanners fetch images right after delivery — not a real open.
 MIN_SECONDS_BEFORE_OPEN_COUNTS = 15
-OPEN_TRACKED_TABLES = ("meeting_reminders", "meeting_upload_followups")
+OPEN_TRACKED_TABLES = ("meeting_reminders", "meeting_upload_followups", "check_file_requests")
 
 
 def add_open_pixel(html: str) -> tuple[str, str | None]:

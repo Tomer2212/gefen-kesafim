@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { advisorColumnNames } from "../constants/advisorPending";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
@@ -671,9 +672,9 @@ function computeFilterValues(school, combo, meetingsStats, activeSummaryBudget, 
   out.order_amount_gefen = school.order_amount_gefen ?? null;
   // Multi-value columns — array of displayed strings (empty array = blank).
   out.order_method = (school.order_method || []).map(v => ORDER_METHOD_LABEL[v] || v);
-  out.advisor_gefen = (school.advisors_gefen || []).map(p => p.full_name || p.email);
-  out.advisor_current = (school.advisors_current || []).map(p => p.full_name || p.email);
-  out.advisor_district = (school.advisors_district || []).map(p => p.full_name || p.email);
+  out.advisor_gefen = advisorColumnNames(school, "gefen");
+  out.advisor_current = advisorColumnNames(school, "current");
+  out.advisor_district = advisorColumnNames(school, "district");
   out.advisor_all = allTypedAdvisorNames(school);
   out.principal_name = principalNames(school);
   out.secretary_name = school.secretary_name || null;
@@ -854,11 +855,11 @@ function renderCell(school, key, meetingsStats = {}, combo = null, activeSummary
   }
   switch (key) {
     case "advisor_gefen":
-      return (school.advisors_gefen || []).map(p => p.full_name || p.email).join(", ") || "—";
+      return advisorColumnNames(school, "gefen").join(", ") || "—";
     case "advisor_current":
-      return (school.advisors_current || []).map(p => p.full_name || p.email).join(", ") || "—";
+      return advisorColumnNames(school, "current").join(", ") || "—";
     case "advisor_district":
-      return (school.advisors_district || []).map(p => p.full_name || p.email).join(", ") || "—";
+      return advisorColumnNames(school, "district").join(", ") || "—";
     case "advisor_all":
       return allTypedAdvisorNames(school).join(", ") || "—";
     case "principal_name":

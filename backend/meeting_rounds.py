@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime, timedelta, timezone
 
+import advisor_pending
 import meeting_plan
 import meeting_rules
 import task_logic
@@ -20,8 +21,8 @@ import task_logic
 _log = logging.getLogger(__name__)
 
 # The order is the funnel's; a school's status is the first that applies.
-STATUSES = ("done", "booked", "partial", "opened", "requested", "problem", "untouched", "self_scheduled",
-            "not_needed", "excluded")
+STATUSES = ("done", "booked", "partial", "opened", "requested", "problem", "advisor_pending", "untouched",
+            "self_scheduled", "not_needed", "excluded")
 _REQUEST_PROBLEM_SKIPS = {"missing_contact", "coordinator_conflict", "incomplete_meeting_config", "opted_out"}
 # Card advisor lists each meeting type's advisor comes from (takuma: the גפן list).
 _ADVISOR_LISTS = {"gefen": ["gefen"], "current": ["current"], "district": ["district"],
@@ -533,6 +534,11 @@ def school_status(
         for p in parts:
             p["required"] = p["booked"] = 0
     missing_parts = [p for p in parts if p["booked"] < p["required"]]
+    # יועץ מלווה "טרם הוגדר" (advisor_pending.py): no link can be sent for these parts until the
+    # card has an advisor — the school waits here instead of reading as "no request was sent".
+    pending_parts = advisor_pending.blocked_parts([p["type"] for p in missing_parts], lists,
+                                                  school.get("advisor_pending_types"))
+    only_pending_missing = bool(missing_parts) and all(p["type"] in pending_parts for p in missing_parts)
     # Meetings in the round's dates that don't count under its rule (short ones, or decided so).
     counting = cond.get("counting")
     uncounted = []
@@ -562,6 +568,8 @@ def school_status(
         status = "done" if meetings and all(m.get("status") == "completed" for m in meetings) else "booked"
     elif have > 0:
         status = "partial"
+    elif only_pending_missing and not link_open:
+        status = "advisor_pending"
     elif msg and msg.get("status") == "failed":
         status = "problem"
     elif msg and msg.get("status") in ("sent", "pending", "sending", "outlook_pending"):
@@ -604,8 +612,11 @@ def school_status(
             "physical" if any(p["physical"] for p in missing_parts) else "remote"),
         # Still missing a meeting and no live request asks for it — nothing will happen unless a
         # task is created for it (the dashboard's warning).
-        "needs_request": (status in ("partial", "untouched") and not all_asked)
-                         or (status in ("opened", "requested") and link_open and not all_asked),
+        "needs_request": not only_pending_missing and (
+            (status in ("partial", "untouched") and not all_asked)
+            or (status in ("opened", "requested") and link_open and not all_asked)),
+        # Missing meetings that wait for an accompanying advisor ("טרם הוגדר") — no link for them.
+        "advisor_pending_parts": pending_parts,
         # Advisors of a part with several card advisors not chosen yet (the task's pre-check asks):
         # whether they're needed (e.g. their field days) isn't known until then.
         "advisor_choice_open_ids": sorted(open_ids),

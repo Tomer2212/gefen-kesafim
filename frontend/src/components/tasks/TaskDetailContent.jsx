@@ -1104,6 +1104,13 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
                               בית הספר ביקש הסרה מרשימת התפוצה — לא נשלחה הודעה, עד ששדה "סטטוס לקוח" יהפוך ל"פעיל".
                             </div>
                           </span>
+                        ) : r.skip_reason === "advisor_pending" ? (
+                          <span className="relative group inline-block">
+                            <span className="text-amber-600 font-medium text-xs cursor-default">יועץ טרם הוגדר</span>
+                            <div className="pointer-events-none absolute -top-2 right-full mr-1 opacity-0 group-hover:opacity-100 transition-opacity bg-amber-400 text-amber-950 text-[11px] font-medium px-2 py-1.5 rounded-md shadow-lg whitespace-nowrap z-10 text-right">
+                              היועץ המלווה של בית הספר טרם הוגדר — לא נשלח קישור. יש להגדיר יועץ בכרטיס בית הספר.
+                            </div>
+                          </span>
                         ) : (
                           <span className="text-slate-300 text-xs">—</span>
                         )

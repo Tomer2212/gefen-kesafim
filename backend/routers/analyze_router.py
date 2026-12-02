@@ -606,6 +606,39 @@ def _start_meeting_check(db, meeting: dict, academic_year: str, user_id: str, ba
     uploaded_files = files_res.data or []
     if not uploaded_files:
         raise HTTPException(status_code=400, detail="לא נמצאו קבצים שהועלו עבור פגישה זו ועבור שנת הלימודים המבוקשת")
+    rerun = {"kind": "meeting", "meeting_id": meeting_id, "academic_year": academic_year,
+             "user_id": user_id, "auto_retried": auto_retried}
+    return _start_uploaded_files_check(db, meeting["school_id"], uploaded_files, academic_year, user_id, background_tasks, rerun)
+
+
+@router.post("/check-file-requests/{batch_id}/run-check")
+def run_check_from_file_request(batch_id: str, background_tasks: BackgroundTasks, user: dict = Depends(get_current_user)):
+    """"הרץ בדיקה" for files a school uploaded through a check file request ("בקשת קבצים לבדיקה")."""
+    db = get_admin_client()
+    return {"run_id": _start_file_request_check(db, batch_id, user, background_tasks)}
+
+
+def _start_file_request_check(db, batch_id: str, user: dict, background_tasks: BackgroundTasks, auto_retried: bool = False) -> str:
+    batch = db.table("check_file_requests").select("school_id, academic_year").eq("batch_id", batch_id).limit(1).execute().data
+    if not batch:
+        raise HTTPException(status_code=404, detail="הבקשה לא נמצאה")
+    _check_school_access(db, user, batch[0]["school_id"])
+    academic_year = batch[0]["academic_year"]
+    uploaded_files = (
+        db.table("check_request_files").select("storage_key, original_filename, identified_type")
+        .eq("batch_id", batch_id).eq("academic_year", academic_year).execute().data or []
+    )
+    if not uploaded_files:
+        raise HTTPException(status_code=400, detail="עדיין לא הועלו קבצים בבקשה זו")
+    rerun = {"kind": "file_request", "batch_id": batch_id, "academic_year": academic_year,
+             "user_id": user["id"], "auto_retried": auto_retried}
+    return _start_uploaded_files_check(db, batch[0]["school_id"], uploaded_files, academic_year, user["id"], background_tasks, rerun)
+
+
+def _start_uploaded_files_check(db, school_id: str, uploaded_files: list[dict], academic_year: str, user_id: str,
+                                background_tasks: BackgroundTasks, rerun: dict) -> str:
+    """Starts a background check from files a school uploaded through a public link (a meeting's,
+    or a check file request's) and returns its run_id."""
     # The portal used to accept unidentified files, and _classify_files() fails the whole run
     # on any such file — so one stray PDF would make the check impossible to ever run. They're
     # left out here and named in the completion popup.
@@ -641,13 +674,12 @@ def _start_meeting_check(db, meeting: dict, academic_year: str, user_id: str, ba
 
     _update_run(run_id, {
         "status": "processing",
-        "_school_ctx": {"school_id": meeting["school_id"]},
-        "_rerun": {"kind": "meeting", "meeting_id": meeting_id, "academic_year": academic_year,
-                   "user_id": user_id, "auto_retried": auto_retried},
+        "_school_ctx": {"school_id": school_id},
+        "_rerun": rerun,
     })
     background_tasks.add_task(
         _run_meeting_check_and_notify, run_id, all_paths, run_dir,
-        user_id, meeting["school_id"], academic_year, skipped_files,
+        user_id, school_id, academic_year, skipped_files,
     )
     return run_id
 
@@ -806,6 +838,11 @@ def _restart_run(run: dict, user_id: str, background_tasks: BackgroundTasks, aut
         if not rows:
             raise HTTPException(status_code=404, detail="הפגישה לא נמצאה")
         return _start_meeting_check(db, rows[0], args.get("academic_year"), user_id, background_tasks, auto_retried=auto_retried)
+    if args.get("kind") == "file_request":
+        users = db.table("profiles").select("id, org_id, role").eq("id", user_id).execute().data
+        if not users:
+            raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
+        return _start_file_request_check(db, args.get("batch_id"), users[0], background_tasks, auto_retried=auto_retried)
 
     stored = [sp for sp in (run.get("stored_file_paths") or []) if isinstance(sp, dict)]
     if args.get("kind") != "upload" or not stored or len(stored) != args.get("file_count"):
@@ -874,7 +911,7 @@ def sweep_interrupted_runs(request: Request, background_tasks: BackgroundTasks):
             continue
         settled += 1
         args = run.get("_rerun") or {}
-        if run.get("status") != "interrupted" or args.get("kind") != "meeting":
+        if run.get("status") != "interrupted" or args.get("kind") not in ("meeting", "file_request"):
             continue
         school_id = (run.get("_school_ctx") or {}).get("school_id")
         if not args.get("auto_retried"):
@@ -2050,6 +2087,11 @@ def _maybe_auto_update_goals(db, school_id: str, gefen_account_id: str | None, a
             except Exception:
                 org_flag_on = True
         if not org_flag_on:
+            return
+        # No accounts: the division would be a guess (יסודי vs חט"ב share report codes) and
+        # the יעדים tab can't show it. Goals are filled once accounts are set
+        # (schools_router._rebuild_goals_after_accounts_defined).
+        if gefen_accounts.has_no_accounts(db, school_id):
             return
 
         metric_rows = normalize_metric_rows(_compute_check_metrics_rows(school_id, gefen_account_id, academic_year, run, db=db))

@@ -11,6 +11,7 @@ import DirectStyleDateInput from "../tasks/DirectStyleDateInput";
 import { formatDateDMY } from "../tasks/taskShared";
 import { ACADEMIC_YEARS, DEFAULT_ACADEMIC_YEAR } from "../../constants/academicYears";
 import { MEETING_TYPE_OPTIONS } from "./constants";
+import { ADVISOR_PENDING_LINK_MESSAGE, blockedMeetingTypes } from "../../constants/advisorPending";
 
 const SERVICE_TYPE_OPTIONS = [
   { value: "gefen", label: "גפן" },
@@ -331,6 +332,7 @@ export function DirectCoordinationModal({ school: initialSchool, advisors, onClo
   function validate() {
     for (const r of ranges) {
       if (!r.serviceType) return "יש לבחור סוג פגישה (גפן/שוטף/מחוז/תקומה) לכל טווח";
+      if (blockedMeetingTypes(school, [r.serviceType]).length) return ADVISOR_PENDING_LINK_MESSAGE;
       if (resolveRangeAdvisorIds(r, school).length === 0) return "יש לבחור יועץ מבצע לכל פגישה";
       const openChoice = openAdvisorChoiceParts(r, school)[0];
       if (openChoice) {
@@ -451,7 +453,8 @@ export function DirectCoordinationModal({ school: initialSchool, advisors, onClo
       setSentInfo({ bookingUrls: res.data.booking_urls || [] });
       onSent?.();
     } catch (err) {
-      setError(err?.response?.data?.detail || "שליחת הבקשה נכשלה, נסה שוב");
+      const detail = err?.response?.data?.detail;
+      setError((typeof detail === "string" ? detail : detail?.message) || "שליחת הבקשה נכשלה, נסה שוב");
     } finally {
       setSubmitting(false);
     }
@@ -480,6 +483,12 @@ export function DirectCoordinationModal({ school: initialSchool, advisors, onClo
         <h2 id="direct-coord-title" className="font-bold text-slate-900 text-lg">
           קביעת פגישה ע"י בית הספר - {school.name}
         </h2>
+
+        {!sentInfo && blockedMeetingTypes(school, ["gefen", "current", "district"]).length > 0 && (
+          <p className="text-sm rounded-lg bg-orange-50 text-orange-800 px-3 py-2">
+            {ADVISOR_PENDING_LINK_MESSAGE}
+          </p>
+        )}
 
         {sentInfo ? (
           <div className="flex flex-col gap-3">

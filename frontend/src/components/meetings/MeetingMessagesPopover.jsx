@@ -177,7 +177,14 @@ function MessageRow({ meetingId, message, expanded, onToggleContent, onRequested
   return (
     <Fragment>
       <tr className="border-b border-slate-400 align-top">
-        <td className="py-2 px-2 font-medium text-slate-900 whitespace-nowrap">{MESSAGE_TYPE_LABELS[message.message_type] || "לא תועד"}</td>
+        <td className="py-2 px-2 font-medium text-slate-900 whitespace-nowrap">
+          {MESSAGE_TYPE_LABELS[message.message_type] || "לא תועד"}
+          {message.previous_date && (
+            <div className="text-xs font-normal text-slate-700">
+              לתאריך הקודם ({message.previous_date.slice(8, 10)}/{message.previous_date.slice(5, 7)})
+            </div>
+          )}
+        </td>
         <td className="py-2 px-2 text-slate-900">{message.recipient_name || "—"}</td>
         <td className="py-2 px-2 text-slate-900">{message.recipient_role || "—"}</td>
         <td className="py-2 px-2 text-slate-900 whitespace-nowrap" dir="ltr" style={{ textAlign: "right" }}>{message.recipient_email}</td>

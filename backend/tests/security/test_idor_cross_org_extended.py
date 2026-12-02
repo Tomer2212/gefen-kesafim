@@ -2071,6 +2071,40 @@ def test_overdue_summary_foreign_recipient_dropped(org_b_client):
 
 
 # ===========================================================================
+# יועץ מלווה "טרם הוגדר" — PUT/GET /schools/advisor-pending + the popup poll
+# ===========================================================================
+# The write targets Org B (sandbox) only and is undone at once.
+
+def test_advisor_pending_mark_cross_org_isolation(org_a_client, org_b_client, admin_db):
+    before = admin_db.table("schools").select("advisor_pending_types").eq("id", ORG_B_SCHOOL_ID).execute().data[0]
+    attack = org_a_client.put("/schools/advisor-pending",
+                              json={"school_ids": [ORG_B_SCHOOL_ID], "advisor_type": "district", "pending": True})
+    assert attack.status_code == 200 and attack.json()["updated"] == [], attack.text
+    after = admin_db.table("schools").select("advisor_pending_types").eq("id", ORG_B_SCHOOL_ID).execute().data[0]
+    assert after == before
+    try:
+        ok = org_b_client.put("/schools/advisor-pending",
+                              json={"school_ids": [ORG_B_SCHOOL_ID], "advisor_type": "district", "pending": True})
+        assert ok.status_code == 200, ok.text
+        body = ok.json()
+        assert [u["school_id"] for u in body["updated"]] == [ORG_B_SCHOOL_ID] or body["skipped_with_advisor"] == [ORG_B_SCHOOL_ID]
+    finally:
+        admin_db.table("schools").update({"advisor_pending_types": before["advisor_pending_types"]}).eq("id", ORG_B_SCHOOL_ID).execute()
+
+
+def test_advisor_pending_list_only_own_org(org_a_client, org_b_client):
+    a = org_a_client.get("/schools/advisor-pending")
+    assert a.status_code == 200, a.text
+    assert ORG_B_SCHOOL_ID not in [r["school_id"] for r in a.json()["schools"]]
+    assert org_b_client.get("/schools/advisor-pending").status_code == 200
+
+
+def test_advisor_pending_popup_poll_never_fails(org_b_manager_client):
+    resp = org_b_manager_client.get("/schools/meetings/overdue-status/popup-due", params={"include_advisor_pending": "true"})
+    assert resp.status_code == 200 and "advisor_pending_popup_due" in resp.json(), resp.text
+
+
+# ===========================================================================
 # ניהול → "הגדרות" — /org-settings (org details + office phones)
 # ===========================================================================
 # Writes target Org B (sandbox) only. A manager has no org-settings permission by default,

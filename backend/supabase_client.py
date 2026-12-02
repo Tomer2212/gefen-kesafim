@@ -65,6 +65,7 @@ TABLE_PRIMARY_KEYS = {
     "calendar_sync_locks": ("meeting_id",),
     "calls_scan_processed": ("org_id", "call_id"),
     "chatbot_usage_daily": ("user_id", "usage_date"),
+    "meeting_reminder_claims": ("meeting_id", "meeting_date"),
     "org_outlook_send_counts": ("org_id", "send_date"),
     "person_task_name_overrides": ("task_id", "user_id"),
     "person_task_pins": ("task_id", "user_id"),

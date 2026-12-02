@@ -67,6 +67,11 @@ function advisorChoiceLeaf(schoolId, key) {
   return `advisor_choice:${schoolId}:${key}`;
 }
 
+// The advisor types (gefen/current/district) of a school's "טרם הוגדר" problems, deduped across meetings.
+function pendingAdvisorTypes(school) {
+  return [...new Set((school.advisor_pending || []).flatMap(ap => ap.advisor_types || []))];
+}
+
 export default function TaskMeetingResolutionModal({
   criteria, manualSchoolIds, meetingRequirements, channel, academicYear, orgUsers, onProceed, onClose,
   // A task of a "סבב פגישות" — its field-day exemptions apply to the check.
@@ -171,6 +176,7 @@ export default function TaskMeetingResolutionModal({
     if (school.coordinator_conflict) leaves.push(`conflict:${school.school_id}`);
     if (school.missing_service_type) leaves.push(`service_type:${school.school_id}`);
     for (const fd of school.missing_field_days || []) leaves.push(`field_days:${school.school_id}:${fd.meeting_service_type}`);
+    for (const t of pendingAdvisorTypes(school)) leaves.push(`pending:${school.school_id}:${t}`);
     // Answered ones (the task's own / remembered by the round) are shown, but aren't problems.
     for (const q of school.advisor_choice || []) if (!q.chosen) leaves.push(advisorChoiceLeaf(school.school_id, q.key));
     return leaves;
@@ -315,6 +321,24 @@ export default function TaskMeetingResolutionModal({
   // --- Meeting-defaults card (advisor / duration, each with "save to card" or "override here only") ---
   function draftValue(key, fallback) { return drafts[key] ?? fallback; }
   function setDraftValue(key, value) { setDrafts(prev => ({ ...prev, [key]: value })); }
+
+  // יועץ מלווה "טרם הוגדר": no link can go out for that meeting until an advisor is on the card —
+  // the only fix here is saving one there (no "for this meeting only").
+  async function handleSavePendingAdvisor(school, advisorType) {
+    const key = `pending:${school.school_id}:${advisorType}`;
+    const advisorId = draftValue(key, "");
+    if (!advisorId) return;
+    setSavingKey(key);
+    setSaveError(null);
+    try {
+      await axios.post(`/schools/${school.school_id}/advisors/${advisorType}`, { advisor_id: advisorId }, SURFACE_HEADERS);
+      markResolved(key);
+    } catch {
+      setSaveError(`שמירת היועץ עבור ${school.school_name} נכשלה — נסה שוב.`);
+    } finally {
+      setSavingKey(null);
+    }
+  }
 
   async function handleSaveAdvisorToCard(school, type) {
     const key = `advisor:${school.school_id}:${type}`;
@@ -547,6 +571,11 @@ export default function TaskMeetingResolutionModal({
       }
       if (school.coordinator_conflict && !resolved(`conflict:${school.school_id}`)) {
         rows.push({ school_id: school.school_id, school_name: school.school_name, symbol: school.symbol, authority: school.authority, kind: "coordinator_conflict" });
+      }
+      for (const t of pendingAdvisorTypes(school)) {
+        if (!resolved(`pending:${school.school_id}:${t}`)) {
+          rows.push({ school_id: school.school_id, school_name: school.school_name, symbol: school.symbol, authority: school.authority, kind: "advisor_pending", detail: t });
+        }
       }
       for (const fd of school.missing_field_days || []) {
         if (!resolved(`field_days:${school.school_id}:${fd.meeting_service_type}`)) {
@@ -787,6 +816,41 @@ export default function TaskMeetingResolutionModal({
                             </div>
                           );
                         })()}
+
+                        {pendingAdvisorTypes(school).map(advisorType => {
+                          cardCounter += 1;
+                          const n = cardCounter;
+                          const key = `pending:${school.school_id}:${advisorType}`;
+                          const typeLabel = MEETING_SERVICE_TYPE_LABELS[advisorType] || advisorType;
+                          if (resolved(key)) {
+                            return (
+                              <div key={key} className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 flex items-center gap-2">
+                                <span aria-hidden="true" className="text-emerald-600 text-xs font-bold">✓</span>
+                                <span className="text-xs text-emerald-800"><b>בעיה {n}:</b> נשמר בכרטיס יועץ מלווה [{typeLabel}]</span>
+                              </div>
+                            );
+                          }
+                          return (
+                            <div key={key} className="bg-white rounded-lg border border-orange-200 p-3 space-y-2">
+                              <p className="text-xs text-slate-700">
+                                <b>בעיה {n}:</b> היועץ המלווה [{typeLabel}] של בית הספר טרם הוגדר. הקישור לקביעת פגישה מציג את היומן של היועץ, ולכן אי אפשר לשלוח אותו עד שיוגדר יועץ.
+                                בחרו יועץ — הוא יישמר בכרטיס בית הספר — או הסירו את בית הספר מהמשימה.
+                              </p>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <label className="sr-only" htmlFor={`${key}-select`}>יועץ מלווה {typeLabel}</label>
+                                <select id={`${key}-select`} value={draftValue(key, "")} onChange={e => setDraftValue(key, e.target.value)}
+                                  className="text-xs border border-amber-300 rounded-lg px-2 py-1.5 bg-white min-w-[9rem]">
+                                  <option value="" disabled>בחר יועץ...</option>
+                                  {orgUsers.map(u => <option key={u.id} value={u.id}>{u.full_name || u.email}</option>)}
+                                </select>
+                                <button type="button" onClick={() => handleSavePendingAdvisor(school, advisorType)} disabled={savingKey === key || !draftValue(key, "")}
+                                  className="text-xs px-2.5 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50">
+                                  {savingKey === key ? "שומר..." : "שמור בכרטיס בית הספר"}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
 
                         {(school.missing_field_days || []).map(fd => {
                           cardCounter += 1;

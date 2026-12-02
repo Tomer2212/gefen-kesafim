@@ -23,16 +23,21 @@ def get_or_create_upload_token(db, meeting_id: str, meeting_date: str, grace_day
         .execute()
     )
     now = datetime.now(timezone.utc)
+    meeting_dt = datetime.fromisoformat(meeting_date).replace(tzinfo=timezone.utc)
+    expires_at = meeting_dt + timedelta(days=grace_days)
     for row in existing.data or []:
         if row.get("recipient_email") == email and (row.get("division_scope") or None) == scope:
-            expires_at = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
-            if expires_at > now:
+            current = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+            if current > now:
+                # A postponed meeting reuses the link sent for its old date — extend it to the
+                # new date, or it could expire before the meeting.
+                if current < expires_at:
+                    db.table("meeting_upload_tokens").update({"expires_at": expires_at.isoformat()}) \
+                        .eq("token", row["token"]).execute()
                 return row["token"]
             break
 
     token = secrets.token_urlsafe(32)
-    meeting_dt = datetime.fromisoformat(meeting_date).replace(tzinfo=timezone.utc)
-    expires_at = meeting_dt + timedelta(days=grace_days)
     db.table("meeting_upload_tokens").insert({
         "meeting_id": meeting_id,
         "token": token,

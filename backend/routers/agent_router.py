@@ -9,6 +9,7 @@ import anthropic
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+import advisor_pending
 import booking_logic
 import booking_token_logic
 import task_logic
@@ -651,6 +652,28 @@ def _exec_set_task_scheduling_window(org_id: str, tool_input: dict) -> tuple[dic
     return _task_draft_summary(draft), draft_id
 
 
+def _advisor_pending_school_names(org_id: str, school_ids: list[str]) -> list[str]:
+    """Names of the schools whose accompanying advisor is "טרם הוגדר" (advisor_pending.py) — a
+    booking link offers one advisor's calendar, so none is sent to them."""
+    if not school_ids:
+        return []
+    db = get_admin_client()
+    schools = (
+        db.table("schools").select("id, name, advisor_pending_types")
+        .eq("org_id", org_id).in_("id", school_ids).execute().data or []
+    )
+    marked = [s for s in schools if s.get("advisor_pending_types")]
+    if not marked:
+        return []
+    ids = [s["id"] for s in marked]
+    lists: dict[str, dict[str, list]] = {sid: {} for sid in ids}
+    for t, table in (("gefen", "school_advisors_gefen"), ("current", "school_advisors_current"),
+                     ("district", "school_advisors_district")):
+        for r in db.table(table).select("school_id, advisor_id").in_("school_id", ids).execute().data or []:
+            lists[r["school_id"]].setdefault(t, []).append(r["advisor_id"])
+    return [s["name"] for s in marked if advisor_pending.pending_types(s["advisor_pending_types"], lists[s["id"]])]
+
+
 def _exec_create_and_send_task(org_id: str, user_id: str, tool_input: dict) -> tuple[dict, str | None]:
     draft_id = tool_input.get("draft_id")
     draft = _get_draft(draft_id, org_id)
@@ -673,6 +696,12 @@ def _exec_create_and_send_task(org_id: str, user_id: str, tool_input: dict) -> t
         if unresolved:
             summary = _task_draft_summary(draft)
             summary["error"] = "יש בתי ספר ללא יועץ פתור — לא ניתן לשלוח"
+            return summary, draft_id
+        pending = _advisor_pending_school_names(org_id, [s["school_id"] for s in draft["schools"]])
+        if pending:
+            summary = _task_draft_summary(draft)
+            summary["error"] = ("היועץ המלווה של בתי הספר הבאים טרם הוגדר, ולכן לא ניתן לשלוח להם קישור לקביעת פגישה: "
+                                + ", ".join(pending) + ". יש להגדיר להם יועץ מלווה בכרטיס בית הספר או להסיר אותם מהמשימה.")
             return summary, draft_id
 
     db = get_admin_client()

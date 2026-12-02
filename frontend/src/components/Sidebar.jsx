@@ -9,6 +9,7 @@ import NotificationToastContainer from "./NotificationToast";
 import { useMeetingReminders } from "../context/MeetingRemindersContext";
 import Avatar from "./Avatar";
 import OverdueMeetingsPopup from "./meetings/OverdueMeetingsPopup";
+import AdvisorPendingPopup from "./AdvisorPendingPopup";
 
 function readCachedAvatar() {
   try { return localStorage.getItem("avatar_url") || ""; } catch { return ""; }
@@ -605,15 +606,22 @@ export default function Sidebar({ dark = false }) {
 
     // Meetings past their date and still "נקבעה" (opt-in org automation) — the server says when
     // a window's alert is due; marking it shown first keeps it to one popup, on any device.
+    // The daily "יועץ מלווה טרם הוגדר" popup is asked for on load and every 5th poll only.
+    let overduePolls = 0;
     async function checkOverdueMeetings() {
       if (wakeRefreshRef.current) await wakeRefreshRef.current;
       const { data: { session } } = await supabase.auth.getSession();
       if (!sessionIsValid(session)) return;
+      const role = session.user?.user_metadata?.role;
+      const askAdvisorPending = (role === "owner" || role === "manager") && overduePolls++ % 5 === 0;
       try {
-        const res = await axios.get("/schools/meetings/overdue-status/popup-due");
+        const res = await axios.get("/schools/meetings/overdue-status/popup-due",
+          askAdvisorPending ? { params: { include_advisor_pending: true } } : undefined);
         const due = [];
         if (res.data?.popup_due) due.push("personal");
         if (res.data?.summary_popup_due) due.push("summary");
+        // The daily "יועץ מלווה טרם הוגדר" list (owners/managers) rides on the same poll.
+        if (res.data?.advisor_pending_popup_due) due.push("advisor_pending");
         for (const kind of due) {
           await axios.post("/schools/meetings/overdue-status/popup-shown", { kind });
         }
@@ -809,10 +817,12 @@ export default function Sidebar({ dark = false }) {
         <RoundMembershipPopup alerts={membershipAlerts} onClose={() => setMembershipAlerts([])} />
       )}
 
-      {overduePopups.length > 0 && (
+      {overduePopups.length > 0 && (overduePopups[0] === "advisor_pending" ? (
+        <AdvisorPendingPopup key="advisor_pending" onClose={() => setOverduePopups(prev => prev.slice(1))} />
+      ) : (
         <OverdueMeetingsPopup key={overduePopups[0]} mode={overduePopups[0]}
           onClose={() => setOverduePopups(prev => prev.slice(1))} />
-      )}
+      ))}
 
       {/* Collapse/expand toggle — floats on the sidebar's left border, vertically centered */}
       <button

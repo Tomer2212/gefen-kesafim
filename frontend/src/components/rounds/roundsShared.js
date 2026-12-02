@@ -22,6 +22,8 @@ export const ROUND_STATUS_META = {
   opened: { label: "פתח/ה את הלינק ולא קבע/ה", chip: "bg-amber-50 text-amber-800", bar: "bg-amber-400" },
   requested: { label: "קיבל/ה בקשה, טרם פתח/ה", chip: "bg-sky-50 text-sky-800", bar: "bg-sky-400" },
   problem: { label: "בעיה", chip: "bg-red-50 text-red-700", bar: "bg-red-400" },
+  // The card's accompanying advisor is "טרם הוגדר" — no link can go out until it is set.
+  advisor_pending: { label: "יועץ מלווה טרם הוגדר", chip: "bg-orange-50 text-orange-800", bar: "bg-orange-300" },
   untouched: { label: "טרם טופל", chip: "bg-slate-100 text-slate-700", bar: "bg-slate-300" },
   // Every meeting of the school belongs to advisors who book it themselves ("יועצים שקובעים לעצמם").
   self_scheduled: { label: "היועץ קובע בעצמו", chip: "bg-violet-50 text-violet-700", bar: "bg-violet-300" },
@@ -29,7 +31,7 @@ export const ROUND_STATUS_META = {
   not_needed: { label: "לא נדרשת בסבב", chip: "bg-slate-50 text-slate-500", bar: "bg-slate-200" },
   excluded: { label: "הוחרג מהסבב", chip: "bg-slate-50 text-slate-400", bar: "bg-slate-200" },
 };
-export const ROUND_STATUS_ORDER = ["done", "booked", "partial", "opened", "requested", "problem", "untouched", "self_scheduled", "not_needed"];
+export const ROUND_STATUS_ORDER = ["done", "booked", "partial", "opened", "requested", "problem", "advisor_pending", "untouched", "self_scheduled", "not_needed"];
 
 export const ROUND_PROBLEM_LABELS = {
   missing_service_type: "לא הוגדר סוג שירות בכרטיס",
@@ -37,6 +39,7 @@ export const ROUND_PROBLEM_LABELS = {
   missing_contact: "חסר איש קשר",
   coordinator_conflict: "מתאם שונה לגפן ולשוטף — בשליחת תזכורת תופיע בחירה למי לשלוח",
   incomplete_meeting_config: "חסר יועץ או משך פגישה בכרטיס",
+  advisor_pending: "יועץ מלווה טרם הוגדר",
   opted_out: "הוסר/ה מרשימת התפוצה",
   missing_plan: "חסרה תוכנית עבודה — יש למלא כמה פגישות",
 };

@@ -167,6 +167,17 @@ def fetch_accounts(db, school_id: str) -> list[dict]:
     return sort_accounts(rows)
 
 
+def has_no_accounts(db, school_id: str) -> bool:
+    """No account was ever saved and the stage implies none (a school added without "חשבונות
+    במערכת גפן"). A check's division can then only be guessed from report codes, which can't
+    tell יסודי from חטיבת ביניים — so goals are not written for it until accounts are set.
+    Mirrored by GoalsTab.jsx (accounts empty + stage outside STAGE_ACCOUNTS)."""
+    if fetch_accounts(db, school_id):
+        return False
+    rows = db.table("schools").select("stage").eq("id", school_id).execute().data or []
+    return not STAGE_ACCOUNTS.get((rows[0] if rows else {}).get("stage") or "")
+
+
 # ---------------------------------------------------------------------------
 # Per academic year
 # ---------------------------------------------------------------------------

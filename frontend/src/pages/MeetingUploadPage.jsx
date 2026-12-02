@@ -176,7 +176,7 @@ function FileReviewModal({ rows, academicYear, sending, onSend, onSwap, onRemove
   );
 }
 
-function YearUploadSection({ token, year, standalone, onResult, onUploaded, polling }) {
+function YearUploadSection({ apiBase, token, year, standalone, onResult, onUploaded, polling }) {
   const [pendingFiles, setPendingFiles] = useState([]);
   const [checking, setChecking] = useState(false);
   const [sending, setSending] = useState(false);
@@ -205,7 +205,7 @@ function YearUploadSection({ token, year, standalone, onResult, onUploaded, poll
     form.append("academic_year", year.academic_year);
     form.append("commit", commit ? "true" : "false");
     filesToSend.forEach(f => form.append("files", f));
-    return axios.post(`/public/meeting-upload/${token}/files`, form, {
+    return axios.post(`${apiBase}/${token}/files`, form, {
       headers: { "Content-Type": "multipart/form-data" },
       // Covers the upload itself too, which on a slow school connection can far exceed the
       // app-wide default.
@@ -411,15 +411,20 @@ function YearUploadSection({ token, year, standalone, onResult, onUploaded, poll
   );
 }
 
-export default function MeetingUploadPage() {
+// kind="meeting": the day-before link of a meeting (/upload/:token). kind="check": a "בקשת קבצים
+// לבדיקה" sent from the school card's checks tab (/check-upload/:token) — same page and flow,
+// its own API and wording (no meeting date; the link's end date instead).
+export default function MeetingUploadPage({ kind = "meeting" }) {
   const { token } = useParams();
+  const isCheck = kind === "check";
+  const apiBase = isCheck ? "/public/check-upload" : "/public/meeting-upload";
   const [status, setStatus] = useState("loading"); // loading | invalid | expired | error | ready
   const [data, setData] = useState(null);
   const [resultModal, setResultModal] = useState(null);
   const pollsLeft = useRef(MAX_CHECKLIST_POLLS);
 
   function load() {
-    axios.get(`/public/meeting-upload/${token}`)
+    axios.get(`${apiBase}/${token}`)
       .then(res => { setData(res.data); setStatus("ready"); })
       .catch(err => {
         const code = err?.response?.status;
@@ -490,10 +495,12 @@ export default function MeetingUploadPage() {
           {status === "ready" && data && (
             <>
               <h1 className="text-lg font-bold text-slate-800 mb-1 text-center">
-                העלאת קבצים לקראת הפגישה
+                {isCheck ? "העלאת קבצים לבדיקה" : "העלאת קבצים לקראת הפגישה"}
               </h1>
               <p className="text-sm text-slate-500 mb-6 text-center">
-                {data.school_name} · {formatDateDDMMYYYY(data.meeting_date)}
+                {isCheck
+                  ? <>{data.school_name} · הקישור פתוח עד {data.expires_date}</>
+                  : <>{data.school_name} · {formatDateDDMMYYYY(data.meeting_date)}</>}
               </p>
 
               {multiYear && (
@@ -506,6 +513,7 @@ export default function MeetingUploadPage() {
                 {data.years.map(year => (
                   <YearUploadSection
                     key={year.academic_year}
+                    apiBase={apiBase}
                     token={token}
                     year={year}
                     standalone={!multiYear}

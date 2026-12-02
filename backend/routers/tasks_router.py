@@ -24,6 +24,8 @@ from fastapi.responses import Response
 from openpyxl import load_workbook, Workbook
 from pydantic import BaseModel, field_validator
 
+import advisor_pending
+import advisor_pending_alerts
 import booking_requests
 import cancel_review_alerts
 import meeting_rounds
@@ -1473,7 +1475,7 @@ def _has_blocking_meeting_problem(entry: dict) -> bool:
     """Every problem kind except the informational opted_out one blocks sending."""
     return bool(entry["coordinator"] or entry["participants"] or entry["meeting_defaults"]
                 or entry["advisor_access"] or entry.get("coordinator_conflict") or entry.get("missing_service_type")
-                or entry.get("missing_field_days")
+                or entry.get("missing_field_days") or entry.get("advisor_pending")
                 or any(not q.get("chosen") for q in entry.get("advisor_choice") or []))
 
 
@@ -1695,6 +1697,18 @@ def _check_meeting_problems(
                 if missing_types:
                     entry["missing_duration"] = True
                     entry["missing_duration_types"] = missing_types
+        # יועץ מלווה "טרם הוגדר" (advisor_pending.py): no link for that meeting, whatever advisor
+        # mode — the only fix is an advisor on the card. Reported instead of missing_advisor.
+        advisor_pending_types = []
+        pending_marked = school.get("advisor_pending_types")
+        for t in list(type_needs):
+            if not advisor_pending.blocked_parts([t], school_advisors, pending_marked):
+                continue
+            pending_advisor_types = [a for a in advisor_pending.pending_types(pending_marked, school_advisors)
+                                     if a in _card_types_for_meeting(t)]
+            advisor_pending_types.append({"meeting_service_type": t, "advisor_types": pending_advisor_types})
+            type_needs[t]["missing_advisor"] = False
+            type_needs[t]["missing_advisor_types"] = []
         meeting_defaults = [
             {"meeting_service_type": t, **flags}
             for t, flags in type_needs.items() if flags["missing_advisor"] or flags["missing_duration"]
@@ -1749,7 +1763,7 @@ def _check_meeting_problems(
             if req.advisor_mode != "manual" or not req.advisor_ids:
                 continue
             for advisor_id in req.advisor_ids:
-                if not _schools_router._advisor_has_school_access(db, advisor_id, school):
+                if not _schools_router._advisor_has_access_to_school_row(db, advisor_id, school):
                     advisor_access.append({
                         "meeting_service_type": req.meeting_service_type,
                         "advisor_id": advisor_id,
@@ -1786,7 +1800,8 @@ def _check_meeting_problems(
 
         open_advisor_choice = any(not q["chosen"] for q in advisor_choice.values())
         if (coordinator or participants or meeting_defaults or advisor_access or coordinator_conflict
-                or coordinator_missing_contact or missing_service_type or missing_field_days or open_advisor_choice):
+                or coordinator_missing_contact or missing_service_type or missing_field_days or open_advisor_choice
+                or advisor_pending_types):
             entries_by_school[school["id"]] = {
                 "school_id": school["id"], "school_name": school["name"],
                 "symbol": school.get("symbol"), "authority": school.get("authority"),
@@ -1795,6 +1810,7 @@ def _check_meeting_problems(
                 "advisor_access": advisor_access, "coordinator_conflict": coordinator_conflict, "opted_out": None,
                 "missing_service_type": missing_service_type,
                 "missing_field_days": missing_field_days or None,
+                "advisor_pending": advisor_pending_types or None,
                 # Answered questions ride along (to stay changeable) only when the school is listed anyway.
                 "advisor_choice": list(advisor_choice.values()) or None,
                 # Informational only (never blocks) — see card_only above.
@@ -2053,6 +2069,7 @@ _MEETING_PROBLEM_KIND_LABELS = {
     "missing_service_type": "לא הוגדר סוג שירות בכרטיס",
     "missing_field_days": "אין ימי שטח ליועץ בטווח (פגישה פיזית)",
     "advisor_choice": "יותר מיועץ מלווה אחד — לא נבחר עבור מי הפגישה",
+    "advisor_pending": "יועץ מלווה טרם הוגדר",
 }
 
 
@@ -2071,7 +2088,7 @@ def export_missing_meetings(body: ExportMissingMeetingsIn, user: Annotated[dict,
         kind_label = _MEETING_PROBLEM_KIND_LABELS.get(r.kind, r.kind)
         if r.kind == "advisor_choice":
             detail_label = r.detail or ""
-        elif r.kind in ("advisor", "duration"):
+        elif r.kind in ("advisor", "duration", "advisor_pending"):
             detail_label = _MEETING_TYPE_LABELS.get(r.detail, r.detail)
         elif r.kind == "participant":
             detail_label = _PARTICIPANT_ROLE_LABELS.get(r.detail, r.detail)
@@ -3376,6 +3393,18 @@ def _mark_already_done_schools(db, task_id: str, matched_school_ids: list[str], 
             logger.warning("_mark_already_done_schools: failed to persist skip_reason (non-fatal): %s", exc)
 
 
+def _skip_advisor_pending(db, task: dict, school_id: str, missing: list) -> None:
+    """A school left out of a send because its accompanying advisor is "טרם הוגדר"."""
+    missing.append(school_id)
+    try:
+        db.table("org_task_school_notes").upsert(
+            {"task_id": task["id"], "school_id": school_id, "skip_reason": "advisor_pending"},
+            on_conflict="task_id,school_id",
+        ).execute()
+    except Exception as exc:
+        logger.warning("_queue_messages_for_schools: failed to persist skip_reason (non-fatal): %s", exc)
+
+
 def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[str],
                                  scheduled_at: datetime | None = None, send_now: bool = True,
                                  conflicts: dict | None = None) -> tuple[list[str], list[dict]]:
@@ -3437,7 +3466,8 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
     meeting_conditions = _meeting_conditions_from_success_criteria(task) if is_meeting_task else []
     meeting_overrides = task.get("meeting_overrides") or {}
     advisor_map: dict[str, dict[str, list[str]]] = {}
-    if needs_booking_link and meeting_conditions:
+    # Any link needs them: also the plain {booking_link} path, for its "טרם הוגדר" check.
+    if needs_booking_link:
         for service_type, table_name in _TYPED_ADVISOR_TABLES.items():
             rows = db.table(table_name).select("school_id, advisor_id").in_("school_id", school_ids).execute().data or []
             for r in rows:
@@ -3505,6 +3535,13 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
             continue
 
         ranges_data = None
+        pending_marked = school.get("advisor_pending_types")
+        if needs_booking_link and not meeting_conditions and pending_marked and advisor_pending.pending_types(
+                pending_marked, advisor_map.get(school["id"], {})):
+            # A plain {booking_link} is built on one advisor's calendar — never for a school whose
+            # accompanying advisor is "טרם הוגדר" (it would be whoever added the school).
+            _skip_advisor_pending(db, task, school["id"], missing)
+            continue
         if needs_booking_link and meeting_conditions:
             school_conditions = _school_meeting_conditions(
                 meeting_conditions, advisor_map.get(school["id"], {}), service_type_map.get(school["id"]), school["id"],
@@ -3512,6 +3549,16 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
             )
             if _is_self_scheduled(meeting_conditions, school_conditions):
                 continue  # its advisors book every meeting themselves — nothing to request
+            if school_conditions and pending_marked:
+                blocked = advisor_pending.blocked_parts(
+                    [c.get("meeting_service_type") for c in school_conditions], advisor_map.get(school["id"], {}), pending_marked,
+                )
+                if blocked:
+                    # No link for a meeting whose advisor is "טרם הוגדר"; the school's other meetings still go.
+                    school_conditions = [c for c in school_conditions if c.get("meeting_service_type") not in blocked]
+                    if not school_conditions:
+                        _skip_advisor_pending(db, task, school["id"], missing)
+                        continue
             if school_conditions and booked is not None:
                 school_meetings = booked[0].get(school["id"], [])
                 plan_school = booked[2].get(school["id"])
@@ -4640,6 +4687,13 @@ def recompute_tasks_progress(request: Request):
             logger.info("recompute_tasks_progress: overdue status alerts %s", overdue)
     except Exception as exc:
         logger.warning("recompute_tasks_progress: overdue status alerts failed (non-fatal): %s", exc)
+    # "יועץ מלווה טרם הוגדר" daily alert to owners/managers (always on; advisor_pending_alerts.py) — non-fatal.
+    try:
+        pending = advisor_pending_alerts.run_advisor_pending_alerts(get_admin_client())
+        if pending.get("sent") or pending.get("failed_orgs"):
+            logger.info("recompute_tasks_progress: advisor pending alerts %s", pending)
+    except Exception as exc:
+        logger.warning("recompute_tasks_progress: advisor pending alerts failed (non-fatal): %s", exc)
     return {"ok": True, "orgs": len(tasks_by_org), "tasks": len(tasks), "changed": changed, "failed_orgs": failed_orgs,
             "links_reconciled": reopened_links, "rounds_changed": rounds_changed}
 

@@ -6,7 +6,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-PRIMARY_KEYS = {"booking_slot_locks": "lock_key"}
+PRIMARY_KEYS = {"booking_slot_locks": "lock_key", "meeting_reminder_claims": ("meeting_id", "meeting_date")}
 
 
 class _Result:
@@ -19,6 +19,7 @@ class _Query:
         self.db, self.table, self.filters, self.op, self.payload = db, table, [], "select", None
         self.row_limit = None
         self.order_by = None
+        self.single_row = False
 
     def select(self, *_a, **_k):
         self.op = "select"
@@ -38,6 +39,10 @@ class _Query:
 
     def delete(self):
         self.op = "delete"
+        return self
+
+    def single(self):
+        self.single_row = True
         return self
 
     def limit(self, n):
@@ -105,7 +110,8 @@ class _Query:
                 pk = PRIMARY_KEYS.get(self.table, "id")
                 if pk == "id":
                     row.setdefault("id", str(uuid.uuid4()))
-                if any(r.get(pk) == row.get(pk) for r in rows):
+                pk_cols = pk if isinstance(pk, tuple) else (pk,)
+                if any(all(r.get(c) == row.get(c) for c in pk_cols) for r in rows):
                     raise Exception(f"duplicate key value violates unique constraint ({self.table}.{pk})")
                 row.setdefault("created_at", datetime.now(timezone.utc).isoformat())
                 if self.table == "booking_slot_locks":
@@ -124,6 +130,8 @@ class _Query:
             if self.op == "delete":
                 self.db.tables[self.table] = [r for r in rows if not self._match(r)]
                 return _Result([dict(r) for r in matched][:self.row_limit])
+            if self.single_row:
+                return _Result(dict(matched[0]) if matched else None)
             return _Result([dict(r) for r in matched][:self.row_limit])
 
 

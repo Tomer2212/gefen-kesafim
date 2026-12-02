@@ -68,6 +68,7 @@ import MeetingPlanModal from "../components/meetingPlan/MeetingPlanModal";
 import GefenCurrentCoordinatorsPrompt, { shouldAskSeparateMeetings } from "../components/meetingPlan/GefenCurrentCoordinatorsPrompt";
 import { PLAN_TYPES, SEPARATE_KEY, planTypeSummary, planTypesForCard, allocationGap } from "../constants/meetingPlan";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
+import CheckFileRequestModal from "../components/checkFileRequests/CheckFileRequestModal";
 
 const DIVISION_LABEL = {
   tikkon: "חטיבה עליונה",
@@ -1727,6 +1728,7 @@ function ChecksTab({ accounts, schoolId, schoolName, schoolStage, logs, logsErro
 
   const [showNewCheckModal, setShowNewCheckModal] = useState(false);
   const [showCompareModal, setShowCompareModal] = useState(false);
+  const [showFileRequestModal, setShowFileRequestModal] = useState(false);
   const [addFileModal, setAddFileModal] = useState(null); // { log }
   const [pendingRun, setPendingRun] = useState(null);
   const [classifyQueue, setClassifyQueue] = useState([]);
@@ -2302,6 +2304,18 @@ function ChecksTab({ accounts, schoolId, schoolName, schoolStage, logs, logsErro
             בדיקה חדשה
           </button>}
 
+          {!readOnly && <button
+            type="button"
+            onClick={() => setShowFileRequestModal(true)}
+            className="flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-xl transition-all font-medium btn-ghost"
+          >
+            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M4 4h16v16H4z"/>
+              <polyline points="22,6 12,13 2,6"/>
+            </svg>
+            בקשת קבצים לבדיקה
+          </button>}
+
           <button
             type="button"
             onClick={() => setShowCompareModal(true)}
@@ -2739,6 +2753,15 @@ function ChecksTab({ accounts, schoolId, schoolName, schoolStage, logs, logsErro
           defaultAccountId={getModalAccounts().length === 1 ? getModalAccounts()[0].id : ""}
           onClose={() => setShowNewCheckModal(false)}
           onConfirm={startCheck}
+        />
+      )}
+
+      {showFileRequestModal && (
+        <CheckFileRequestModal
+          schoolId={schoolId}
+          schoolName={schoolName}
+          academicYear={academicYear}
+          onClose={() => setShowFileRequestModal(false)}
         />
       )}
 
@@ -3833,6 +3856,7 @@ export default function SchoolPage() {
       grade_levels: school.grade_levels || [],
       study_days: school.study_days || [],
       student_count: school.student_count ?? "",
+      advisor_pending_types: school.advisor_pending_types || [],
     };
     setEditForm(formData);
     setOriginalForm(formData);
@@ -3974,10 +3998,14 @@ export default function SchoolPage() {
     const managingAdvisors = role === "owner" || role === "manager";
     const requiredServiceTypes = activeServiceTypes(editServiceType);
     const clientStatus = onboarding ? onboarding.client_status : yearAdminData.client_status;
-    if ((managingAdvisors || onboarding) && clientStatus === "active" && requiredServiceTypes.some(t => draftTypedAdvisorIds[t].length === 0)) {
-      setSaveError("יש לבחור לפחות יועץ מלווה אחד עבור כל סוג שירות פעיל (גפן/שוטף/מחוז).");
+    const pendingDraft = editForm.advisor_pending_types || [];
+    if ((managingAdvisors || onboarding) && clientStatus === "active"
+        && requiredServiceTypes.some(t => draftTypedAdvisorIds[t].length === 0 && !pendingDraft.includes(t))) {
+      setSaveError('יש לבחור לפחות יועץ מלווה אחד עבור כל סוג שירות פעיל (גפן/שוטף/מחוז), או לסמן "טרם הוגדר".');
       return false;
     }
+    // "טרם הוגדר" is kept only for a type still without an advisor (the server drops it too).
+    const pendingToSave = pendingDraft.filter(t => !draftTypedAdvisorIds[t]?.length);
     // Different גפן and שוטף coordinators: one combined meeting or separate ones? (work plan)
     const coordinatorsKey = JSON.stringify(editForm.meeting_coordinators || {});
     let drafts = meetingDrafts;
@@ -4069,7 +4097,8 @@ export default function SchoolPage() {
       const studentCountValue = editForm.student_count === "" || editForm.student_count == null
         ? null
         : parseInt(editForm.student_count, 10);
-      await axios.put(`/schools/${schoolId}`, { ...editForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue }, SCHOOL_CARD_SURFACE);
+      await axios.put(`/schools/${schoolId}`, { ...editForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue,
+        advisor_pending_types: pendingToSave.length ? pendingToSave : null }, SCHOOL_CARD_SURFACE);
       if (managingAdvisors && (meetingDraftsDirty || opts.markSeparate)) {
         for (const [year, d] of Object.entries(drafts)) {
           const changed = year === academicYear
@@ -4137,6 +4166,7 @@ export default function SchoolPage() {
         ...chativaSync,
         ...legacyCoordinatorSync,
         student_count: studentCountValue,
+        advisor_pending_types: pendingToSave.length ? pendingToSave : null,
         advisor_schools: updatedAdvisors.map(adv => ({ advisor_id: adv.id, profiles: adv })),
         // Keep the display-mode "גישה" row in sync — otherwise it keeps showing the
         // pre-save snapshot from the initial GET instead of the just-saved selection.
@@ -4689,7 +4719,12 @@ export default function SchoolPage() {
                       showAdvisors={!(role === "owner" || role === "manager")}
                       advisorIds={draftTypedAdvisorIds} onAdvisorsChange={setDraftTypedAdvisorIds}
                       users={users} loadingUsers={loadingUsers} onRetryUsers={loadAdvisorChoices}
-                      triedSave={triedSave} schoolId={schoolId} />
+                      triedSave={triedSave} schoolId={schoolId}
+                      pendingTypes={editForm.advisor_pending_types || []}
+                      onPendingTypesChange={(types, clearedType) => {
+                        if (clearedType) setDraftTypedAdvisorIds(p => ({ ...p, [clearedType]: [] }));
+                        setEditForm(f => ({ ...f, advisor_pending_types: types }));
+                      }} />
                   )}
                   {/* פרטי מוסד + ליווי side by side at the top of the page */}
                   <div className="grid grid-cols-2 gap-4">
@@ -5273,7 +5308,8 @@ export default function SchoolPage() {
                       <div className="grid grid-cols-3 gap-4">
                         {TYPED_SERVICE_TYPES.map(({ key, label }, idx) => {
                           const isRequired = activeServiceTypes(editServiceType).includes(key);
-                          const invalid = triedSave && isRequired && draftTypedAdvisorIds[key].length === 0;
+                          const isPending = (editForm.advisor_pending_types || []).includes(key);
+                          const invalid = triedSave && isRequired && draftTypedAdvisorIds[key].length === 0 && !isPending;
                           return (
                             <div key={key} className="bg-slate-50/70 border border-slate-200/70 rounded-xl p-3 min-w-0">
                               <p className="text-sm font-semibold text-slate-700 text-center mb-3 pb-2 border-b border-black/20">{label}{isRequired && <span className="text-red-500"> *</span>}</p>
@@ -5283,9 +5319,19 @@ export default function SchoolPage() {
                                   <AdvisorSearch compact schoolId={schoolId} selectedIds={draftTypedAdvisorIds[key]} users={users}
                                     loadingUsers={loadingUsers}
                                     onChange={ids => setDraftTypedAdvisorIds(p => ({ ...p, [key]: ids }))}
-                                    onRetry={loadUsers} invalid={invalid} />
+                                    onRetry={loadUsers} invalid={invalid}
+                                    pending={isPending && draftTypedAdvisorIds[key].length === 0}
+                                    onPendingChange={on => {
+                                      if (on) setDraftTypedAdvisorIds(p => ({ ...p, [key]: [] }));
+                                      setEditForm(f => ({
+                                        ...f,
+                                        advisor_pending_types: on
+                                          ? [...new Set([...(f.advisor_pending_types || []), key])]
+                                          : (f.advisor_pending_types || []).filter(t => t !== key),
+                                      }));
+                                    }} />
                                   {invalid && (
-                                    <span className="text-xs text-red-500 mt-1 block" role="alert">יש לבחור לפחות יועץ אחד</span>
+                                    <span className="text-xs text-red-500 mt-1 block" role="alert">יש לבחור לפחות יועץ אחד, או לסמן "טרם הוגדר"</span>
                                   )}
                                 </div>
 
@@ -5698,7 +5744,12 @@ export default function SchoolPage() {
                             <span className={labelCls}>יועץ מלווה:</span>
                             <div className="py-1.5 flex flex-wrap gap-1">
                               {(typedAdvisors[key] || []).length === 0 ? (
-                                <span className={valCls()} style={valStyle()}>—</span>
+                                (school?.advisor_pending_types || []).includes(key) ? (
+                                  <span className="inline-flex items-center text-xs font-medium px-2.5 py-1 rounded-md bg-orange-50 text-orange-800 border border-orange-200"
+                                    title="היועץ המלווה עוד לא ידוע. עד שיוגדר יועץ, בית הספר לא יקבל קישור לקביעת פגישה.">
+                                    טרם הוגדר
+                                  </span>
+                                ) : <span className={valCls()} style={valStyle()}>—</span>
                               ) : typedAdvisors[key].map(p => (
                                 <span key={p.id} className="inline-flex items-center text-xs font-medium px-2.5 py-1 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
                                   {p.full_name || p.email}
@@ -5946,6 +5997,7 @@ export default function SchoolPage() {
               logs={logs}
               logsLoading={logsLoading}
               canEditAutomations={role === "owner" || role === "manager"}
+              onGoToInfo={() => updateActiveTab("info")}
             />
           )}
 

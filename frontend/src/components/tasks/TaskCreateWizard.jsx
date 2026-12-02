@@ -466,7 +466,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
   const roundSplit = useMemo(() => {
     if (!roundContext || !roundState?.bySchool || !preview) return null;
     const physical = new Set(roundContext.round.physical_school_ids || []);
-    const out = { outside: [], booked: [], notNeeded: [], noPlan: [], self: [], open: [], mismatch: [], send: [] };
+    const out = { outside: [], booked: [], notNeeded: [], noPlan: [], self: [], advisorPending: [], open: [], mismatch: [], send: [] };
     // The round's own status reflects the round's exclusions — valid here only while the task keeps them.
     const sameExclusions = exclusionsKey(advisorExclusions) === exclusionsKey(roundContext.round.advisor_exclusions);
     for (const s of preview.schools || []) {
@@ -477,6 +477,8 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
       else if (row.status === "not_needed") out.notNeeded.push(row);
       else if (row.problem === "missing_plan") out.noPlan.push(row);
       else if (sameExclusions && row.status === "self_scheduled") out.self.push(row);
+      // Its missing meetings wait for an accompanying advisor ("טרם הוגדר") — no link can be sent.
+      else if (row.status === "advisor_pending") out.advisorPending.push(row);
       // Same rule as the server (meeting_rounds.open_request_school_ids): any live request.
       else if (row.request?.open) out.open.push(row);
       // Where its MISSING meetings are held (meeting_rounds.school_status location_need): a school
@@ -493,7 +495,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
   const roundRemovedRows = roundCandidates.filter(x => removedIds.has(x.school_id));
   const roundSendIds = roundSendRows.map(x => x.school_id);
   const roundSkipIds = roundSplit
-    ? [...roundSplit.booked, ...roundSplit.notNeeded, ...roundSplit.noPlan, ...roundSplit.self, ...(includeOpenRequests ? [] : roundSplit.open), ...(skipLocationMismatch ? roundSplit.mismatch : []), ...roundRemovedRows].map(x => x.school_id)
+    ? [...roundSplit.booked, ...roundSplit.notNeeded, ...roundSplit.noPlan, ...roundSplit.self, ...roundSplit.advisorPending, ...(includeOpenRequests ? [] : roundSplit.open), ...(skipLocationMismatch ? roundSplit.mismatch : []), ...roundRemovedRows].map(x => x.school_id)
     : [];
   // What a round's school will be asked: its missing meetings, their advisors and where.
   function roundRowDetail(row) {
@@ -1217,6 +1219,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                       {roundSplit.booked.length > 0 && <span className="text-slate-600">{roundSplit.booked.length} כבר קבעו את הפגישה בסבב — לא יקבלו בקשה.</span>}
                       {roundSplit.self.length > 0 && <span className="text-slate-600">{roundSplit.self.length} — היועץ קובע בעצמו את כל הפגישות שלהם — לא יקבלו בקשה.</span>}
                       {roundSplit.notNeeded.length > 0 && <span className="text-slate-600">{roundSplit.notNeeded.length} לא צריכים פגישה בסבב הזה (לפי התוכנית שלהם או "התאמת פגישות" בסבב) — לא יקבלו בקשה.</span>}
+                      {roundSplit.advisorPending.length > 0 && <span className="text-orange-700">{roundSplit.advisorPending.length} — היועץ המלווה שלהם טרם הוגדר — לא יקבלו בקשה עד שיוגדר להם יועץ בכרטיס בית הספר.</span>}
                       {roundSplit.noPlan.length > 0 && <span className="text-red-700">{roundSplit.noPlan.length} בלי מספר פגישות בסבב (אין תוכנית בכרטיס) — לא יקבלו בקשה עד שיוגדר להם מספר בסבב.</span>}
                       {roundContext.round.plan_mode === "plan" && roundSplit.send.length > 0 && (
                         <span className="text-slate-600">כל בית ספר יקבל קישור אחד עם בקשה נפרדת לכל פגישה שחסרה לו בסבב, כל אחת בחודש שלה לפי התוכנית.</span>

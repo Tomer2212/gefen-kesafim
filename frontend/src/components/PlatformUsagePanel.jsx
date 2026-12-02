@@ -8,6 +8,7 @@ const KIND_LABEL = {
   reminder: "תזכורות פגישה",
   upload_request: "בקשות קבצים",
   upload_followup: "השלמת קבצים",
+  check_file_request: "בקשות קבצים לבדיקה",
   booking: "תיאום ישיר",
   other: "אחר",
 };

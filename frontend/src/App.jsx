@@ -124,6 +124,7 @@ const router = createBrowserRouter([
       { path: "/unsubscribe", element: <UnsubscribePage /> },
       { path: "/tasks/opt-out", element: <TaskOptOutPage /> },
       { path: "/upload/:token", element: <MeetingUploadPage /> },
+      { path: "/check-upload/:token", element: <MeetingUploadPage kind="check" /> },
       { path: "/book/:token", element: <MeetingBookingPage /> },
       { path: "*", element: <Navigate to="/" replace /> },
     ],

@@ -81,6 +81,13 @@ export function schoolAccounts(school) {
   return (STAGE_ACCOUNTS[school?.stage] || []).map(covers => ({ id: null, covers, division_type: divisionTypeFor(covers) }));
 }
 
+// A school with no accounts whose stage implies none: its checks' division is only a guess
+// (יסודי and חט"ב share report codes), so goals wait for "חשבונות במערכת גפן" to be set.
+// Mirrors backend gefen_accounts.has_no_accounts.
+export function hasNoAccounts(accounts, stage) {
+  return !(accounts || []).length && !STAGE_ACCOUNTS[stage];
+}
+
 // "יסודי + חט"ב; עליונה" — the accounts as one line (tables, filters, sort).
 export function schoolAccountsLabel(school) {
   return schoolAccounts(school).map(accountLabel).join("; ");

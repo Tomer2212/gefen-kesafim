@@ -251,7 +251,7 @@ class _FakeRequest:
 
 @pytest.fixture
 def send_harness(monkeypatch):
-    from datetime import date
+    from datetime import date, datetime
 
     due = date(2026, 11, 1)
 
@@ -270,6 +270,7 @@ def send_harness(monkeypatch):
         monkeypatch.setattr(schools_router, "get_admin_client", lambda: db)
         monkeypatch.setattr(schools_router, "send_resend_email", lambda to, *_a, **_k: sent.append(to))
         monkeypatch.setattr(schools_router, "_due_meeting_dates", lambda _t: [due])
+        monkeypatch.setattr(schools_router, "_reminder_now", lambda: datetime(2026, 10, 29, 8, 30))
         monkeypatch.setattr(schools_router, "_resolve_gefen_files_responsible_for_slot", lambda _s, slot: responsible_by_slot.get(slot))
         monkeypatch.setattr(schools_router, "resolve_inherited_year_admin", lambda *_a: {"s1": {"client_status": "active"}})
         monkeypatch.setattr(schools_router, "resolve_requested_upload_years", lambda _m: ['תשפ"ז'])

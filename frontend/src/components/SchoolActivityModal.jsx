@@ -28,6 +28,7 @@ const SOURCE_LABELS = {
   directory: "מאגר בתי ספר",
   client_card: "כרטיס מחוז / בעלות",
   round_setup: "הכנת סבב פגישות",
+  advisor_pending_alert: "התראת \"יועץ מלווה טרם הוגדר\"",
 };
 
 const INSTITUTION_FIELDS = new Set([

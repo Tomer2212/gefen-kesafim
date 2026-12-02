@@ -353,7 +353,7 @@ def _fetch_schools_and_meetings(
                     "principal_name, principal_phone, principal_email, "
                     "secretary_name, secretary_phone, secretary_email, "
                     "finance_contact_name, finance_contact_phone, finance_contact_email, "
-                    "school_phone, address, notes, meeting_coordinator"
+                    "school_phone, address, notes, meeting_coordinator, advisor_pending_types"
                 )
                 .eq("org_id", org_id)
                 .eq("status", "active")

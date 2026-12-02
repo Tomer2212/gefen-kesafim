@@ -1,4 +1,5 @@
 ﻿import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { advisorColumnNames } from "../constants/advisorPending";
 import { createPortal } from "react-dom";
 import { Link, useBlocker, useLocation, useNavigate } from "react-router-dom";
 import axios from "axios";
@@ -590,7 +591,6 @@ function optionLabel(options, value) {
   return options.find(o => o.value === value)?.label || value;
 }
 function yesNo(v, yes, no) { return v === true ? yes : v === false ? no : null; }
-function advisorNames(list) { return (list || []).map(a => a.full_name || a.email).filter(Boolean); }
 
 // filterValues of one school — also what sorting compares. null = empty cell.
 function adminFilterValues(school, yad, quarterly) {
@@ -606,9 +606,9 @@ function adminFilterValues(school, yad, quarterly) {
     sector: school.sector || null,
     client_status: optionLabel(CLIENT_STATUS_OPTIONS, yad.client_status),
     finance_software: financeSoftwareDisplay(school) || null,
-    advisor_gefen: advisorNames(school.advisors_gefen),
-    advisor_current: advisorNames(school.advisors_current),
-    advisor_district: advisorNames(school.advisors_district),
+    advisor_gefen: advisorColumnNames(school, "gefen"),
+    advisor_current: advisorColumnNames(school, "current"),
+    advisor_district: advisorColumnNames(school, "district"),
     meeting_plan: planSummary(yad.meeting_plan) || null,
     meetings_completed: school.meetings_stats?.completed ?? null,
     meetings_hours: school.meetings_stats?.total_minutes ?? null,
@@ -898,7 +898,7 @@ function validateSymbol(val) {
   return "";
 }
 
-const EMPTY_FORM = { name: "", symbol: "", city: "", authority: "", stage: "", ministry_stage: "", ministry_stage_other_text: "", finance_software: "", finance_software_other_text: "", principal_name: "", principal_phone: "", principal_email: "", secretary_name: "", secretary_phone: "", secretary_email: "", finance_contact_name: "", finance_contact_phone: "", finance_contact_email: "", school_phone: "", address: "", district: "", restrict_access_to: null, extra_contacts: [], principal_day_off: [], secretary_day_off: [], finance_contact_day_off: [], meeting_coordinator: null, meeting_coordinators: {}, gefen_files_responsible: {}, principal_chativa_name: "", principal_chativa_phone: "", principal_chativa_email: "", principal_chativa_day_off: [], principal_same_person: true, secretary_chativa_name: "", secretary_chativa_phone: "", secretary_chativa_email: "", secretary_chativa_day_off: [], secretary_same_person: true, finance_contact_chativa_name: "", finance_contact_chativa_phone: "", finance_contact_chativa_email: "", finance_contact_chativa_day_off: [], finance_same_person: true, education_authority: "", sector: "", supervision: "", grade_levels: [], study_days: [], student_count: "" };
+const EMPTY_FORM = { name: "", symbol: "", city: "", authority: "", stage: "", ministry_stage: "", ministry_stage_other_text: "", finance_software: "", finance_software_other_text: "", principal_name: "", principal_phone: "", principal_email: "", secretary_name: "", secretary_phone: "", secretary_email: "", finance_contact_name: "", finance_contact_phone: "", finance_contact_email: "", school_phone: "", address: "", district: "", restrict_access_to: null, extra_contacts: [], principal_day_off: [], secretary_day_off: [], finance_contact_day_off: [], meeting_coordinator: null, meeting_coordinators: {}, gefen_files_responsible: {}, principal_chativa_name: "", principal_chativa_phone: "", principal_chativa_email: "", principal_chativa_day_off: [], principal_same_person: true, secretary_chativa_name: "", secretary_chativa_phone: "", secretary_chativa_email: "", secretary_chativa_day_off: [], secretary_same_person: true, finance_contact_chativa_name: "", finance_contact_chativa_phone: "", finance_contact_chativa_email: "", finance_contact_chativa_day_off: [], finance_same_person: true, education_authority: "", sector: "", supervision: "", grade_levels: [], study_days: [], student_count: "", advisor_pending_types: [] };
 
 const IMPORT_FIELD_CONFIG = [
   { key: "name",                  label: "שם בית ספר",          required: true },
@@ -2057,7 +2057,9 @@ const SchoolRow = memo(function SchoolRow({
             <AdvisorSearch compact schoolId={school.id} selectedIds={list.map(a => a.id)} users={users}
               loadingUsers={loadingUsers}
               onChange={ids => handlers.onAdvisorSearchChange(school.id, serviceType, ids)}
-              onRetry={handlers.onRetryLoadUsers} />
+              onRetry={handlers.onRetryLoadUsers}
+              pending={list.length === 0 && (school.advisor_pending_types || []).includes(serviceType)}
+              onPendingChange={on => handlers.onAdvisorPending(school.id, serviceType, on)} />
           );
         }
         if (key === "contract_sent" || key === "contract_received") return bc(
@@ -2818,8 +2820,13 @@ export default function AdminPage() {
     const added = newIds.filter(id => !oldIds.includes(id));
     const removed = oldIds.filter(id => !newIds.includes(id));
     if (added.length === 0 && removed.length === 0) return;
+    // An assigned advisor drops the type's "טרם הוגדר" mark on the server (advisor_pending.clear_pending)
+    // — drop it here too, or removing that advisor later would pass the "active needs an advisor" guard.
     setSchools(prev => prev.map(s => (s.id === schoolId
-      ? { ...s, [listField]: newIds.map(id => users.find(u => u.id === id)).filter(Boolean) }
+      ? {
+          ...s, [listField]: newIds.map(id => users.find(u => u.id === id)).filter(Boolean),
+          ...(added.length ? { advisor_pending_types: (s.advisor_pending_types || []).filter(t => t !== serviceType) } : {}),
+        }
       : s)));
     try {
       await Promise.all([
@@ -2885,8 +2892,10 @@ export default function AdminPage() {
     const yad = { ...(yearAdminData[schoolId] || {}), ...overrides };
     if (yad.client_status !== "active") return [];
     const school = schools.find(s => s.id === schoolId);
+    // A type marked "טרם הוגדר" (schools.advisor_pending_types) is allowed to stay empty.
     return activeServiceTypes(yad.service_type).filter(t =>
-      (advisorOverrides[t] ?? (school?.[`advisors_${t}`] || [])).length === 0);
+      (advisorOverrides[t] ?? (school?.[`advisors_${t}`] || [])).length === 0
+      && !(school?.advisor_pending_types || []).includes(t));
   }
 
   function advisorGapMessage(schoolId, types, field) {
@@ -2894,7 +2903,7 @@ export default function AdminPage() {
     const labels = types.map(t => `[${SERVICE_TYPE_TABS.find(s => s.key === t)?.label || t}]`).join(", ");
     const action = field === "advisor" ? "להסיר את היועץ המלווה האחרון"
       : field === "service_type" ? "לשנות את סוג השירות" : 'לסמן "פעיל"';
-    return `לא ניתן ${action} של ${name}: לקוח פעיל חייב יועץ מלווה ${labels}. יש להגדיר יועץ מלווה קודם.`;
+    return `לא ניתן ${action} של ${name}: לקוח פעיל חייב יועץ מלווה ${labels}. יש להגדיר יועץ מלווה קודם, או לסמן "טרם הוגדר".`;
   }
 
   function onSaveFieldBulkAware(schoolId, field, value) {
@@ -2952,9 +2961,43 @@ export default function AdminPage() {
     });
   }
 
+  function applyPendingResult(updated) {
+    const byId = Object.fromEntries((updated || []).map(u => [u.school_id, u.advisor_pending_types]));
+    setSchools(prev => prev.map(s => (s.id in byId ? { ...s, advisor_pending_types: byId[s.id] } : s)));
+  }
+
+  // "טרם הוגדר" in a grid advisor cell: the advisors of that type are removed first (the server
+  // marks only a type with no advisor), then the mark is saved; in bulk mode it is offered to the
+  // other selected cells too.
+  async function onAdvisorPendingBulkAware(schoolId, serviceType, on) {
+    const school = schools.find(s => s.id === schoolId);
+    const listField = ADVISOR_FIELD_TO_LIST_FIELD[`advisor_${serviceType}`];
+    const yad = yearAdminData[schoolId] || {};
+    if (!on && !(school?.[listField] || []).length && yad.client_status === "active"
+        && activeServiceTypes(yad.service_type).includes(serviceType)) {
+      setAdvisorGapNotice(`לא ניתן לבטל את "טרם הוגדר" של ${school?.name || "בית הספר"}: לקוח פעיל חייב יועץ מלווה. יש לבחור יועץ במקום.`);
+      return;
+    }
+    try {
+      if (on && (school?.[listField] || []).length) await saveTypedAdvisorIds(schoolId, serviceType, []);
+      const res = await axios.put("/schools/advisor-pending",
+        { school_ids: [schoolId], advisor_type: serviceType, pending: on }, surface("admin_grid"));
+      applyPendingResult(res.data.updated);
+    } catch {
+      loadSchools();
+      return;
+    }
+    const advisorKey = `advisor_${serviceType}`;
+    if (!on || !bulkEditMode || bulkSelection.field !== advisorKey) return;
+    const otherSchoolIds = [...bulkSelection.schoolIds].filter(id => id !== schoolId);
+    if (otherSchoolIds.length === 0) return;
+    setBulkConfirm({ domain: "advisor_pending", serviceType, editedSchoolId: schoolId, otherSchoolIds });
+  }
+
   function bulkConfirmMessage(confirm) {
     const n = confirm.otherSchoolIds.length;
     if (confirm.domain === "advisor") return `להוסיף יועץ זה גם ל-${n} בתי ספר נוספים (בנוסף ליועצים הקיימים)?`;
+    if (confirm.domain === "advisor_pending") return `לסמן "טרם הוגדר" גם ב-${n} בתי ספר נוספים? (בתי ספר שכבר יש להם יועץ מסוג זה ידולגו)`;
     const skipped = confirm.skippedCount
       ? ` (${confirm.skippedCount} בתי ספר נוספים שנבחרו ידולגו: לקוח פעיל חייב יועץ מלווה)`
       : "";
@@ -3030,6 +3073,14 @@ export default function AdminPage() {
     setBulkConfirm(null);
     setBulkApplying(true);
     try {
+      if (confirm.domain === "advisor_pending") {
+        const res = await axios.put("/schools/advisor-pending",
+          { school_ids: confirm.otherSchoolIds, advisor_type: confirm.serviceType, pending: true }, surface("admin_bulk"));
+        applyPendingResult(res.data.updated);
+        const skipped = (res.data.skipped_with_advisor || []).length;
+        if (skipped) setAdvisorGapNotice(`${skipped} בתי ספר נוספים שנבחרו דולגו: כבר יש להם יועץ מלווה מסוג זה.`);
+        return;
+      }
       if (confirm.domain === "advisor") {
         const { serviceType, advisorId, advisorListField, otherSchoolIds } = confirm;
         const res = await axios.post(`/schools/advisors/${serviceType}/bulk-assign`, { advisor_id: advisorId, school_ids: otherSchoolIds }, surface("admin_bulk"));
@@ -3040,7 +3091,8 @@ export default function AdminPage() {
             if (!newlyAssigned.includes(s.id)) return s;
             const current = s[advisorListField] || [];
             if (current.some(a => a.id === advisorId)) return s;
-            return { ...s, [advisorListField]: [...current, advisorUser || { id: advisorId }] };
+            return { ...s, [advisorListField]: [...current, advisorUser || { id: advisorId }],
+              advisor_pending_types: (s.advisor_pending_types || []).filter(t => t !== serviceType) };
           }));
         }
         setBulkUndo({
@@ -3394,7 +3446,12 @@ export default function AdminPage() {
     if (!schoolForm.name || validateSymbol(schoolForm.symbol)) return;
     if (!editingSchool && schools.some(s => s.symbol === schoolForm.symbol)) return;
     const requiredServiceTypes = activeServiceTypes(yearAdminForm.service_type);
-    if (yearAdminForm.client_status === "active" && requiredServiceTypes.some(t => draftTypedAdvisorIds[t].length === 0)) return;
+    const pendingDraft = schoolForm.advisor_pending_types || [];
+    if (yearAdminForm.client_status === "active"
+        && requiredServiceTypes.some(t => draftTypedAdvisorIds[t].length === 0 && !pendingDraft.includes(t))) return;
+    // "טרם הוגדר" is kept only for a type still without an advisor.
+    const pendingToSave = pendingDraft.filter(t => !draftTypedAdvisorIds[t]?.length);
+    const pendingPayload = { advisor_pending_types: pendingToSave.length ? pendingToSave : null };
     if (validateCoversList(accountsDraft.map(d => d.covers))) return;
     if (schoolForm.principal_phone && validateSecretaryPhone(schoolForm.principal_phone)) return;
     if (schoolForm.secretary_phone && validateSecretaryPhone(schoolForm.secretary_phone)) return;
@@ -3504,7 +3561,7 @@ export default function AdminPage() {
           window.alert(err.response?.data?.detail || "שגיאה בעדכון היועצים המלווים");
           return false;
         }
-        await axios.put(`/schools/${editingSchool.id}`, { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue }, surface("admin_modal"));
+        await axios.put(`/schools/${editingSchool.id}`, { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue, ...pendingPayload }, surface("admin_modal"));
         // Only when this school's ליווי row actually loaded, and only the changed fields —
         // see yearAdminOriginal. While loading/failed the fields are locked and nothing is sent.
         if (yearAdminLoadState === "loaded" && yearAdminLoadForRef.current === editingSchool.id) {
@@ -3523,7 +3580,7 @@ export default function AdminPage() {
       } else {
         let res;
         try {
-          res = await axios.post("/schools/", { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, stage: null, student_count: studentCountValue }, surface("admin_modal"));
+          res = await axios.post("/schools/", { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, stage: null, student_count: studentCountValue, ...pendingPayload }, surface("admin_modal"));
         } catch (err) {
           const detail = err?.response?.data?.detail;
           if (err?.response?.status === 409 && detail?.code === "duplicate_symbol") {
@@ -3625,6 +3682,7 @@ export default function AdminPage() {
       grade_levels: school.grade_levels || [],
       study_days: school.study_days || [],
       student_count: school.student_count ?? "",
+      advisor_pending_types: school.advisor_pending_types || [],
     });
     setTriedSave(false);
     setSchoolConflict(null);
@@ -4479,7 +4537,7 @@ export default function AdminPage() {
   rowFnRef.current = {
     onSaveFieldBulkAware, downloadContractFile, openContractUpload,
     downloadControlLetterFile, createQuarterlyNote, saveQuarterlyNoteEdit, setShowSchoolNotesModalFor,
-    onSaveSchoolFieldBulkAware, onAdvisorSearchChangeBulkAware, toggleBulkCell, loadUsers, openMeetingPlan,
+    onSaveSchoolFieldBulkAware, onAdvisorSearchChangeBulkAware, onAdvisorPendingBulkAware, toggleBulkCell, loadUsers, openMeetingPlan,
   };
   const rowHandlers = useMemo(() => ({
     onSaveField: (...a) => rowFnRef.current.onSaveFieldBulkAware(...a),
@@ -4491,6 +4549,7 @@ export default function AdminPage() {
     onOpenNotesModal: (...a) => rowFnRef.current.setShowSchoolNotesModalFor(...a),
     onSaveSchoolField: (...a) => rowFnRef.current.onSaveSchoolFieldBulkAware(...a),
     onAdvisorSearchChange: (...a) => rowFnRef.current.onAdvisorSearchChangeBulkAware(...a),
+    onAdvisorPending: (...a) => rowFnRef.current.onAdvisorPendingBulkAware(...a),
     onToggleBulkCell: (...a) => rowFnRef.current.toggleBulkCell(...a),
     onRetryLoadUsers: (...a) => rowFnRef.current.loadUsers(...a),
     onOpenMeetingPlan: (...a) => rowFnRef.current.openMeetingPlan(...a),
@@ -5356,7 +5415,8 @@ export default function AdminPage() {
                       <div className="grid grid-cols-3 gap-4">
                         {SERVICE_TYPE_TABS.map(({ key, label }) => {
                           const isRequired = activeServiceTypes(yearAdminForm.service_type).includes(key);
-                          const invalid = triedSave && isRequired && draftTypedAdvisorIds[key].length === 0;
+                          const isPending = (schoolForm.advisor_pending_types || []).includes(key) && draftTypedAdvisorIds[key].length === 0;
+                          const invalid = triedSave && isRequired && draftTypedAdvisorIds[key].length === 0 && !isPending;
                           return (
                             <div key={key} className="bg-slate-50/70 border border-slate-200/70 rounded-xl p-3">
                               <p className="text-sm font-semibold text-slate-700 text-center mb-3">
@@ -5368,9 +5428,18 @@ export default function AdminPage() {
                                   <AdvisorSearch compact schoolId={editingSchool ? editingSchool.id : "new"}
                                     selectedIds={draftTypedAdvisorIds[key]} users={users} loadingUsers={loadingUsers}
                                     onChange={ids => setDraftTypedAdvisorIds(p => ({ ...p, [key]: ids }))}
-                                    onRetry={loadUsers} invalid={invalid} />
+                                    onRetry={loadUsers} invalid={invalid} pending={isPending}
+                                    onPendingChange={on => {
+                                      if (on) setDraftTypedAdvisorIds(p => ({ ...p, [key]: [] }));
+                                      setSchoolForm(f => ({
+                                        ...f,
+                                        advisor_pending_types: on
+                                          ? [...new Set([...(f.advisor_pending_types || []), key])]
+                                          : (f.advisor_pending_types || []).filter(t => t !== key),
+                                      }));
+                                    }} />
                                   {invalid && (
-                                    <span className="text-xs text-red-500 mt-1 block" role="alert">יש לבחור לפחות יועץ אחד</span>
+                                    <span className="text-xs text-red-500 mt-1 block" role="alert">יש לבחור לפחות יועץ אחד, או לסמן "טרם הוגדר"</span>
                                   )}
                                 </div>
 

@@ -26,6 +26,7 @@ TRACKED_SCHOOL_FIELDS = (
     "principal_same_person", "secretary_same_person", "finance_same_person",
     "extra_contacts", "meeting_coordinators", "gefen_files_responsible", "restrict_access_to",
     "is_client",  # district/ownership client cards only (client_entities)
+    "advisor_pending_types",  # יועץ מלווה "טרם הוגדר" (advisor_pending.py)
 )
 TRACKED_SCHOOL_SELECT = "id, org_id, " + ", ".join(TRACKED_SCHOOL_FIELDS)
 
@@ -46,7 +47,7 @@ _NUMERIC_FIELDS = {
     "meeting_duration_gefen", "meeting_duration_current", "meeting_duration_district",
 }
 # Lists whose order carries no meaning.
-_SET_FIELDS = {"restrict_access_to", "order_method", *ADVISOR_FIELDS}
+_SET_FIELDS = {"restrict_access_to", "order_method", "advisor_pending_types", *ADVISOR_FIELDS}
 _SAME_PERSON_FLAG = {"principal": "principal_same_person", "secretary": "secretary_same_person",
                      "finance_contact": "finance_same_person"}
 
@@ -54,6 +55,7 @@ _SAME_PERSON_FLAG = {"principal": "principal_same_person", "secretary": "secreta
 CLIENT_SURFACES = {
     "school_card", "add_school", "admin_modal", "admin_grid", "admin_bulk", "admin_undo",
     "import", "dashboard", "task_resolution", "collection", "client_card", "round_setup",
+    "advisor_pending_alert",  # the daily "יועץ מלווה טרם הוגדר" popup / bell row
 }
 
 

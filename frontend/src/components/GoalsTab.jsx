@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import GoalAutomationsModal from "./GoalAutomationsModal";
-import { logAccountDivision } from "../constants/gefenAccounts";
+import { hasNoAccounts, logAccountDivision } from "../constants/gefenAccounts";
 
 function formatGoalDate(iso) {
   if (!iso) return "";
@@ -14,7 +14,10 @@ function fmtPct(v, decimals = 2) {
   return (Number(v) * 100).toFixed(decimals) + "%";
 }
 
-export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academicYear, logs, logsLoading = false, canEditAutomations = false }) {
+export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academicYear, logs, logsLoading = false, canEditAutomations = false, onGoToInfo }) {
+  // No "חשבונות במערכת גפן": the division is unknown, so goals can't be shown (the server
+  // fills them from the latest check once accounts are saved).
+  const noAccounts = hasNoAccounts(accounts, schoolStage);
   // An archive tab (account removed for this year, still holding its checks) is view-only.
   const readOnly = accounts.length >= 2 && !!accounts.find(a => a.division_type === activeSubTab)?.archived;
   // accounts = the school's Gefen accounts (one tab each); activeSubTab = the active one's division_type.
@@ -80,7 +83,7 @@ export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academ
     // The budget comes from the logs: until they're loaded (a deep link straight to this tab,
     // or the previous year's logs right after switching year) it isn't known yet.
     if (logsLoading) return Promise.resolve();
-    if (!division || !academicYear) { setGoals([]); setImportantDates([]); setLoading(false); return Promise.resolve(); }
+    if (noAccounts || !division || !academicYear) { setGoals([]); setImportantDates([]); setLoading(false); return Promise.resolve(); }
     if (withSpinner) setLoading(true);
     setError("");
     return axios.get(`/schools/${schoolId}/goals`, {
@@ -93,7 +96,7 @@ export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academ
       })
       .catch(() => { if (seq === loadSeqRef.current) setError("שגיאה בטעינת היעדים"); })
       .finally(() => { if (seq === loadSeqRef.current) setLoading(false); });
-  }, [schoolId, division, academicYear, selectedBudget, logsLoading]);
+  }, [schoolId, division, academicYear, selectedBudget, logsLoading, noAccounts]);
 
   useEffect(() => { loadGoals(); }, [loadGoals]);
 
@@ -140,7 +143,7 @@ export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academ
 
       {automationsOpen && <GoalAutomationsModal onClose={() => setAutomationsOpen(false)} />}
 
-      {budgets.length > 1 && (
+      {!noAccounts && budgets.length > 1 && (
         <div className="flex items-end border-b border-slate-200 mb-4 gap-1 flex-shrink-0">
           {budgets.map(bname => (
             <button
@@ -161,7 +164,20 @@ export function GoalsTab({ accounts, schoolId, schoolStage, activeSubTab, academ
 
       {error && <p role="alert" className="text-sm text-red-600 mb-3">{error}</p>}
 
-      {loading || logsLoading ? (
+      {noAccounts ? (
+        <div role="note" className="glass-card rounded-2xl border border-amber-200 bg-amber-50/60 p-6 text-sm text-slate-700 leading-relaxed">
+          <p className="font-semibold text-slate-900 mb-1">לא הוגדרו לבית הספר חשבונות במערכת גפן</p>
+          <p>
+            כדי שנוכל להציג את היעדים, יש להגדיר את "חשבונות במערכת גפן" בלשונית "פרטי בית הספר".
+            מיד אחרי ההגדרה היעדים יתעדכנו לפי הבדיקה האחרונה.
+          </p>
+          {onGoToInfo && (
+            <button type="button" onClick={onGoToInfo} className="btn-blue mt-4 px-4 py-2 rounded-xl text-sm font-medium">
+              מעבר לפרטי בית הספר
+            </button>
+          )}
+        </div>
+      ) : loading || logsLoading ? (
         <div role="status" aria-label="טוען יעדים" className="flex justify-center py-10">
           <div aria-hidden="true" className="spinner w-7 h-7" />
         </div>

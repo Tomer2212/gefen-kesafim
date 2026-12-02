@@ -119,6 +119,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
       fields: {},  // field key -> resolved value (select string / number|null / minutes|null / array)
       drafts: {},  // field key -> working value before "אישור"
       picks: {}, adds: { gefen: [], current: [], district: [] },
+      pending: [], // advisor types marked "טרם הוגדר" (schools.advisor_pending_types)
       // school_not_found-style: must explicitly confirm "update the existing school" before
       // this row can proceed — pre-confirmed in "ייבוא כבתי ספר לא פעילים" mode, where a
       // symbol match can only be an existing reference school (an active-client match is
@@ -148,6 +149,10 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
     const cur = getRes(row);
     if (cur.adds[t].includes(id)) return;
     patchRes(row, { adds: { ...cur.adds, [t]: [...cur.adds[t], id] } });
+  };
+  const togglePending = (row, t) => {
+    const cur = getRes(row).pending || [];
+    patchRes(row, { pending: cur.includes(t) ? cur.filter(x => x !== t) : [...cur, t] });
   };
   const removeAdvisor = (row, t, id) => {
     const cur = getRes(row);
@@ -203,7 +208,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
       if (!r.picks[p._key]) items.push(p._key);
     }
     for (const t of effRequiredTypes(row)) {
-      if (finalIds(row, t).length === 0) items.push(`req::${t}`);
+      if (finalIds(row, t).length === 0 && !(r.pending || []).includes(t)) items.push(`req::${t}`);
     }
     return items;
   }
@@ -269,6 +274,8 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
           }
           school.meeting_coordinators = coordinators;
           school.meeting_coordinator = Object.values(coordinators).find(Boolean) || null;
+          const pendingTypes = (r.pending || []).filter(t => finalIds(row, t).length === 0);
+          if (pendingTypes.length) school.advisor_pending_types = pendingTypes;
           return {
             ...row,
             final: {
@@ -557,9 +564,10 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
 
                     {effRequiredTypes(row).map(t => {
                       const ids = finalIds(row, t);
-                      const missing = ids.length === 0;
+                      const pending = ids.length === 0 && (getRes(row).pending || []).includes(t);
+                      const missing = ids.length === 0 && !pending;
                       return (
-                        <div key={`req-${t}`} className={`rounded-lg border p-2.5 space-y-1.5 ${missing ? "bg-white border-amber-100" : "bg-emerald-50 border-emerald-200"}`}>
+                        <div key={`req-${t}`} className={`rounded-lg border p-2.5 space-y-1.5 ${missing ? "bg-white border-amber-100" : pending ? "bg-orange-50/60 border-orange-200" : "bg-emerald-50 border-emerald-200"}`}>
                           <p className="text-xs text-slate-700">
                             <b>יועץ מלווה — {typeLabel(t)} (חובה)</b> — נדרש לפחות יועץ אחד לפי סוג השירות שנבחר.
                           </p>
@@ -577,7 +585,18 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
                               <option value="">הוסף יועץ...</option>
                               {allUsers.map(u => <option key={u.id} value={u.id}>{u.full_name || u.email}</option>)}
                             </select>
+                            {ids.length === 0 && (
+                              <button type="button" onClick={() => togglePending(row, t)} aria-pressed={pending}
+                                className={`text-xs px-2.5 py-1.5 rounded-lg font-medium border ${pending ? "bg-orange-100 border-orange-300 text-orange-800" : "border-orange-200 text-orange-700 hover:bg-orange-50"}`}>
+                                {pending ? "✓ טרם הוגדר" : "טרם הוגדר"}
+                              </button>
+                            )}
                           </div>
+                          {pending && (
+                            <p className="text-xs text-orange-700">
+                              בית הספר יישמר בלי יועץ מלווה {typeLabel(t)}. עד שיוגדר יועץ, הוא לא יקבל קישור לקביעת פגישה, והמנהלים יקבלו עליו תזכורת יומית.
+                            </p>
+                          )}
                         </div>
                       );
                     })}

@@ -579,7 +579,16 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
         <Kpi label="ממתינים לקביעה" value={(counts.requested || 0) + (counts.opened || 0)} tone="text-sky-700" />
         <Kpi label="טרם טופלו" value={counts.untouched || 0} tone={counts.untouched ? "text-slate-800" : "text-emerald-700"} />
         <Kpi label="בעיות" value={counts.problem || 0} tone={counts.problem ? "text-red-600" : "text-slate-800"} />
+        {counts.advisor_pending > 0 && (
+          <Kpi label="יועץ מלווה טרם הוגדר" value={counts.advisor_pending} tone="text-orange-700" />
+        )}
       </div>
+
+      {counts.advisor_pending > 0 && (
+        <p className="text-sm rounded-lg bg-orange-50 text-orange-800 px-3 py-2">
+          ל-{counts.advisor_pending} בתי ספר בסבב היועץ המלווה טרם הוגדר — הם לא יקבלו בקשה לקביעת פגישה עד שיוגדר להם יועץ בכרטיס בית הספר. ברגע שיוגדר יועץ, הם יופיעו כ"טרם טופל" ואפשר יהיה לשלוח להם בקשה.
+        </p>
+      )}
 
       {byKind.length > 0 && (
         <section aria-labelledby="round-kinds-title" className="flex flex-col gap-2">

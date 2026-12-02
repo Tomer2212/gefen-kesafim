@@ -14,8 +14,10 @@ import { DecisionCell } from "../components/SchoolActivityModal";
 import { formatUpdateDate } from "../components/SchoolNotesModal";
 import { NotificationMembershipPanel } from "../components/rounds/RoundMembershipAlerts";
 import OverdueMeetingsPanel from "../components/meetings/OverdueMeetingsPanel";
+import AdvisorPendingPanel from "../components/AdvisorPendingPanel";
 import NotePreview from "../components/NotePreview";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
+import { CheckFileRequestsList } from "../components/checkFileRequests/CheckFileRequestsLog";
 
 const NOTIF_PAGE_SIZE = 25;
 const NOTIF_SCROLL_THRESHOLD = 300;
@@ -48,10 +50,12 @@ const TYPE_ICON = {
   school_deleted:           "🗑️",
   meeting_reminder:         "🗓️",
   meeting_files_arrived:    "📎",
+  check_files_arrived:      "📎",
   meeting_cancel_review:    "🚫",
   meeting_overdue_status:   "⏰",
   meeting_moved:            "📅",
   meeting_overdue_summary:  "📋",
+  advisor_pending_daily:    "👤",
   task_send_problems:       "⚠️",
   round_school_removed:     "🚪",
   round_school_returned:    "↩️",
@@ -568,9 +572,13 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
     notif.type === "update_request_result"
   ) && !!data.proposed_changes;
   const isFilesArrived = notif.type === "meeting_files_arrived" && !!notif.ref_id;
+  // "בקשת קבצים לבדיקה" — ref_id is the request's batch; only its sender gets this.
+  const isCheckFilesArrived = notif.type === "check_files_arrived" && !!notif.ref_id && !!notif.school_id;
   const isCallResolvable = notif.type === "call_contact_ambiguous" && !!data.call_id;
   // "פגישות שהתאריך שלהן עבר" — expands to the live list; marked read by the server once it empties.
-  const isOverdue = notif.type === "meeting_overdue_status" || notif.type === "meeting_overdue_summary";
+  // Live lists the server marks read when they empty (overdue meetings, "יועץ מלווה טרם הוגדר").
+  const isOverdue = notif.type === "meeting_overdue_status" || notif.type === "meeting_overdue_summary"
+    || notif.type === "advisor_pending_daily";
 
   const [reviewNote, setReviewNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -639,7 +647,7 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
         schoolSymbol: data.school_symbol,
         highlightNoteId: data.note_id,
       });
-    } else if (isActionable || isResultExpandable || isFilesArrived || isCallResolvable || isOverdue) {
+    } else if (isActionable || isResultExpandable || isFilesArrived || isCheckFilesArrived || isCallResolvable || isOverdue) {
       onToggle(notif.id);
     } else if (data.deeplink) {
       navigate(data.deeplink);
@@ -721,7 +729,7 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
 
         <span className="text-xs text-slate-400 flex-shrink-0 whitespace-nowrap">{timeAgo(notif.created_at)}</span>
 
-        {(isActionable || isResultExpandable || isFilesArrived || isCallResolvable || isOverdue) && (
+        {(isActionable || isResultExpandable || isFilesArrived || isCheckFilesArrived || isCallResolvable || isOverdue) && (
           <span aria-hidden="true" className={`text-slate-400 transition-transform ${isExpanded ? "rotate-90" : ""}`}>›</span>
         )}
       </button>
@@ -765,7 +773,9 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
       {/* Expanded: meetings past their date still "נקבעה" — update their status in place */}
       {isExpanded && isOverdue && (
         <div className="px-4 pb-4 pt-3 border-t border-slate-100">
-          <OverdueMeetingsPanel mode={notif.type === "meeting_overdue_summary" ? "summary" : "personal"} />
+          {notif.type === "advisor_pending_daily"
+            ? <AdvisorPendingPanel />
+            : <OverdueMeetingsPanel mode={notif.type === "meeting_overdue_summary" ? "summary" : "personal"} />}
         </div>
       )}
 
@@ -773,6 +783,17 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
       {isExpanded && isFilesArrived && (
         <div className="px-4 pb-4 border-t border-slate-100">
           <MeetingFilesArrivedDetail meetingId={notif.ref_id} schoolId={notif.school_id} academicYear={notif.data?.academic_year} />
+        </div>
+      )}
+
+      {/* Expanded: the check file request — files, what's missing, "הרץ בדיקה" (check_files_arrived) */}
+      {isExpanded && isCheckFilesArrived && (
+        <div className="px-4 pb-4 pt-3 border-t border-slate-100">
+          <CheckFileRequestsList schoolId={notif.school_id} batchId={notif.ref_id} />
+          <button type="button" onClick={() => navigate(`/school/${notif.school_id}?tab=checks${notif.data?.academic_year ? `&year=${encodeURIComponent(notif.data.academic_year)}` : ""}`)}
+            className="mt-2 text-sm text-blue-800 underline">
+            לטאב הבדיקות של בית הספר
+          </button>
         </div>
       )}
 

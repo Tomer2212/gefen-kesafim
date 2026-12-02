@@ -18,7 +18,14 @@ function sortByRole(arr) { return [...arr].sort((a, b) => (ROLE_SORT_ORDER[a.rol
 // a plain `position: absolute` dropdown gets silently clipped/covered by any ancestor
 // `.glass-card` (backdrop-filter creates a new stacking context, so a sibling card painted
 // later can cover it regardless of z-index).
-export function AdvisorSearch({ schoolId, selectedIds, users, loadingUsers, onChange, onRetry, invalid, compact = false }) {
+//
+// `onPendingChange` (optional) adds a "טרם הוגדר" choice — the accompanying advisor isn't known yet
+// (schools.advisor_pending_types, constants/advisorPending.js). `pending` = whether it is chosen.
+// Choosing it calls onPendingChange(true) only — the caller clears the advisors itself. Picking an
+// advisor doesn't unmark it: a mark counts only while the type has no advisor (and the server
+// drops it on assign), so callers show `pending` as "marked and empty".
+export function AdvisorSearch({ schoolId, selectedIds, users, loadingUsers, onChange, onRetry, invalid, compact = false,
+                                pending = false, onPendingChange }) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState(null);
@@ -34,6 +41,10 @@ export function AdvisorSearch({ schoolId, selectedIds, users, loadingUsers, onCh
 
   function toggle(id) {
     onChange(ids.includes(id) ? ids.filter(i => i !== id) : [...ids, id]);
+  }
+  const showPending = !!onPendingChange && pending && selectedUsers.length === 0;
+  function choosePending() {
+    onPendingChange(!showPending);
   }
 
   const boxCls = compact
@@ -84,7 +95,18 @@ export function AdvisorSearch({ schoolId, selectedIds, users, loadingUsers, onCh
         aria-expanded={open}
         aria-haspopup="listbox"
       >
-        {selectedUsers.length === 0 && (
+        {showPending && (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2 py-0.5 rounded-md flex-shrink-0 bg-orange-50 text-orange-800 border border-orange-200">
+            טרם הוגדר
+            <button
+              type="button"
+              onMouseDown={e => { e.preventDefault(); e.stopPropagation(); onPendingChange(false); }}
+              className="hover:text-red-500 transition-colors leading-none text-base"
+              aria-label="בטל טרם הוגדר"
+            >×</button>
+          </span>
+        )}
+        {selectedUsers.length === 0 && !showPending && (
           <span className="text-sm text-slate-400">{loadingUsers ? "טוען..." : "לחץ לבחירת יועץ..."}</span>
         )}
         {selectedUsers.map(u => (
@@ -116,6 +138,19 @@ export function AdvisorSearch({ schoolId, selectedIds, users, loadingUsers, onCh
             />
           </div>
           <div className="max-h-44 overflow-y-auto divide-y divide-slate-50" role="listbox" aria-multiselectable="true">
+            {onPendingChange && !query.trim() && (
+              <button
+                type="button"
+                role="option"
+                aria-selected={showPending}
+                onMouseDown={e => { e.preventDefault(); choosePending(); }}
+                className="w-full text-right px-4 py-2.5 text-sm text-orange-800 hover:bg-orange-50 transition-colors flex items-center gap-2"
+              >
+                <span className={`w-4 h-4 rounded border flex-shrink-0 ${showPending ? "bg-orange-500 border-orange-500" : "border-orange-300"}`} aria-hidden="true" />
+                <span>טרם הוגדר</span>
+                <span className="text-xs text-slate-400 mr-auto">עדיין לא ידוע מי היועץ</span>
+              </button>
+            )}
             {filtered.length === 0 ? (
               <div className="px-4 py-3 text-sm text-slate-400">
                 {query.trim() ? "לא נמצאו יועצים" : users.length === 0 ? (

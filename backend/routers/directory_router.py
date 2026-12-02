@@ -168,7 +168,7 @@ def change_client_list(school_id: str, body: ClientListIn, user: Annotated[dict,
     elif user["role"] not in ("owner", "manager"):
         raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
     rows = (
-        db.table("schools").select("id, org_id, status, stage, meeting_coordinators")
+        db.table("schools").select("id, org_id, status, stage, meeting_coordinators, advisor_pending_types")
         .eq("id", school_id).eq("org_id", user["org_id"]).execute().data or []
     )
     if not rows:
@@ -190,7 +190,8 @@ def change_client_list(school_id: str, body: ClientListIn, user: Annotated[dict,
             t: typed.get(t, []) + _typed_advisor_ids(db, table, school_id)
             for t, table in schools_router._TYPED_ADVISOR_TABLES.items()
         }
-        schools_router._require_onboarding_complete(school, service_type, body.client_status, advisors, check_slots=True)
+        schools_router._require_onboarding_complete(school, service_type, body.client_status, advisors, check_slots=True,
+                                                    pending=school.get("advisor_pending_types"))
         schools_router._apply_onboarding(db, user, school_id, onboarding, typed, body.academic_year, "directory")
         # Whoever adds it keeps seeing it, like the creator of a manual add.
         if user["role"] == "advisor":
