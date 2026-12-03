@@ -13,16 +13,20 @@ TIKKON_ONLY = [
 BEINAYIM_ONLY = [
     43,44,45,46,47,49,50,51,52,53,56,57,60,63,64,65,67,68,69,
     70,71,72,73,74,75,77,78,80,81,83,84,85,88,89,90,126,128,
-    129,130,131,132,133,134,135,147,151,153,155,161,166,168,
+    129,130,131,132,133,134,135,147,149,151,153,155,161,166,168,
 ]
+# 149 ("עמלות אשראי") — not in תשפ"ו's code file, but reported in תשפ"ו Gefen files (both
+# files of schools 312520/313783); יסודי/חטיבת ביניים only, like תשפ"ז (decided 3.12.26).
 
 SHARED = [157, 159, 163]
 
 # תשפ"ז: לפי נספח ט"ז, הקודים 157/159/163 שייכים אך ורק ליסודי/חטיבת ביניים (לא לתיכון) —
 # בשונה מתשפ"ו, שם הם משותפים לכל השלבים כולל תיכון. בנוסף נוסף קוד 149 חדש (גם הוא
 # יסודי/חטיבת ביניים בלבד). ראו CLAUDE.md "Division Report Codes".
+# קוד 170 ("ניהול ותפעול - העסקת כח אדם", מענה רשות/בעלות) אינו מופיע בנספח ט"ז מ-13.10.26
+# אך מופיע בדיווחי גפן של תשפ"ז — יסודי/חטיבת ביניים בלבד (הוחלט 3.12.26).
 TIKKON_ONLY_TASHPAZ = TIKKON_ONLY
-BEINAYIM_ONLY_TASHPAZ = BEINAYIM_ONLY + [149, 157, 159, 163]
+BEINAYIM_ONLY_TASHPAZ = BEINAYIM_ONLY + [157, 159, 163, 170]  # 149 is already in BEINAYIM_ONLY
 SHARED_TASHPAZ: list = []
 
 _YEAR_CODE_LISTS = {
@@ -36,6 +40,38 @@ def _lists_for_year(academic_year: str | None) -> tuple[list, list, list]:
     return _YEAR_CODE_LISTS.get(academic_year, (TIKKON_ONLY, BEINAYIM_ONLY, SHARED))
 
 
+def known_report_codes(academic_year: str | None = None) -> set:
+    tikkon_only, beinayim_only, shared = _lists_for_year(academic_year)
+    return set(tikkon_only) | set(beinayim_only) | set(shared)
+
+
+def _code_number(value) -> int | None:
+    """The report code as a number; None when it isn't one (empty, text)."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if s.isdigit():
+        return int(s)
+    try:
+        f = float(s)
+    except ValueError:
+        return None
+    return int(f) if f == f and f.is_integer() else None
+
+
+def unknown_code_mask(df: pd.DataFrame, academic_year: str | None = None) -> pd.Series:
+    """True for rows whose report code is a number that none of the year's lists knows."""
+    known = known_report_codes(academic_year)
+    if "report_code" not in df.columns or df.empty:
+        return pd.Series(False, index=df.index)
+    # A plain list, not Series.apply: pandas would turn the None of a codeless row into NaN,
+    # which would then count as an unknown code.
+    return pd.Series(
+        [c is not None and c not in known for c in map(_code_number, df["report_code"])],
+        index=df.index, dtype=bool,
+    )
+
+
 def reconcile(
     df_gefen: pd.DataFrame,
     df_finance: pd.DataFrame,
@@ -45,7 +81,18 @@ def reconcile(
 
     division is one of: "tikkon", "beinayim", "both"
     finance_rows_checked is the count after division filtering.
+
+    Rows whose report code no list of the year knows are left out of BOTH sides: the
+    division filter used to drop them from the finance side only, so a row present in both
+    files showed up as "in Gefen, not in finance" (code 170, 3.12.26). The caller reports
+    them to the user (unknown_code_mask).
     """
+    unknown_gefen = unknown_code_mask(df_gefen, academic_year)
+    if unknown_gefen.any():
+        df_gefen = df_gefen[~unknown_gefen]
+    unknown_finance = unknown_code_mask(df_finance, academic_year)
+    if unknown_finance.any():
+        df_finance = df_finance[~unknown_finance]
     df_finance_filtered, division = _filter_by_division(df_gefen, df_finance, academic_year)
 
     gefen_set = set(df_gefen["ichud"])

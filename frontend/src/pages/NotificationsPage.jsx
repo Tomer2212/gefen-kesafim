@@ -20,6 +20,7 @@ import SchoolRemovedModal from "../components/SchoolRemovedModal";
 import { CheckFileRequestsList } from "../components/checkFileRequests/CheckFileRequestsLog";
 
 const NOTIF_PAGE_SIZE = 25;
+const UNREAD_ONLY_KEY = "notifications_unread_only";
 const NOTIF_SCROLL_THRESHOLD = 300;
 
 // ---------------------------------------------------------------------------
@@ -71,6 +72,7 @@ const TYPE_ICON = {
   voicenter_unknown_call:   "📞",
   voicenter_rep_unmapped:   "☎️",
   platform_usage_alert:     "📊",
+  unknown_report_code:      "🔢",
 };
 
 // Field labels / value formatting live in components/schoolFieldLabels.js (shared with the
@@ -962,6 +964,15 @@ export default function NotificationsPage() {
   const [showSettings, setShowSettings] = useState(false);
   const [markingAll, setMarkingAll] = useState(false);
   const [removedInfo, setRemovedInfo] = useState(null);
+  // "טרם נקראו" filter — remembered per browser.
+  const [unreadOnly, setUnreadOnly] = useState(() => {
+    try { return localStorage.getItem(UNREAD_ONLY_KEY) === "1"; } catch { return false; }
+  });
+  const unreadOnlyRef = useRef(unreadOnly);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  // Ignores a page answer that arrives after the filter was switched.
+  const loadSeqRef = useRef(0);
   const headerRef = useRef(null);
   const listScrollRef = useRef(null);
   // Tracks how many rows have been consumed from the DB-side range window (offset+limit
@@ -974,8 +985,12 @@ export default function NotificationsPage() {
 
   async function load() {
     offsetRef.current = 0;
+    const seq = ++loadSeqRef.current;
     try {
-      const res = await axios.get("/schools/notifications", { params: { limit: NOTIF_PAGE_SIZE, offset: 0 } });
+      const res = await axios.get("/schools/notifications", {
+        params: { limit: NOTIF_PAGE_SIZE, offset: 0, unread_only: unreadOnlyRef.current },
+      });
+      if (seq !== loadSeqRef.current) return;
       offsetRef.current = NOTIF_PAGE_SIZE;
       setItems(res.data.items || []);
       setHasMore(!!res.data.has_more);
@@ -993,10 +1008,12 @@ export default function NotificationsPage() {
     if (loadingMoreRef.current) return;
     loadingMoreRef.current = true;
     setLoadingMore(true);
+    const seq = loadSeqRef.current;
     try {
       const res = await axios.get("/schools/notifications", {
-        params: { limit: NOTIF_PAGE_SIZE, offset: offsetRef.current },
+        params: { limit: NOTIF_PAGE_SIZE, offset: offsetRef.current, unread_only: unreadOnlyRef.current },
       });
+      if (seq !== loadSeqRef.current) return;
       offsetRef.current += NOTIF_PAGE_SIZE;
       setItems(prev => {
         // Defensive de-dupe: a notification created between page loads can shift the
@@ -1040,6 +1057,12 @@ export default function NotificationsPage() {
 
   const handleRead = useCallback((id) => {
     axios.patch(`/schools/notifications/${id}/read`).catch(() => {});
+    // Under "טרם נקראו" the row stays on screen, but it left the server's unread window —
+    // step the next page back by one so no notification is skipped.
+    const current = itemsRef.current.find(n => n.id === id);
+    if (unreadOnlyRef.current && current && !current.read_at) {
+      offsetRef.current = Math.max(0, offsetRef.current - 1);
+    }
     setItems(prev => {
       const target = prev.find(n => n.id === id);
       if (target && !target.read_at) {
@@ -1054,11 +1077,30 @@ export default function NotificationsPage() {
     try {
       await axios.patch("/schools/notifications/read-all");
       const now = new Date().toISOString();
-      setItems(prev => prev.map(n => ({ ...n, read_at: n.read_at || now })));
+      if (unreadOnlyRef.current) {
+        loadSeqRef.current++;
+        setItems([]);
+        setHasMore(false);
+      } else {
+        setItems(prev => prev.map(n => ({ ...n, read_at: n.read_at || now })));
+      }
       setUnreadCount(0);
     } finally {
       setMarkingAll(false);
     }
+  }
+
+  function changeFilter(next) {
+    if (next === unreadOnlyRef.current) return;
+    unreadOnlyRef.current = next;
+    setUnreadOnly(next);
+    try { localStorage.setItem(UNREAD_ONLY_KEY, next ? "1" : "0"); } catch {}
+    setExpandedId(null);
+    setItems([]);
+    setHasMore(false);
+    setLoading(true);
+    if (listScrollRef.current) listScrollRef.current.scrollTop = 0;
+    load();
   }
 
   const rowVirtualizer = useRowVirtualizer(items, {
@@ -1078,10 +1120,39 @@ export default function NotificationsPage() {
             <div>
               <h1 className="text-2xl font-bold text-slate-900">התראות</h1>
               {!loading && unreadCount > 0 && (
-                <p className="text-sm text-slate-500 mt-0.5">{unreadCount} התראות שטרם נקראו</p>
+                unreadOnly ? (
+                  <p className="text-sm text-slate-500 mt-0.5">{unreadCount} התראות שטרם נקראו</p>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => changeFilter(true)}
+                    className="text-sm text-slate-500 mt-0.5 hover:text-blue-700 hover:underline"
+                    title="הצג רק את ההתראות שטרם נקראו"
+                  >
+                    {unreadCount} התראות שטרם נקראו
+                  </button>
+                )
               )}
             </div>
             <div className="flex items-center gap-2">
+              <div role="group" aria-label="אילו התראות להציג" className="flex items-center p-0.5 rounded-xl bg-slate-100 border border-slate-200">
+                <button
+                  type="button"
+                  aria-pressed={!unreadOnly}
+                  onClick={() => changeFilter(false)}
+                  className={`text-sm font-medium px-3 py-1.5 rounded-lg transition-colors ${!unreadOnly ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900"}`}
+                >
+                  הכל
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={unreadOnly}
+                  onClick={() => changeFilter(true)}
+                  className={`text-sm font-medium px-3 py-1.5 rounded-lg transition-colors ${unreadOnly ? "bg-white text-blue-700 shadow-sm" : "text-slate-600 hover:text-slate-900"}`}
+                >
+                  טרם נקראו{unreadCount > 0 ? ` (${unreadCount})` : ""}
+                </button>
+              </div>
               {unreadCount > 0 && (
                 <button
                   className="text-sm font-medium text-blue-600 hover:text-blue-800 px-3 py-2 rounded-xl hover:bg-blue-50 transition-colors disabled:opacity-50"
@@ -1110,6 +1181,27 @@ export default function NotificationsPage() {
             )}
           </div>
 
+          {/* Active filter bar — same look as the home screen's "סינונים פעילים" */}
+          {unreadOnly && (
+            <div role="status" className="mb-3 flex flex-wrap items-center gap-2 px-3 py-2 rounded-xl bg-blue-50 border border-blue-200 text-sm">
+              <span className="font-medium text-blue-800">סינון פעיל:</span>
+              <span className="inline-flex items-center gap-1 pl-1 pr-2.5 py-0.5 rounded-full bg-white border border-blue-200 text-blue-800">
+                מוצגות רק התראות שטרם נקראו
+                <button
+                  type="button"
+                  onClick={() => changeFilter(false)}
+                  className="w-5 h-5 rounded-full hover:bg-blue-100 leading-none"
+                  aria-label="הסר סינון: טרם נקראו"
+                >
+                  ✕
+                </button>
+              </span>
+              <button type="button" onClick={() => changeFilter(false)} className="mr-auto text-blue-700 underline hover:text-blue-900">
+                הצג את כל ההתראות
+              </button>
+            </div>
+          )}
+
           {/* Loading */}
           {loading && (
             <div role="status" aria-label="טוען התראות" className="flex justify-center py-20">
@@ -1119,11 +1211,21 @@ export default function NotificationsPage() {
 
           {/* Empty state */}
           {!loading && items.length === 0 && (
-            <div className="glass-card rounded-2xl p-12 text-center text-slate-500">
-              <p className="text-4xl mb-3">🔔</p>
-              <p className="font-medium">אין התראות</p>
-              <p className="text-sm mt-1">כאן יופיעו כל ההתראות הרלוונטיות לחשבונך</p>
-            </div>
+            unreadOnly ? (
+              <div className="glass-card rounded-2xl p-12 text-center text-slate-500">
+                <p className="text-4xl mb-3" aria-hidden="true">🎉</p>
+                <p className="font-medium">אין התראות שטרם נקראו</p>
+                <button type="button" onClick={() => changeFilter(false)} className="btn-ghost text-sm px-4 py-2 mt-3">
+                  הצג את כל ההתראות
+                </button>
+              </div>
+            ) : (
+              <div className="glass-card rounded-2xl p-12 text-center text-slate-500">
+                <p className="text-4xl mb-3">🔔</p>
+                <p className="font-medium">אין התראות</p>
+                <p className="text-sm mt-1">כאן יופיעו כל ההתראות הרלוונטיות לחשבונך</p>
+              </div>
+            )
           )}
 
           {/* Notifications list — virtualized, loads more pages as the user scrolls near the bottom */}

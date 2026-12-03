@@ -69,6 +69,7 @@ import GefenCurrentCoordinatorsPrompt, { shouldAskSeparateMeetings } from "../co
 import { PLAN_TYPES, SEPARATE_KEY, planTypeSummary, planTypesForCard, allocationGap } from "../constants/meetingPlan";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
 import CheckFileRequestModal from "../components/checkFileRequests/CheckFileRequestModal";
+import { UnknownReportCodeModal, unknownCodesOf, unknownCodesContactPrefill } from "../components/UnknownReportCodes";
 
 const DIVISION_LABEL = {
   tikkon: "חטיבה עליונה",
@@ -1742,6 +1743,9 @@ function ChecksTab({ accounts, schoolId, schoolName, schoolStage, logs, logsErro
   const [deletingId, setDeletingId] = useState(null);
   const [loadingLogId, setLoadingLogId] = useState(null);
   const [stageMismatch, setStageMismatch]       = useState(null); // { runId, result, detectedDivision, savedLogId }
+  // A just-finished check with report codes the system doesn't know: told once, right when it
+  // ends (never when reopening it from history — the check's סקירה tab keeps the record).
+  const [unknownCodesPopup, setUnknownCodesPopup] = useState(null); // { codes, contactPrefill }
   const [symbolMismatch, setSymbolMismatch] = useState(false);
   const [yearMismatch, setYearMismatch] = useState(null); // { detectedYear, expectedYear, files, selectedAccountId }
   const [selectedHistBudget, setSelectedHistBudget] = useState(null);
@@ -1945,6 +1949,15 @@ function ChecksTab({ accounts, schoolId, schoolName, schoolStage, logs, logsErro
     return data;
   }
 
+  function announceUnknownCodes(r) {
+    const codes = unknownCodesOf(r);
+    if (!codes.length) return;
+    setUnknownCodesPopup({
+      codes,
+      contactPrefill: unknownCodesContactPrefill({ codes, schoolName, academicYear, result: r, checkedAt: new Date() }),
+    });
+  }
+
   async function startCheck(files, selectedAccountId, yearOverride, acknowledgedRoles) {
     const now = new Date().toISOString();
     setPendingRun({ date: now, status: "loading", runId: null, result: null, error: "" });
@@ -1969,8 +1982,11 @@ function ChecksTab({ accounts, schoolId, schoolName, schoolStage, logs, logsErro
               onReloadLogs(yearOverride);
               const queue = await classifyQueueForSplitRun(r);
               if (queue.length > 0) setClassifyQueue(queue);
+              // After the queue is known, so the popup doesn't flash before ClassifyModal.
+              announceUnknownCodes(r);
               return;
             }
+            announceUnknownCodes(r);
             // Stage mismatch only relevant for tikkon/beinayim — yesodi codes overlap with beinayim range
             if (!hasAccountTabs && (schoolStage === "tikkon" || schoolStage === "beinayim")) {
               const detected = r.summary?.division;
@@ -2044,6 +2060,7 @@ function ChecksTab({ accounts, schoolId, schoolName, schoolStage, logs, logsErro
       setPendingRun(prev => ({ ...prev, runId }));
       watchRun(runId, (r, runId) => {
           if (r.status === "done") {
+            announceUnknownCodes(r);
             // For update runs: clear immediately so the existing (updated) row takes over
             setPendingRun(prev => prev?.updateLogId ? null : { ...prev, status: "done", result: r });
             onReloadLogs();
@@ -2830,6 +2847,14 @@ function ChecksTab({ accounts, schoolId, schoolName, schoolStage, logs, logsErro
           onCancel={() => setRenameTarget(null)}
           saving={savingRename}
           error={renameError}
+        />
+      )}
+
+      {unknownCodesPopup && !stageMismatch && classifyQueue.length === 0 && (
+        <UnknownReportCodeModal
+          codes={unknownCodesPopup.codes}
+          contactPrefill={unknownCodesPopup.contactPrefill}
+          onClose={() => setUnknownCodesPopup(null)}
         />
       )}
 

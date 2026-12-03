@@ -161,6 +161,17 @@ def build_school_info_story(tikhnun: dict, stage_override: str | None = None) ->
             _make_summary_table(pairs), Spacer(1, 0.5*cm)]
 
 
+def unknown_codes_note(codes: list) -> str:
+    """The check's note about report codes the system doesn't know (summary.unknown_report_codes)
+    — the same wording as the screen (frontend/src/components/UnknownReportCodes.jsx)."""
+    listed = ", ".join(str(c.get("code")) for c in codes)
+    if len(codes) == 1:
+        return (f"בבדיקה נמצא קוד דיווח {listed} אשר אינו מוכר למערכת. "
+                "תוצאות השוואת גפן–כספים אינן כוללות אסמכתאות עם קוד דיווח זה.")
+    return (f"בבדיקה נמצאו קודי דיווח {listed} אשר אינם מוכרים למערכת. "
+            "תוצאות השוואת גפן–כספים אינן כוללות אסמכתאות עם קודי דיווח אלה.")
+
+
 def build_hashva_section_story(run_data: dict, section: str) -> list:
     """Flowables for a single hashva-type section (hashva / rejected / nopdf)."""
     from reportlab.lib.styles import ParagraphStyle
@@ -186,6 +197,12 @@ def build_hashva_section_story(run_data: dict, section: str) -> list:
     division_lbl  = _DIVISION_LABELS.get(division, division)
     no_check_msg  = "לא בוצעה בדיקה — לא הועלה קובץ מתוכנת הכספים"
     budget_suffix = f" — {run_data['selected_budget_name']}" if run_data.get("selected_budget_name") else ""
+    # Budget combos that could not be checked — the screen shows their text, never "no gaps".
+    not_checked   = run_data.get("hashva_not_checked") or {}
+    nc_texts      = not_checked.get("texts") or []
+    nc_all        = bool(nc_texts) and not_checked.get("all", False)
+    unknown_codes = summary.get("unknown_report_codes") or []
+    unknown_fin   = summary.get("finance_rows_unknown_code") or 0
 
     story = []
 
@@ -207,10 +224,14 @@ def build_hashva_section_story(run_data: dict, section: str) -> list:
             Spacer(1, 0.4*cm),
             Paragraph(_rtl("השוואה גפן - תוכנת הכספים" if gefen_only else f"השוואה גפן - {finance_sw}"), sec),
             Spacer(1, 0.2*cm),
-            Paragraph(_rtl((f"קיים ב{finance_sw}, לא משויך בגפן" if not gefen_only else "קיים בתוכנת הכספים, לא משויך בגפן") + budget_suffix), h2),
         ]
+        if unknown_codes and not gefen_only:
+            story += [Paragraph(_rtl(unknown_codes_note(unknown_codes)), nc), Spacer(1, 0.2*cm)]
+        story.append(Paragraph(_rtl((f"קיים ב{finance_sw}, לא משויך בגפן" if not gefen_only else "קיים בתוכנת הכספים, לא משויך בגפן") + budget_suffix), h2))
         if gefen_only:
             story.append(Paragraph(_rtl(no_check_msg), nc))
+        elif nc_all:
+            story += [Paragraph(_rtl(t), nc) for t in nc_texts]
         elif rows_finance:
             story.append(_make_result_table(rows_finance, header_color="#0c237d"))
         else:
@@ -220,10 +241,14 @@ def build_hashva_section_story(run_data: dict, section: str) -> list:
                   Paragraph(_rtl((f"משויך בגפן, לא קיים ב{finance_sw}" if not gefen_only else "משויך בגפן, לא קיים בתוכנת הכספים") + budget_suffix), h2)]
         if gefen_only:
             story.append(Paragraph(_rtl(no_check_msg), nc))
+        elif nc_all:
+            story += [Paragraph(_rtl(t), nc) for t in nc_texts]
         elif rows_gefen:
             story.append(_make_result_table(rows_gefen, header_color="#0c237d"))
         else:
             story.append(Paragraph(_rtl("✓ לא נמצאו ליקויים"), ok))
+        if nc_texts and not nc_all:
+            story += [Spacer(1, 0.2*cm)] + [Paragraph(_rtl(t), nc) for t in nc_texts]
 
         gefen_files  = summary.get("gefen_files", [])
         rows_total   = summary.get("finance_rows_total", 0)
@@ -251,13 +276,19 @@ def build_hashva_section_story(run_data: dict, section: str) -> list:
             if cancelled is not None:
                 finance_pairs.append(("אסמכתאות מבוטלות:", str(cancelled)))
             finance_pairs.append(('סה"כ ייחודיות:', str(rows_checked)))
-            if rows_total != rows_checked:
-                finance_pairs.append(("הערה:", f"מתוך {rows_total} שורות, {rows_checked} שייכות לשלב שנבדק"))
+            # Rows of an unknown report code are left out of the comparison — not a stage
+            # filter, so they never make the file look like it covers another stage.
+            known_total = rows_total - unknown_fin
+            if known_total != rows_checked:
+                finance_pairs.append(("הערה:", f"מתוך {known_total} שורות, {rows_checked} שייכות לשלב שנבדק"))
+            if unknown_fin:
+                codes_txt = ", ".join(str(c.get("code")) for c in unknown_codes)
+                finance_pairs.append(("קוד לא מוכר:", f"{unknown_fin} אסמכתאות עם קוד דיווח לא מוכר ({codes_txt}) לא נכללו בהשוואה"))
             story += [Spacer(1, 0.3*cm), Paragraph(_rtl("קבצים מתוכנת הכספים"), h3),
                       _make_summary_table(finance_pairs)]
 
             gefen_label = _STAGE_LABELS.get(division, division)
-            filtered    = rows_total != rows_checked
+            filtered    = rows_total - unknown_fin != rows_checked
             n_files     = len(gefen_files)
             gefen_word  = "הועלו" if n_files > 1 else "הועלה"
             both_label  = _STAGE_LABELS.get("both", "")

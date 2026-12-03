@@ -1,6 +1,6 @@
 """When the day-before reminder / file request goes out (2026-12-02, school 414839).
 
-The reminders run every hour; Israel time decides: Sun-Thu 08:00-20:00 only. "Already sent"
+The reminders run every hour; Israel time decides: Sun-Thu 08:00-16:00 only. "Already sent"
 is per meeting AND date, so a meeting moved after its reminder is reminded again for its new
 date; a meeting of today gets one only when it starts at least 3 hours later; overlapping
 runs never send twice (meeting_reminder_claims). Fully offline (FakeDb, fake Resend).
@@ -82,12 +82,17 @@ def test_main_send_at_eight_reaches_tomorrows_meeting_and_logs_its_date(run):
 
 @pytest.mark.parametrize("now", [
     datetime(2026, 12, 2, 7, 59),   # before the main send
-    datetime(2026, 12, 2, 21, 0),   # after the last hourly run — never at night
+    datetime(2026, 12, 2, 17, 0),   # after the last hourly run (16:00) — never later
     datetime(2026, 12, 4, 10, 0),   # Friday
 ])
 def test_nothing_is_sent_outside_the_window(run, now):
     result, sent, _db = run([_meeting(TOMORROW)], now=now)
     assert result.get("outside_hours") is True and sent == []
+
+
+def test_the_16_00_run_still_sends(run):
+    result, sent, _db = run([_meeting(TOMORROW)], now=datetime(2026, 12, 2, 16, 0))
+    assert result.get("outside_hours") is not True and len(sent) == 2
 
 
 def test_a_later_hourly_run_sends_only_what_is_new(run):

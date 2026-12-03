@@ -17,6 +17,7 @@ const TYPE_ICONS = {
   advisor_pending_daily:    "👤",
   round_capacity_alert:     "⏳",
   round_meeting_reassigned: "🔁",
+  unknown_report_code:      "🔢",
 };
 
 function Toast({ notif, onDismiss }) {

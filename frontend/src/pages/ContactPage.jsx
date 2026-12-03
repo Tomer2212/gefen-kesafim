@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import axios from "axios";
 import Sidebar from "../components/Sidebar";
 
@@ -68,10 +68,14 @@ const inputStyle = {
 
 export default function ContactPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const fileInputRef = useRef(null);
 
-  const [subject,     setSubject]     = useState("");
-  const [description, setDescription] = useState("");
+  // Another screen may open this page with the request already written (e.g. the
+  // unknown-report-code popup of a check) — the user can still edit it before sending.
+  const prefill = location.state?.contactPrefill;
+  const [subject,     setSubject]     = useState(prefill?.subject ?? "");
+  const [description, setDescription] = useState(prefill?.description ?? "");
   const [userEmail,   setUserEmail]   = useState("");
   const [userPhone,   setUserPhone]   = useState("");
   const [files,       setFiles]       = useState([]);

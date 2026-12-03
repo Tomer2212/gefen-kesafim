@@ -11,6 +11,7 @@ from logic.pdf_exporter import (
     _ensure_fonts,
     build_hashva_section_story,
     build_school_info_story,
+    unknown_codes_note,
 )
 from logic.tikhnun_exporter import (
     _write_kvua,
@@ -68,6 +69,35 @@ def export_combined_pdf(run_data: dict, sections: list, multiplier: str = "03") 
     return buf.getvalue()
 
 
+def add_hashva_result_sheets(wb, run_data: dict, finance_sw: str, budget_suffix: str) -> None:
+    """The two השוואה sheets — as the screen shows them: a budget that could not be checked
+    gets its text instead of "✓ אין פערים", and the check's notes (unknown report codes, a
+    stage that could not be checked) go on a "הערות לבדיקה" sheet. Shared with
+    analyze_router's single-section download."""
+    from logic.excel_exporter import _add_result_sheet, red_fill, header_font
+    import pandas as pd
+    not_checked = run_data.get("hashva_not_checked") or {}
+    nc_texts = not_checked.get("texts") or []
+    titles = (f"קיים ב{finance_sw} לא בגפן{budget_suffix}"[:31], f"משויך בגפן לא ב{finance_sw}{budget_suffix}"[:31])
+    if nc_texts and not_checked.get("all"):
+        for title in titles:
+            ws = wb.create_sheet(title=title)
+            ws.sheet_view.rightToLeft = True
+            for ri, text in enumerate(nc_texts, 1):
+                ws.cell(row=ri, column=1, value=text).font = header_font
+    else:
+        _add_result_sheet(wb, titles[0], pd.DataFrame(run_data.get("rows_finance_not_gefen") or []), red_fill)
+        _add_result_sheet(wb, titles[1], pd.DataFrame(run_data.get("rows_gefen_not_finance") or []), red_fill)
+    unknown_codes = (run_data.get("summary") or {}).get("unknown_report_codes") or []
+    notes = ([unknown_codes_note(unknown_codes)] if unknown_codes else []) + (nc_texts if not not_checked.get("all") else [])
+    if notes:
+        ws = wb.create_sheet(title="הערות לבדיקה")
+        ws.sheet_view.rightToLeft = True
+        ws.column_dimensions["A"].width = 110
+        for ri, text in enumerate(notes, 1):
+            ws.cell(row=ri, column=1, value=text).font = header_font
+
+
 def export_combined_excel(run_data: dict, sections: list, multiplier: str = "03") -> bytes:
     tikhnun = (run_data or {}).get("tikhnun")
     has_tikhnun = bool(tikhnun and not tikhnun.get("error"))
@@ -95,14 +125,7 @@ def export_combined_excel(run_data: dict, sections: list, multiplier: str = "03"
         budget_suffix = f"-{selected_budget}" if selected_budget else ""
         # Excel sheet titles are hard-capped at 31 chars — truncate explicitly.
         if "hashva" in hashva_sections:
-            _add_result_sheet(
-                wb, f"קיים ב{finance_sw} לא בגפן{budget_suffix}"[:31],
-                pd.DataFrame(run_data.get("rows_finance_not_gefen") or []), red_fill,
-            )
-            _add_result_sheet(
-                wb, f"משויך בגפן לא ב{finance_sw}{budget_suffix}"[:31],
-                pd.DataFrame(run_data.get("rows_gefen_not_finance") or []), red_fill,
-            )
+            add_hashva_result_sheets(wb, run_data, finance_sw, budget_suffix)
         if "rejected" in hashva_sections:
             _add_result_sheet(
                 wb, "אסמכתאות שנדחו",

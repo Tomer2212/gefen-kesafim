@@ -54,6 +54,48 @@ def _col(ws, idx, width):
     ws.column_dimensions[get_column_letter(idx)].width = width
 
 
+def _yozma_pct(multiplier_or_key: str) -> int:
+    return 40 if str(multiplier_or_key).endswith("04") else 30
+
+
+def _yozma_title(base: str, multiplier_or_key: str) -> str:
+    # The screen's heading says which ceiling the numbers use ("לפי 40% מכלל התקציב").
+    return f"{base} - לפי {_yozma_pct(multiplier_or_key)}% מכלל התקציב"
+
+
+def _unknown_codes_lines(tikhnun: dict) -> list[str]:
+    codes = tikhnun.get("unknown_report_codes") or []
+    if not codes:
+        return []
+    from logic.pdf_exporter import unknown_codes_note
+    return [unknown_codes_note(codes)]
+
+
+def _is_placeholder_supplier(s: dict) -> bool:
+    # A planned response with nothing reported yields one supplier with no name, number or
+    # amount — nothing to list under the initiative.
+    return not str(s.get("supplier_name") or "").strip() and not str(s.get("supplier_number") or "").strip() \
+        and not (s.get("total_amount") or 0)
+
+
+def _wrap_lines(text: str, max_width: float, font_name: str, font_size: float) -> list[str]:
+    """Logical-order word wrap, so each line can be bidi-reordered on its own (wrapping an
+    already-reordered Hebrew string would put its lines in the wrong order)."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    lines: list[str] = []
+    current = ""
+    for word in str(text or "").split():
+        candidate = f"{current} {word}".strip()
+        if current and stringWidth(candidate, font_name, font_size) > max_width:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
 def _get_breakdown(tikhnun: dict, breakdown_key: str) -> list:
     """
     Return a breakdown list from the first budget that has it,
@@ -70,6 +112,7 @@ def _get_breakdown(tikhnun: dict, breakdown_key: str) -> list:
                      "name":   s.get("supplier_name", ""),
                      "total":  s.get("total_amount") or 0}
                     for s in (item.get("suppliers") or [])
+                    if not _is_placeholder_supplier(s)
                 ]
                 result.append({
                     "code":             item.get("code", ""),
@@ -154,6 +197,7 @@ def _write_sikar(ws, tikhnun: dict, stage_override: str | None = None):
         None,
         ("תקציב גפן", _fmt_num(ov.get("budget"))),
         ("סכום שתוכנן", _fmt_num(ov.get("planned"))),
+        ("אחוז תכנון", (ov.get("planned") or 0) / ov["budget"] if ov.get("budget") else None),
         ("תקציב קבוע שנותר לתכנון", _fmt_num(ov.get("fixed_gap_abs"))),
         ("תקציב גמיש שנותר לתכנון", _fmt_num(ov.get("flexible_remaining"))),
         None,
@@ -177,13 +221,19 @@ def _write_sikar(ws, tikhnun: dict, stage_override: str | None = None):
         vc.alignment = _ALIGN_R
         if label == "סמל מוסד":
             vc.number_format = "0"
-        elif label in ("אחוז דיווח (כללי)", "אחוז דיווח למודל תמרוץ"):
+        elif label in ("אחוז תכנון", "אחוז דיווח (כללי)", "אחוז דיווח למודל תמרוץ"):
             vc.number_format = _PCT2_FMT
         elif isinstance(val, (int, float)) and val > 100:
             vc.number_format = _MONEY_FMT
         if isinstance(val, (int, float)) and val < 0:
             vc.font = _RED_FONT
         ri += 1
+
+    for line in _unknown_codes_lines(tikhnun):
+        ri += 1
+        nc = ws.cell(row=ri, column=1, value=line)
+        nc.font = _NRM_BOLD
+        nc.alignment = _ALIGN_R
 
 
 def _write_kvua(ws, tikhnun: dict, stage_override: str | None = None):
@@ -225,7 +275,7 @@ def _write_kvua(ws, tikhnun: dict, stage_override: str | None = None):
         ci += 1
     ws.cell(total_ri, ci, 'סה"כ').font = _NRM_BOLD
     ws.cell(total_ri, ci).alignment = _ALIGN_R
-    ci += 2  # skip sal, go to kvua
+    ci += 3  # skip stage, sal, tatsub — the totals go under their own columns
     c = ws.cell(total_ri, ci, _fmt_num(sum(r.get("kvua", 0) for r in kvua_rows)))
     c.number_format = _MONEY_FMT; c.alignment = _ALIGN_R; c.font = _NRM_BOLD; ci += 1
     c = ws.cell(total_ri, ci, _fmt_num(sum(r.get("tikhnun", 0) for r in kvua_rows)))
@@ -279,7 +329,7 @@ def _write_yozma(ws, tikhnun: dict, yozma_key: str):
     ws.column_dimensions["E"].width = 18
     ws.column_dimensions["F"].width = 22
 
-    title = ws.cell(1, 1, "יוזמות וצרכים ייחודיים")
+    title = ws.cell(1, 1, _yozma_title("יוזמות וצרכים ייחודיים", yozma_key))
     title.font = Font(name="Arial", bold=True, size=12)
     title.alignment = _ALIGN_R
 
@@ -301,7 +351,13 @@ def _write_yozma(ws, tikhnun: dict, yozma_key: str):
     if hefresh_val < 0:
         c.font = _RED_FONT
 
-    for ci, h in enumerate(["סעיף", "תקרה", "בתכנון", "משויך", "טרם שויך", "הפרש שניתן לתכנון"], 1):
+    # Row 6 (was blank): the screen's "תקציב גמיש פנוי" line.
+    ws.cell(6, 1, "תקציב גמיש פנוי").font = _NRM_BOLD
+    ws.cell(6, 1).alignment = _ALIGN_R
+    c = ws.cell(6, 2, _fmt_num((tikhnun.get("overview") or {}).get("flexible_remaining")))
+    c.number_format = _MONEY_FMT; c.alignment = _ALIGN_R
+
+    for ci, h in enumerate(["סעיף", "תקרה", "בתכנון", "משויך", "טרם שויך", "סכום זמין לתכנון בשקלול תקציב גמיש פנוי"], 1):
         _hdr(ws, 7, ci, h)
 
     detail = yozma.get("detail", [])
@@ -466,8 +522,9 @@ def build_tikhnun_section_story(tikhnun: dict, section: str, multiplier: str = "
         data += [
             [rtl("תקציב גפן"), fmt_money(ov.get("budget"))],
             [rtl("סכום שתוכנן"), fmt_money(ov.get("planned"))],
-            [rtl("תקציב קבוע שנותר"), fmt_money(ov.get("fixed_gap_abs"))],
-            [rtl("תקציב גמיש שנותר"), fmt_money(ov.get("flexible_remaining"))],
+            [rtl("אחוז תכנון"), fmt_pct((ov.get("planned") or 0) / ov["budget"] if ov.get("budget") else None)],
+            [rtl("תקציב קבוע שנותר לתכנון"), fmt_money(ov.get("fixed_gap_abs"))],
+            [rtl("תקציב גמיש שנותר לתכנון"), fmt_money(ov.get("flexible_remaining"))],
             [rtl("סכום חייב בדיווח"), fmt_money(ov.get("sum_chayav"))],
             [rtl("סכום שדווח"), fmt_money(ov.get("sum_divuach"))],
             [rtl("אחוז דיווח (כללי)"), fmt_pct(ov.get("pct_divuach"))],
@@ -478,6 +535,10 @@ def build_tikhnun_section_story(tikhnun: dict, section: str, multiplier: str = "
         tbl = Table(data, colWidths=[7*cm, 9*cm])
         tbl.setStyle(_tbl_style(2, len(data)))
         story.append(tbl)
+        for line in _unknown_codes_lines(tikhnun):
+            story.append(Spacer(1, 0.3*cm))
+            story.append(Paragraph(rtl(line), ParagraphStyle("tkh_unknown", fontName=font_bold, fontSize=9,
+                                                             alignment=2, textColor=colors.HexColor("#b45309"))))
 
     elif section == "kvua":
         story.append(Paragraph(rtl("מימוש תקציב קבוע - גפן"), style_title))
@@ -518,8 +579,12 @@ def build_tikhnun_section_story(tikhnun: dict, section: str, multiplier: str = "
             headers = ["קוד", "שם מענה", "מס' מענה", "תכנון", "דיווח", "הפרש", "אחוז"]
             col_widths = [1.5*cm, 6*cm, 2*cm, 2.2*cm, 2.2*cm, 2.2*cm, 1.8*cm]
             data = [[rtl(h) for h in headers]]
+            # A long plan name used to run over the next columns — wrap it inside its own cell
+            # (6 pt padding on each side, the table's font size).
+            name_width = col_widths[1] - 12
             for row in partial_rows:
-                data.append([rtl(row.get("rcode", "")), rtl(row.get("name", "")),
+                name_lines = _wrap_lines(row.get("name", ""), name_width, font_name, 8)
+                data.append([rtl(row.get("rcode", "")), "\n".join(rtl(line) for line in name_lines),
                               rtl(row.get("mispnum", "")), fmt_money(row.get("tikhnun")),
                               fmt_money(row.get("divuach")), fmt_money(row.get("hefresh")),
                               fmt_pct(row.get("pct"))])
@@ -531,7 +596,7 @@ def build_tikhnun_section_story(tikhnun: dict, section: str, multiplier: str = "
             story.append(tbl)
 
     elif section == "yozma":
-        story.append(Paragraph(rtl("יוזמות וצרכים - פירוט"), style_title))
+        story.append(Paragraph(rtl(_yozma_title("יוזמות וצרכים - פירוט", multiplier)), style_title))
         story.append(Spacer(1, 0.4*cm))
         yozma_key = "yozma_04" if multiplier == "04" else "yozma_03"
         yozma = tikhnun.get(yozma_key, tikhnun.get("yozma_03", {}))
@@ -539,14 +604,17 @@ def build_tikhnun_section_story(tikhnun: dict, section: str, multiplier: str = "
             [rtl("תקציב מקסימלי"), fmt_money(yozma.get("max"))],
             [rtl("בתכנון"), fmt_money(yozma.get("betikhnun"))],
             [rtl("הפרש"), fmt_money(yozma.get("hefresh"))],
+            [rtl("תקציב גמיש פנוי"), fmt_money((tikhnun.get("overview") or {}).get("flexible_remaining"))],
         ]
         tbl = Table(_rev(summary_data), colWidths=[7*cm, 9*cm])
-        tbl.setStyle(_tbl_style(2, 3))
+        tbl.setStyle(_tbl_style(2, 4))
         story.append(tbl)
         story.append(Spacer(1, 0.4*cm))
-        headers = ["סעיף", "תקרה", "בתכנון", "משויך", "טרם שויך", "הפרש שניתן לתכנון"]
+        # The last header wraps like the partial table's names (it is long, as on the screen).
+        headers = ["סעיף", "תקרה", "בתכנון", "משויך", "טרם שויך", "סכום זמין לתכנון בשקלול תקציב גמיש פנוי"]
         col_widths = [4*cm, 2.8*cm, 2.8*cm, 2.8*cm, 2.8*cm, 3.6*cm]
-        data = [[rtl(h) for h in headers]]
+        data = [["\n".join(rtl(line) for line in _wrap_lines(h, w - 12, font_bold, 8))
+                 for h, w in zip(headers, col_widths)]]
         for item in yozma.get("detail", []):
             betikhnun_val = item.get("betikhnun") or 0
             meshuyakh_val = item.get("meshuyakh") or 0

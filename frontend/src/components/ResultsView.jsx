@@ -3,6 +3,7 @@ import axios from "axios";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { PartialRowUpdatesModal } from "./PartialRowUpdatesModal";
 import { PartialAmount, partialBalance } from "./PartialBalanceWarning";
+import { UnknownCodesNotice, unknownCodesOf } from "./UnknownReportCodes";
 
 // ---------------------------------------------------------------------------
 // Column definitions
@@ -19,6 +20,31 @@ function splitByDivision(rows) {
     else beinayim.push(r);  // BEINAYIM, SHARED, and unknown all go to beinayim
   }
   return { tikkon, beinayim };
+}
+
+// A planned response with nothing reported yields one supplier with no name, number or amount —
+// nothing to list (mirrors backend logic/tikhnun_exporter._is_placeholder_supplier).
+function isPlaceholderSupplier(sup) {
+  return !String(sup.supplier_name ?? "").trim() && !String(sup.supplier_number ?? "").trim() && !sup.total_amount;
+}
+
+// Finance rows with a report code the system doesn't know are left out of the comparison
+// (summary.finance_rows_unknown_code) — that is not a stage filter, so they never make the
+// file look like it covers "תיכון + יסודי/חטיבה".
+function financeStageFilter(summary) {
+  const unknown = summary?.finance_rows_unknown_code ?? 0;
+  const knownTotal = (summary?.finance_rows_total ?? 0) - unknown;
+  return { filtered: knownTotal !== summary?.finance_rows_checked, knownTotal, unknown };
+}
+
+function UnknownFinanceRowsLine({ summary, codes }) {
+  const unknown = summary?.finance_rows_unknown_code ?? 0;
+  if (!unknown) return null;
+  return (
+    <p className="text-xs" style={{ color: "#92400e" }}>
+      {`${unknown} ${unknown === 1 ? "אסמכתה" : "אסמכתאות"} עם קוד דיווח לא מוכר (${codes.map(c => c.code).join(", ")}) לא ${unknown === 1 ? "נכללה" : "נכללו"} בהשוואה.`}
+    </p>
+  );
 }
 
 // Mirrors backend/zihuy_core.py normalize_budget_name() — used only as a fallback
@@ -481,7 +507,8 @@ function Spinner({ dark }) {
   );
 }
 
-function TabDownloadBar({ activeTab, runId, hasTikhnun, tikhnunOnly, yozmaMultiplier, availableTabs, onNewRun, activeBudgetName, division, showNewRunButton = true }) {
+function TabDownloadBar({ activeTab, runId, hasTikhnun, tikhnunOnly, yozmaMultiplier, yozmaUnresolved, onNeedYozmaAnswer, availableTabs, onNewRun, activeBudgetName, division, showNewRunButton = true }) {
+  const [yozmaBlocked, setYozmaBlocked] = useState(false);
   const [dlExcel, setDlExcel] = useState(false);
   const [dlPdf,   setDlPdf]   = useState(false);
   const [pdfErr,  setPdfErr]  = useState(false);
@@ -520,6 +547,13 @@ function TabDownloadBar({ activeTab, runId, hasTikhnun, tikhnunOnly, yozmaMultip
   }
 
   async function doDownload(type, sections) {
+    // יוזמות depends on the 30%/40% answer — never download it on a guessed percentage.
+    if (hasTikhnun && yozmaUnresolved && sections.includes("yozma")) {
+      setYozmaBlocked(true);
+      onNeedYozmaAnswer?.();
+      return;
+    }
+    setYozmaBlocked(false);
     const { excelUrl, pdfUrl, excelName, pdfName } = resolveUrls(sections);
     if (type === "excel") {
       setDlExcel(true);
@@ -575,6 +609,11 @@ function TabDownloadBar({ activeTab, runId, hasTikhnun, tikhnunOnly, yozmaMultip
           onConfirm={handleModalConfirm}
           onCancel={() => setModal(null)}
         />
+      )}
+      {yozmaBlocked && yozmaUnresolved && (
+        <p role="alert" className="text-sm text-center" style={{ color: "#92400e" }}>
+          כדי להוריד את "יוזמות וצרכים" יש לענות קודם אם המוסד עמד במודל התמרוץ (30% או 40%).
+        </p>
       )}
       <div className="flex justify-center gap-3 mt-2 anim-fade-up-4 flex-wrap items-center">
         <button onClick={handleExcelClick} disabled={dlExcel || dlPdf}
@@ -1267,7 +1306,7 @@ function YozmaSupplierBreakdown({ breakdown, title = "פירוט ספקים שד
             </div>
             <span className="text-sm tabular-nums text-white">{fmtNum(item.total_amount)} ₪</span>
           </div>
-          {item.suppliers.map(sup => {
+          {item.suppliers.filter(sup => !isPlaceholderSupplier(sup)).map(sup => {
             const supKey = `${item.plan_number}-${item.code}-${sup.supplier_number}`;
             const isOpen = openSuppliers.has(supKey);
             return (
@@ -1376,7 +1415,9 @@ function YozmaTab({ tikhnun, multiplier, autoSwitch, schoolId, academicYear, div
           if (!firstUnresolved) firstUnresolved = name;
         }
       }
-      setBudgetMultipliers(prev => ({ ...prev, ...mults }));
+      // Replace, never merge: another check's (division's) answers must not carry over, and no
+      // answer can be given meanwhile (the tab shows "בודק נתוני יעדים..." while resolving).
+      setBudgetMultipliers(mults);
       setBudgetTargetYears(targetYears);
       setPendingDialogBudget(firstUnresolved);
       setBudgetsResolving(false);
@@ -1474,7 +1515,8 @@ function YozmaTab({ tikhnun, multiplier, autoSwitch, schoolId, academicYear, div
   // whichever budget was selected.
   useEffect(() => {
     if (hasBudgetPills && effectiveBudget) {
-      onEffectiveMultiplierChange?.(budgetMultipliers[effectiveBudget] ?? "03");
+      // null = not answered yet: the download bar then asks before downloading יוזמות.
+      onEffectiveMultiplierChange?.(budgetMultipliers[effectiveBudget] ?? null);
     }
   }, [hasBudgetPills, effectiveBudget, budgetMultipliers, onEffectiveMultiplierChange]);
 
@@ -1766,12 +1808,15 @@ function HashvaTab({ result, activeBudgetName: propName, setActiveBudgetName: pr
     );
   }
 
-  const { division, finance_rows_total, finance_rows_checked, finance_file } = summary;
+  const { division, finance_rows_checked, finance_file } = summary;
   const softwareLabel = finance_file?.software ?? "תוכנת הכספים";
   const label    = resolveDivisionLabel(division, result.stage_override);
-  const filtered = finance_rows_total !== finance_rows_checked;
+  const { filtered, knownTotal } = financeStageFilter(summary);
+  const unknownCodes = unknownCodesOf(result);
 
-  // Build pill list: prefer tikhnun plan budgets, fall back to per_combo keys
+  // Build pill list: prefer tikhnun plan budgets, fall back to per_combo keys. A download
+  // with no budget picked uses the same first pill — mirrored by the backend's
+  // _default_hashva_budget (analyze_router.py); keep the two in sync.
   const tikhnunBudgets = (
     result.tikhnun?.budgets ||
     result.tikhnun_tikkon?.budgets ||
@@ -1790,7 +1835,9 @@ function HashvaTab({ result, activeBudgetName: propName, setActiveBudgetName: pr
     ? perCombos.filter(c => c.budget === effectiveBudget)
     : perCombos ?? null;
   const selectedCombo = selectedCombos?.[0] ?? null;
-  const isNotChecked = selectedCombo?.not_checked === true;
+  // A budget checked in two stages (one account covering both divisions) has a combo per
+  // stage — every one of them is shown, never only the first (the downloads include all).
+  const multiStage = (selectedCombos?.length ?? 0) > 1;
 
   const PILL_STYLE = (active) => ({
     fontWeight: active ? 700 : 500,
@@ -1822,26 +1869,30 @@ function HashvaTab({ result, activeBudgetName: propName, setActiveBudgetName: pr
             </button>
           ))}
         </div>
-        {isNotChecked ? (
-          <div className="anim-fade-up bg-yellow-50 border border-yellow-200 rounded-2xl p-4 text-sm text-yellow-800 text-right" dir="rtl">
-            {selectedCombo.not_checked_text || `לא ניתן היה לבצע השוואה עבור תקציב ${effectiveBudget} — לא נמצאו נתוני כספים תואמים`}
-          </div>
-        ) : selectedCombo ? (
-          <>
-            <ResultTable
-              title={`קיים ב${softwareLabel}, לא משויך בגפן — ${effectiveBudget}`}
-              rows={selectedCombo.in_finance_not_gefen}
-              columns={UNIFIED_COLS} index={1} showSum
-              headerGradient="linear-gradient(135deg, #0c237d 0%, #091a60 100%)"
-            />
-            <ResultTable
-              title={`משויך בגפן, לא קיים ב${softwareLabel} — ${effectiveBudget}`}
-              rows={selectedCombo.in_gefen_not_finance}
-              columns={UNIFIED_COLS} index={2} showSum
-              headerGradient="linear-gradient(135deg, #0c237d 0%, #091a60 100%)"
-            />
-          </>
-        ) : (
+        <UnknownCodesNotice codes={unknownCodes} />
+        {selectedCombo ? selectedCombos.map(combo => {
+          const label = multiStage && combo.stage ? `${effectiveBudget} (${combo.stage})` : effectiveBudget;
+          return combo.not_checked ? (
+            <div key={`${combo.budget}-${combo.stage}`} className="anim-fade-up bg-yellow-50 border border-yellow-200 rounded-2xl p-4 text-sm text-yellow-800 text-right" dir="rtl">
+              {combo.not_checked_text || `לא ניתן היה לבצע השוואה עבור תקציב ${label} — לא נמצאו נתוני כספים תואמים`}
+            </div>
+          ) : (
+            <Fragment key={`${combo.budget}-${combo.stage}`}>
+              <ResultTable
+                title={`קיים ב${softwareLabel}, לא משויך בגפן — ${label}`}
+                rows={combo.in_finance_not_gefen}
+                columns={UNIFIED_COLS} index={1} showSum
+                headerGradient="linear-gradient(135deg, #0c237d 0%, #091a60 100%)"
+              />
+              <ResultTable
+                title={`משויך בגפן, לא קיים ב${softwareLabel} — ${label}`}
+                rows={combo.in_gefen_not_finance}
+                columns={UNIFIED_COLS} index={2} showSum
+                headerGradient="linear-gradient(135deg, #0c237d 0%, #091a60 100%)"
+              />
+            </Fragment>
+          );
+        }) : (
           <div className="anim-fade-up bg-yellow-50 border border-yellow-200 rounded-2xl p-4 text-sm text-yellow-800 text-right" dir="rtl">
             {`לא ניתן היה לבצע השוואה עבור תקציב ${effectiveBudget} — לא נמצאו נתוני כספים תואמים`}
           </div>
@@ -1863,10 +1914,11 @@ function HashvaTab({ result, activeBudgetName: propName, setActiveBudgetName: pr
         </span>
         {filtered && (
           <span className="text-xs text-slate-400">
-            {finance_rows_checked} מתוך {finance_rows_total} שורות כספים נבדקו
+            {finance_rows_checked} מתוך {knownTotal} שורות כספים נבדקו
           </span>
         )}
       </div>
+      <UnknownCodesNotice codes={unknownCodes} />
       <ResultTable title={`קיים ב${softwareLabel}, לא משויך בגפן`}
         rows={financeRows} columns={UNIFIED_COLS} index={1} showSum
         headerGradient="linear-gradient(135deg, #0c237d 0%, #091a60 100%)" />
@@ -2193,6 +2245,55 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
 
   const singleDivisionType = schoolStage && schoolStage !== "sheshshnati" ? schoolStage : null;
 
+  // Whether the 30%/40% answer used by the downloads is known. A multi-budget YozmaTab
+  // resolves its own budgets (it is always mounted) and reports null while unanswered.
+  const [singleIncentiveResolved, setSingleIncentiveResolved] = useState(false);
+  const [dualIncentiveResolved, setDualIncentiveResolved] = useState({ tikkon: false, beinayim: false });
+  const hasYozmaPills = (t) => (t?.budgets || []).filter(b => b.yozma_03).length > 1;
+
+  // The downloads need the saved answer even when the יוזמות tab was never opened (a file
+  // downloaded from another tab used to fall back to 30%). Read silently — never prompts.
+  // SchoolPage swaps the open check (a six-year school's other division) without remounting
+  // this view, so another check's answer must never carry over: start every check from the
+  // defaults (on the first mount these are the defaults already).
+  useEffect(() => {
+    setYozmaMultiplier("03"); setYozmaAutoSwitch(false);
+    setYozmaMultiplierTikkon("03"); setYozmaAutoSwitchTikkon(false);
+    setYozmaMultiplierBeinayim("03"); setYozmaAutoSwitchBeinayim(false);
+    setYozmaDialogShown(false);
+    setSingleIncentiveResolved(false);
+    setDualIncentiveResolved({ tikkon: false, beinayim: false });
+    if (!hasTikhnun) return;
+    let cancelled = false;
+    (async () => {
+      if (!isDualTikhnun) {
+        if (hasYozmaPills(tikhnun)) return;
+        const res = await resolveIncentivePct(singleDivisionType, "גפן");
+        if (cancelled || !res.resolved) return;
+        const { mul, auto } = multiplierFromPct(res.pct, tikhnun);
+        setYozmaMultiplier(mul);
+        setYozmaAutoSwitch(auto);
+        setSingleIncentiveResolved(true);
+        return;
+      }
+      for (const [division, data, setMul, setAuto] of [
+        ["tikkon", tikhnunTikkon, setYozmaMultiplierTikkon, setYozmaAutoSwitchTikkon],
+        ["beinayim", tikhnunBeinayim, setYozmaMultiplierBeinayim, setYozmaAutoSwitchBeinayim],
+      ]) {
+        if (!data || hasYozmaPills(data)) continue;
+        const res = await resolveIncentivePct(division, "גפן");
+        if (cancelled) return;
+        if (!res.resolved) continue;
+        const { mul, auto } = multiplierFromPct(res.pct, data);
+        setMul(mul);
+        setAuto(auto);
+        setDualIncentiveResolved(prev => ({ ...prev, [division]: true }));
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runId]);
+
   const resolveYozmaEntry = async () => {
     if (!isDualTikhnun) {
       const res = await resolveIncentivePct(singleDivisionType, "גפן");
@@ -2200,6 +2301,7 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
         const { mul, auto } = multiplierFromPct(res.pct, tikhnun);
         setYozmaMultiplier(mul);
         setYozmaAutoSwitch(auto);
+        setSingleIncentiveResolved(true);
         setYozmaDialogShown(true);
         setActiveTab("yozma");
       } else {
@@ -2218,11 +2320,13 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
       const { mul, auto } = multiplierFromPct(resT.pct, tikhnunTikkon);
       setYozmaMultiplierTikkon(mul);
       setYozmaAutoSwitchTikkon(auto);
+      setDualIncentiveResolved(prev => ({ ...prev, tikkon: true }));
     }
     if (resB.resolved) {
       const { mul, auto } = multiplierFromPct(resB.pct, tikhnunBeinayim);
       setYozmaMultiplierBeinayim(mul);
       setYozmaAutoSwitchBeinayim(auto);
+      setDualIncentiveResolved(prev => ({ ...prev, beinayim: true }));
     }
     if (resT.resolved && resB.resolved) {
       setYozmaDialogShown(true);
@@ -2265,6 +2369,7 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
       const { mul, auto } = multiplierFromPct(met ? 40 : 30, tikhnunData);
       if (division === "tikkon") { setYozmaMultiplierTikkon(mul); setYozmaAutoSwitchTikkon(auto); }
       else { setYozmaMultiplierBeinayim(mul); setYozmaAutoSwitchBeinayim(auto); }
+      setDualIncentiveResolved(prev => ({ ...prev, [division]: true }));
       saveIncentiveAnswer(division, met);
       setYozmaDialogShown(true);
       setYozmaDualPending(null);
@@ -2275,6 +2380,7 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
     const { mul, auto } = multiplierFromPct(met ? 40 : 30, tikhnun);
     setYozmaMultiplier(mul);
     setYozmaAutoSwitch(auto);
+    setSingleIncentiveResolved(true);
     saveIncentiveAnswer(singleDivisionType, met);
     setYozmaDialogShown(true);
     setActiveTab("yozma");
@@ -2288,6 +2394,7 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
     setYozmaAutoSwitchTikkon(autoT);
     setYozmaMultiplierBeinayim(mulB);
     setYozmaAutoSwitchBeinayim(autoB);
+    setDualIncentiveResolved({ tikkon: true, beinayim: true });
     saveIncentiveAnswer("tikkon", tikkonAns === "yes");
     saveIncentiveAnswer("beinayim", beinayimAns === "yes");
     setYozmaDialogShown(true);
@@ -2298,18 +2405,26 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
   const handleToggleMultiplierSingle = (newMult) => {
     setYozmaMultiplier(newMult);
     setYozmaAutoSwitch(false);
+    setSingleIncentiveResolved(true);
     saveIncentiveAnswer(singleDivisionType, newMult === "04");
   };
   const handleToggleMultiplierTikkon = (newMult) => {
     setYozmaMultiplierTikkon(newMult);
     setYozmaAutoSwitchTikkon(false);
+    setDualIncentiveResolved(prev => ({ ...prev, tikkon: true }));
     saveIncentiveAnswer("tikkon", newMult === "04");
   };
   const handleToggleMultiplierBeinayim = (newMult) => {
     setYozmaMultiplierBeinayim(newMult);
     setYozmaAutoSwitchBeinayim(false);
+    setDualIncentiveResolved(prev => ({ ...prev, beinayim: true }));
     saveIncentiveAnswer("beinayim", newMult === "04");
   };
+
+  const yozmaUnresolved = hasYozmaPills(tikhnun) ? activeBudgetMultiplier == null : !singleIncentiveResolved;
+  const yozmaUnresolvedTikkon = hasYozmaPills(tikhnunTikkon) ? activeBudgetMultiplierTikkon == null : !dualIncentiveResolved.tikkon;
+  const yozmaUnresolvedBeinayim = hasYozmaPills(tikhnunBeinayim) ? activeBudgetMultiplierBeinayim == null : !dualIncentiveResolved.beinayim;
+  const askYozmaAnswer = () => handleTabClick("yozma");
 
   return (
     <div className="flex flex-col gap-5" dir="rtl">
@@ -2363,9 +2478,11 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
           const summary = result.summary;
           const showBedika = !tikhnunOnly && !result.gefen_only && summary;
           const { division, finance_rows_total, finance_rows_checked, finance_file } = summary ?? {};
-          const filtered = finance_rows_total !== finance_rows_checked;
+          const { filtered, knownTotal } = financeStageFilter(summary);
+          const unknownCodes = unknownCodesOf(result);
           return (
             <div className="flex flex-col gap-4">
+              <UnknownCodesNotice codes={unknownCodes} />
               {hasTikhnun && <SikarTab tikhnun={tikhnun} activeBudgetName={activeBudgetName} setActiveBudgetName={setActiveBudgetName} />}
               {showBedika && (
                 <>
@@ -2397,9 +2514,10 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
                       <div className="pt-3 border-t border-slate-100 flex flex-col gap-1">
                         {filtered && (
                           <p className="text-xs text-slate-500">
-                            {`מתוך ${finance_rows_total} שורות כספים, ${finance_rows_checked} שייכות לשלב שנבדק.`}
+                            {`מתוך ${knownTotal} שורות כספים, ${finance_rows_checked} שייכות לשלב שנבדק.`}
                           </p>
                         )}
+                        <UnknownFinanceRowsLine summary={summary} codes={unknownCodes} />
                         <p className="text-sm font-700 text-slate-700" style={{ fontWeight: 700 }}>
                           {`סה"כ ${finance_rows_checked} אסמכתאות ייחודיות`}
                         </p>
@@ -2432,10 +2550,12 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
           const summary = result.summary;
           const showBedika = !tikhnunOnly && !result.gefen_only && summary;
           const { division, finance_rows_total, finance_rows_checked, finance_file } = summary ?? {};
-          const filtered = finance_rows_total !== finance_rows_checked;
+          const { filtered, knownTotal } = financeStageFilter(summary);
+          const unknownCodes = unknownCodesOf(result);
           const hasBothTikhnun = !!(tikhnunTikkon && tikhnunBeinayim);
           return (
             <div className="flex flex-col gap-24">
+              <UnknownCodesNotice codes={unknownCodes} />
               {tikhnunTikkon && (
                 <DualTikhnunSection label={tikhnunTikkon.school_stage}>
                   <SikarTab tikhnun={tikhnunTikkon} activeBudgetName={activeBudgetNameTikkon} setActiveBudgetName={setActiveBudgetNameTikkon} />
@@ -2494,9 +2614,10 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
                       <div className="pt-3 border-t border-slate-100 flex flex-col gap-1">
                         {filtered && (
                           <p className="text-xs text-slate-500">
-                            {`מתוך ${finance_rows_total} שורות כספים, ${finance_rows_checked} שייכות לשלב שנבדק.`}
+                            {`מתוך ${knownTotal} שורות כספים, ${finance_rows_checked} שייכות לשלב שנבדק.`}
                           </p>
                         )}
+                        <UnknownFinanceRowsLine summary={summary} codes={unknownCodes} />
                         <p className="text-sm font-700 text-slate-700" style={{ fontWeight: 700 }}>
                           {`סה"כ ${finance_rows_checked} אסמכתאות ייחודיות`}
                         </p>
@@ -2601,6 +2722,8 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
                 hasTikhnun={!!tikhnunTikkon}
                 tikhnunOnly={tikhnunOnly}
                 yozmaMultiplier={activeBudgetMultiplierTikkon ?? yozmaMultiplierTikkon}
+                yozmaUnresolved={yozmaUnresolvedTikkon}
+                onNeedYozmaAnswer={askYozmaAnswer}
                 availableTabs={availableTabs}
                 onNewRun={onNewRun}
                 activeBudgetName={activeBudgetNameTikkon}
@@ -2616,6 +2739,8 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
                 hasTikhnun={!!tikhnunBeinayim}
                 tikhnunOnly={tikhnunOnly}
                 yozmaMultiplier={activeBudgetMultiplierBeinayim ?? yozmaMultiplierBeinayim}
+                yozmaUnresolved={yozmaUnresolvedBeinayim}
+                onNeedYozmaAnswer={askYozmaAnswer}
                 availableTabs={availableTabs}
                 onNewRun={onNewRun}
                 activeBudgetName={activeBudgetNameBeinayim}
@@ -2632,6 +2757,8 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
           hasTikhnun={hasTikhnun}
           tikhnunOnly={tikhnunOnly}
           yozmaMultiplier={activeBudgetMultiplier ?? yozmaMultiplier}
+          yozmaUnresolved={yozmaUnresolved}
+          onNeedYozmaAnswer={askYozmaAnswer}
           availableTabs={availableTabs}
           onNewRun={onNewRun}
           activeBudgetName={activeBudgetName}

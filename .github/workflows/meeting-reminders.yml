@@ -1,11 +1,11 @@
 name: Send Due Meeting Reminders
 
 on:
-  schedule:
-    # BACKUP only — the real trigger is pg_cron `meeting-send-due-reminders` (every hour).
-    # The endpoint decides by Israel time (Sun-Thu 08:00-20:00) and claims each meeting,
-    # so these runs (GitHub's schedule lags hours) only ever fill a gap, never resend.
-    - cron: '30 6,10,14 * * 0-4'
+  # ON HOLD since 2026-12-03: the only trigger is pg_cron `meeting-send-due-reminders` (every
+  # hour; the endpoint sends Sun-Thu 08:00-16:00 Israel time). GitHub's schedule lagged hours,
+  # so this backup was dropped (also disabled in GitHub). Manual runs still work.
+  # schedule:
+  #   - cron: '30 6,10,14 * * 0-4'
   workflow_dispatch: {}
 
 jobs:

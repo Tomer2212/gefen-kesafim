@@ -742,11 +742,15 @@ def _summarize_meeting_check(run: dict, sub_runs: list[dict]) -> dict:
             return {"outcome": "failure", "reason": _file_issues_reason(run)}
         return {"outcome": "failure", "reason": run.get("user_message") or run.get("error") or "שגיאה לא ידועה"}
     results = sub_runs if run.get("split_divisions") else [run]
+    # The advisor of a background check never sees the "unknown report code" popup — the
+    # notification itself has to say it.
+    unknown = _merge_unknown_codes([(r.get("summary") or {}).get("unknown_report_codes") for r in results])
+    extra = {"unknown_report_codes": unknown} if unknown else {}
     pending_rows = sum(_pending_row_count(r) for r in results if _any_tikhnun_pending(r))
     if any(_any_tikhnun_pending(r) for r in results):
-        return {"outcome": "needs_classification", "pending_rows": pending_rows}
+        return {"outcome": "needs_classification", "pending_rows": pending_rows, **extra}
     if results and all(r.get("saved_log_id") for r in results):
-        return {"outcome": "success"}
+        return {"outcome": "success", **extra}
     return {"outcome": "failure", "reason": "הבדיקה הסתיימה אך לא נשמרה עקב תקלה זמנית. יש להפעיל אותה שוב."}
 
 
@@ -782,6 +786,12 @@ def _notify_meeting_check(run_id: str, user_id: str, school_id: str, academic_ye
             deeplink += f"&resume_run={run_id}"
         else:
             title = f"הבדיקה עבור {school_label} נכשלה"
+        unknown = summary.get("unknown_report_codes") or []
+        if unknown:
+            codes = ", ".join(str(c.get("code")) for c in unknown)
+            title += (f" — שים לב: נמצא קוד דיווח לא מוכר ({codes}); אסמכתאות עם קוד זה לא נכללו בהשוואה"
+                      if len(unknown) == 1 else
+                      f" — שים לב: נמצאו קודי דיווח לא מוכרים ({codes}); אסמכתאות עם קודים אלה לא נכללו בהשוואה")
         data = {"title": title, "deeplink": deeplink, "school_name": school.get("name"), **summary}
         if skipped_files:
             data["skipped_files"] = skipped_files
@@ -1076,29 +1086,135 @@ def download_log_source_file(log_id: str, name: str, user: dict = Depends(get_cu
     )
 
 
+def _unknown_code_description(row) -> str:
+    for col in ("סוג מענה", "מהות ההוצאה", "סעיף", "תיאור", "תאור שורה בחשבונית", "description"):
+        value = row.get(col)
+        text = str(value).strip() if value is not None else ""
+        if text and text.lower() != "nan":
+            # "170 - ניהול ותפעול" / "(170)הו ניהול ותפעול" → "ניהול ותפעול"
+            return re.sub(r"^\s*\(?\d+\)?\s*(הו)?\s*-?\s*", "", text).strip()[:120]
+    return ""
+
+
+def _unknown_report_codes_info(df_gefen, df_finance_raw, academic_year: str | None) -> tuple[list, int]:
+    """Report codes no division list of the check's year knows — reconcile() leaves their
+    rows out of the comparison on both sides. Returns ([{code, description, gefen_rows,
+    finance_rows}], finance rows left out)."""
+    from logic.reconciler import _code_number, unknown_code_mask
+
+    found: dict = {}
+
+    def scan(df, side: str) -> int:
+        if df is None or df.empty or "report_code" not in df.columns:
+            return 0
+        mask = unknown_code_mask(df, academic_year)
+        for _, row in df[mask].iterrows():
+            code = _code_number(row.get("report_code"))
+            entry = found.setdefault(code, {"code": code, "description": "", "gefen_rows": 0, "finance_rows": 0})
+            entry[side] += 1
+            if not entry["description"]:
+                entry["description"] = _unknown_code_description(row)
+        return int(mask.sum())
+
+    scan(df_gefen, "gefen_rows")
+    finance_rows = scan(df_finance_raw, "finance_rows")
+    return sorted(found.values(), key=lambda e: e["code"]), finance_rows
+
+
+def _unknown_codes_fields(unknown_codes: list, finance_rows_unknown: int) -> dict:
+    """Summary fields for a check with unknown codes — none at all otherwise, so every other
+    check's summary stays exactly as it was."""
+    if not unknown_codes:
+        return {}
+    return {"unknown_report_codes": unknown_codes, "finance_rows_unknown_code": finance_rows_unknown}
+
+
+def _merge_unknown_codes(code_lists: list[list]) -> list:
+    merged: dict = {}
+    for codes in code_lists:
+        for c in codes or []:
+            entry = merged.setdefault(c["code"], {**c, "gefen_rows": 0, "finance_rows": 0})
+            entry["gefen_rows"] += c.get("gefen_rows", 0)
+            entry["finance_rows"] += c.get("finance_rows", 0)
+            entry["description"] = entry.get("description") or c.get("description", "")
+    return sorted(merged.values(), key=lambda e: e["code"])
+
+
+def _alert_unknown_codes_safely(run_id: str, codes: list, user_id: str, school_id: str | None,
+                                gefen_account_id: str | None, academic_year: str | None, summary: dict) -> None:
+    """Tells support about a check with unknown report codes. Never fails the check."""
+    if not codes:
+        return
+    try:
+        import unknown_report_codes
+        unknown_report_codes.alert(
+            run_id=run_id, codes=codes, user_id=user_id, school_id=school_id,
+            gefen_account_id=gefen_account_id, academic_year=academic_year, summary=summary,
+        )
+    except Exception as exc:
+        logger.warning("unknown report code alert failed for run %s (non-fatal): %s", run_id, exc)
+
+
+def _default_hashva_budget(run: dict) -> str | None:
+    """The budget the השוואה tab shows when none was picked — HashvaTab's own default
+    (ResultsView.jsx `pillBudgets`): the planning file's budgets (the first of tikhnun /
+    tikhnun_tikkon / tikhnun_beinayim that has a budgets list), else the per-budget results'
+    budgets; the first one. A download without a budget uses it, so the file never shows
+    other rows than the screen (a download used to fall back to the whole-file comparison)."""
+    for key in ("tikhnun", "tikhnun_tikkon", "tikhnun_beinayim"):
+        budgets = (run.get(key) or {}).get("budgets")
+        if budgets is not None:
+            if budgets:
+                return budgets[0].get("name")
+            break
+    for combo in (run.get("per_combo_results") or {}).values():
+        return combo.get("budget")
+    return None
+
+
+def _not_checked_text(budget_label: str) -> str:
+    return f"לא ניתן היה לבצע השוואה עבור תקציב {budget_label} — לא נמצאו נתוני כספים תואמים"
+
+
 def _scope_run_to_budget_combo(run: dict, budget_name: str | None, division_type: str | None = None) -> dict:
     """Narrows the hashva comparison data (rows_finance_not_gefen/rows_gefen_not_finance,
-    the ROOT-level fields covering ALL budgets combined) down to a single budget's combo,
-    for a budget-specific hashva download. No-op (returns run unchanged) when budget_name
-    is falsy, there's no per_combo_results at all, or the combo isn't found — so every
-    single-budget school's download is byte-for-byte identical to before this existed.
-    Reuses the existing _find_combo_for_budget (already used for live per-budget check
-    metrics). division_type disambiguates a six-year school's shared per_combo_results
-    (one dict covering both divisions' combos, told apart by stage) — None (the default,
-    used by every single-division caller) is safe there since a single-division school
-    never has more than one candidate combo per budget name, so the
-    ambiguity-resolution branch in _find_combo_for_budget is simply never reached."""
+    the ROOT-level fields covering ALL budgets combined) down to what the השוואה tab shows for
+    one budget. No-op (returns run unchanged) when budget_name is falsy or there's no
+    per_combo_results at all.
+
+    Without a division (every single-division download) it takes every combo of the budget,
+    like HashvaTab — one per stage when one account was checked in two stages. A combo that
+    could not be checked (no finance data for the budget) or a budget with no combo at all
+    yields no rows and `hashva_not_checked` = {"texts": [...], "all": bool}, which the
+    exporters print instead of "✓ אין פערים". With a division (a six-year school's per-division
+    download) the combo is picked by _find_combo_for_budget, as before."""
     per_combo_results = run.get("per_combo_results")
     if not budget_name or not per_combo_results:
         return run
-    combo = _find_combo_for_budget(per_combo_results, budget_name, division_type)
-    if combo is None:
-        return run
+    if division_type is None:
+        combos = [c for c in per_combo_results.values() if c.get("budget") == budget_name]
+    else:
+        combo = _find_combo_for_budget(per_combo_results, budget_name, division_type)
+        if combo is None:
+            return run
+        combos = [combo]
 
+    multi_stage = len(combos) > 1
+    checked = [c for c in combos if not c.get("not_checked")]
     scoped = dict(run)
-    scoped["rows_finance_not_gefen"] = combo.get("in_finance_not_gefen", [])
-    scoped["rows_gefen_not_finance"] = combo.get("in_gefen_not_finance", [])
+    scoped["rows_finance_not_gefen"] = [r for c in checked for r in c.get("in_finance_not_gefen", [])]
+    scoped["rows_gefen_not_finance"] = [r for c in checked for r in c.get("in_gefen_not_finance", [])]
     scoped["selected_budget_name"] = budget_name
+    if combos:
+        texts = [
+            c.get("not_checked_text") or _not_checked_text(
+                f"{budget_name} ({c['stage']})" if multi_stage and c.get("stage") else budget_name)
+            for c in combos if c.get("not_checked")
+        ]
+    else:
+        texts = [_not_checked_text(budget_name)]
+    if texts:
+        scoped["hashva_not_checked"] = {"texts": texts, "all": not checked}
     return scoped
 
 
@@ -1109,23 +1225,15 @@ def _build_hashva_combo_excel(scoped_run: dict) -> bytes:
     export exactly."""
     from io import BytesIO
     from openpyxl import Workbook
-    from logic.excel_exporter import _add_result_sheet, red_fill
+    from logic.combined_exporter import add_hashva_result_sheets
 
     finance_sw = (scoped_run.get("summary") or {}).get("finance_file", {}).get("software") or "כספים"
     budget_name = scoped_run.get("selected_budget_name", "")
 
     wb = Workbook()
     wb.remove(wb.active)
-    # Excel sheet titles are hard-capped at 31 chars (openpyxl just warns and writes the
-    # full string anyway, which real Excel can then fail to open) — truncate explicitly.
-    _add_result_sheet(
-        wb, f"קיים ב{finance_sw} לא בגפן-{budget_name}"[:31],
-        pd.DataFrame(scoped_run.get("rows_finance_not_gefen") or []), red_fill,
-    )
-    _add_result_sheet(
-        wb, f"משויך בגפן לא ב{finance_sw}-{budget_name}"[:31],
-        pd.DataFrame(scoped_run.get("rows_gefen_not_finance") or []), red_fill,
-    )
+    # Sheet titles are truncated to Excel's 31-char cap inside the helper.
+    add_hashva_result_sheets(wb, scoped_run, finance_sw, f"-{budget_name}")
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -1137,6 +1245,7 @@ def download(run_id: str, budget: str | None = None, division: str | None = None
     if run.get("status") != "done":
         raise HTTPException(status_code=400, detail="File not ready")
 
+    budget = budget or _default_hashva_budget(run)
     if budget and run.get("per_combo_results"):
         scoped = _scope_run_to_budget_combo(run, budget, division)
         if scoped is not run:
@@ -1167,7 +1276,7 @@ def download_pdf(run_id: str, section: str = "hashva", budget: str | None = None
     run = _require_run_access(run_id, user)
     if run.get("status") != "done":
         raise HTTPException(status_code=400, detail="Run not complete")
-    run = _scope_run_to_budget_combo(run, budget, division)
+    run = _scope_run_to_budget_combo(run, budget or _default_hashva_budget(run), division)
     pdf_bytes = export_pdf(run, section=section)
     return Response(
         content=pdf_bytes,
@@ -1223,6 +1332,12 @@ def _scope_tikhnun_to_budget(tikhnun: dict, budget_name: str | None) -> dict:
     return scoped
 
 
+def _with_unknown_codes(tikhnun: dict | None, run: dict) -> dict | None:
+    """The סקירה section of a download repeats the check's note about unknown report codes."""
+    codes = (run.get("summary") or {}).get("unknown_report_codes")
+    return {**tikhnun, "unknown_report_codes": codes} if codes and tikhnun else tikhnun
+
+
 def _tikhnun_for_division(run: dict, division: str | None) -> dict | None:
     """Picks the right tikhnun dict for a download request. division is None for every
     existing (single-division) caller — unchanged: returns run["tikhnun"] exactly as
@@ -1252,7 +1367,7 @@ def download_tikhnun_excel(
     tikhnun = _tikhnun_for_division(run, division)
     if not tikhnun:
         raise HTTPException(status_code=400, detail="No tikhnun data for this run")
-    tikhnun = _scope_tikhnun_to_budget(tikhnun, budget)
+    tikhnun = _with_unknown_codes(_scope_tikhnun_to_budget(tikhnun, budget), run)
     # stage_override only disambiguates a single-division school's "חטיבת ביניים"/"יסודי"
     # ambiguity. A six-year division's own school_stage ("תיכון"/"חטיבת ביניים") is
     # already unambiguous — but _resolve_stage_label still treats a raw "חטיבת ביניים"
@@ -1286,7 +1401,7 @@ def download_tikhnun_pdf(
     tikhnun = _tikhnun_for_division(run, division)
     if not tikhnun:
         raise HTTPException(status_code=400, detail="No tikhnun data for this run")
-    tikhnun = _scope_tikhnun_to_budget(tikhnun, budget)
+    tikhnun = _with_unknown_codes(_scope_tikhnun_to_budget(tikhnun, budget), run)
     # See the matching comment in download_tikhnun_excel above.
     stage_override = run.get("stage_override") if division is None else tikhnun.get("school_stage")
     pdf_bytes = export_tikhnun_pdf(tikhnun, section, multiplier, stage_override)
@@ -1321,12 +1436,12 @@ def download_combined_pdf(
         # to make _resolve_stage_label a no-op instead of downgrading it to the
         # ambiguous "יסודי/חטיבת ביניים" placeholder.
         run["stage_override"] = (division_tikhnun or {}).get("school_stage")
-    if budget:
-        if "hashva" in section_list:
-            run = _scope_run_to_budget_combo(run, budget, division)
-        if run.get("tikhnun"):
-            run = dict(run)
-            run["tikhnun"] = _scope_tikhnun_to_budget(run["tikhnun"], budget)
+    if "hashva" in section_list:
+        run = _scope_run_to_budget_combo(run, budget or _default_hashva_budget(run), division)
+    if budget and run.get("tikhnun"):
+        run = dict(run)
+        run["tikhnun"] = _scope_tikhnun_to_budget(run["tikhnun"], budget)
+    run = {**run, "tikhnun": _with_unknown_codes(run.get("tikhnun"), run)}
     pdf_bytes = export_combined_pdf(run, section_list, multiplier)
     return Response(
         content=pdf_bytes,
@@ -1355,12 +1470,12 @@ def download_combined_excel(
         run["tikhnun"] = division_tikhnun
         # See the comment in download_combined_pdf above.
         run["stage_override"] = (division_tikhnun or {}).get("school_stage")
-    if budget:
-        if "hashva" in section_list:
-            run = _scope_run_to_budget_combo(run, budget, division)
-        if run.get("tikhnun"):
-            run = dict(run)
-            run["tikhnun"] = _scope_tikhnun_to_budget(run["tikhnun"], budget)
+    if "hashva" in section_list:
+        run = _scope_run_to_budget_combo(run, budget or _default_hashva_budget(run), division)
+    if budget and run.get("tikhnun"):
+        run = dict(run)
+        run["tikhnun"] = _scope_tikhnun_to_budget(run["tikhnun"], budget)
+    run = {**run, "tikhnun": _with_unknown_codes(run.get("tikhnun"), run)}
     xlsx_bytes = export_combined_excel(run, section_list, multiplier)
     return Response(
         content=xlsx_bytes,
@@ -3964,6 +4079,7 @@ def _build_division_run_data(
         }
 
     in_finance_not_gefen, in_gefen_not_finance, division, finance_rows_checked = reconcile(df_gefen, df_finance_raw, academic_year)
+    unknown_codes, finance_rows_unknown = _unknown_report_codes_info(df_gefen, df_finance_raw, academic_year)
 
     if finance_type == "kesafim2000":
         df_finance = df_finance_raw.rename(columns=_KESAFIM_RENAME)
@@ -4028,6 +4144,7 @@ def _build_division_run_data(
                 "rows_total": len(df_finance_raw),
                 "rows_checked": finance_rows_checked,
             },
+            **_unknown_codes_fields(unknown_codes, finance_rows_unknown),
         },
         "rows_finance_not_gefen": _build_display_records(in_finance_not_gefen, finance_col_map),
         "rows_gefen_not_finance": _build_display_records(in_gefen_not_finance, _GEFEN_COL_MAP),
@@ -4340,6 +4457,7 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
             update_targets = _split_update_targets(update_log_id, school_id, split_divisions, account_by_division)
 
             division_run_ids: dict[str, str] = {}
+            division_unknown_codes: list[tuple] = []  # (codes, account id, summary) per division
             for idx, division_type in enumerate(split_divisions):
                 storage_run_id = f"{run_id}-{division_type}"
                 # Each division's saved row must carry ONLY its own tikhnun_tikkon/tikhnun_beinayim
@@ -4380,17 +4498,23 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
                 run_data_div["status"] = "done"
                 _update_run(storage_run_id, run_data_div)
                 division_run_ids[division_type] = storage_run_id
+                division_unknown_codes.append((run_data_div["summary"].get("unknown_report_codes"), resolved_account_id, run_data_div["summary"]))
 
             # The frontend's upload-polling loop only ever polls the ORIGINAL run_id
             # (it has no reason to know about the two per-division sub-ids ahead of
             # time) — mark it done with pointers to both sub-runs so the frontend can
             # follow up (reload logs; fetch each sub-run's /analyze/result to check
             # for pending tikhnun identification) without any recomputation.
+            split_unknown_codes = _merge_unknown_codes([codes for codes, _, _ in division_unknown_codes])
             _update_run(run_id, {
                 "status": "done",
                 "split_divisions": True,
                 "division_run_ids": division_run_ids,
+                # Only for the "unknown report code" popup — each division's check keeps its own.
+                **({"unknown_report_codes": split_unknown_codes} if split_unknown_codes else {}),
             })
+            for codes, account_id, div_summary in division_unknown_codes:
+                _alert_unknown_codes_safely(run_id, codes, user_id, school_id, account_id, academic_year, div_summary)
             return
 
         # Gefen-only run (no finance) — skip reconciliation
@@ -4440,6 +4564,7 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
         # so that reconciler._filter_by_division can access "report_code"
         df_finance_raw, finance_label, finance_file_stats = _load_finance_raw(finance_paths, finance_type)
         in_finance_not_gefen, in_gefen_not_finance, division, finance_rows_checked = reconcile(df_gefen, df_finance_raw, academic_year)
+        unknown_codes, finance_rows_unknown = _unknown_report_codes_info(df_gefen, df_finance_raw, academic_year)
 
         # Rename report_code → קוד דיווח for all finance types after reconciliation.
         # Kesafim also renames its other English columns to Hebrew display names.
@@ -4509,6 +4634,7 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
                     "rows_total": len(df_finance_raw),
                     "rows_checked": finance_rows_checked,
                 },
+                **_unknown_codes_fields(unknown_codes, finance_rows_unknown),
             },
             "rows_finance_not_gefen": _build_display_records(in_finance_not_gefen, finance_col_map),
             "rows_gefen_not_finance": _build_display_records(in_gefen_not_finance, _GEFEN_COL_MAP),
@@ -4521,6 +4647,7 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
             _save_check_log(run_id, user_id, school_id, gefen_account_id, update_log_id, run_data=run_data, academic_year=academic_year)
         run_data["status"] = "done"
         _update_run(run_id, run_data)
+        _alert_unknown_codes_safely(run_id, unknown_codes, user_id, school_id, gefen_account_id, academic_year, run_data["summary"])
 
     except UnicodeDecodeError as exc:
         tb = traceback.format_exc()

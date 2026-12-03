@@ -4857,20 +4857,26 @@ def get_notifications(
     user: Annotated[dict, Depends(get_current_user)],
     limit: int = 25,
     offset: int = 0,
+    unread_only: bool = False,
 ):
     """Return a page of notifications for the current user from the unified notifications
     table, plus a total unread count and any pending goal-auto-update popups — both
     independent of the requested page so they stay correct regardless of how far the
-    caller has paginated."""
+    caller has paginated. `unread_only` narrows the page (not the count) to unread rows."""
     limit = max(1, min(limit, 100))
     offset = max(0, offset)
     for attempt in range(2):
         try:
             db = get_admin_client()
-            rows = (
+            page_q = (
                 db.table("notifications")
                 .select("*")
                 .eq("recipient_id", user["id"])
+            )
+            if unread_only:
+                page_q = page_q.is_("read_at", "null")
+            rows = (
+                page_q
                 .order("created_at", desc=True)
                 .range(offset, offset + limit)
                 .execute()
@@ -5866,7 +5872,7 @@ def _build_secretary_upload_email_html(recipient_name: str, when_bet: str, schoo
 # The reminders run every hour (pg_cron `meeting-send-due-reminders`); Israel time decides.
 # 08:00 is the main send; later hours only find meetings created/moved into the window since.
 REMINDER_FIRST_HOUR = 8
-REMINDER_LAST_HOUR = 20
+REMINDER_LAST_HOUR = 16
 REMINDER_SAME_DAY_MIN_LEAD_MINUTES = 180
 REMINDER_CLAIM_STALE_MINUTES = 10
 # A row from before meeting_reminders.meeting_date existed counts for a date only if it was
@@ -5880,7 +5886,7 @@ def _reminder_now() -> datetime:
 
 
 def _reminder_window_open(now_il: datetime) -> bool:
-    """Sun-Thu (Python weekday 6, 0-3), 08:00 through the 20:00 run."""
+    """Sun-Thu (Python weekday 6, 0-3), 08:00 through the 16:00 run."""
     return now_il.weekday() in (6, 0, 1, 2, 3) and REMINDER_FIRST_HOUR <= now_il.hour <= REMINDER_LAST_HOUR
 
 
@@ -5940,7 +5946,7 @@ def _claim_meeting_reminder(db, meeting_id: str, meeting_date: str) -> bool:
 @router.post("/meetings/send-due-reminders")
 def send_due_reminders(request: Request, school_id: str | None = None):
     """Cron-triggered every hour (pg_cron; GitHub Actions as a backup); sends only Sun-Thu
-    08:00-20:00 Israel time. Sends a reminder email to each participant of meetings scheduled
+    08:00-16:00 Israel time. Sends a reminder email to each participant of meetings scheduled
     for the 'due' date(s) per _due_meeting_dates(), plus today's meetings at least 3 hours
     ahead. Tracked per-recipient in meeting_reminders with the meeting's date, so a meeting is
     attempted once per date — a moved meeting is reminded again for its new date — and
