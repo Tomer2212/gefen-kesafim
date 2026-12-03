@@ -495,7 +495,7 @@ def get_freebusy(db, org_id: str, advisor_id: str, start_iso: str, end_iso: str)
         params = {
             "startDateTime": start_iso,
             "endDateTime": end_iso,
-            "$select": "id,subject,start,end,showAs",
+            "$select": "id,subject,start,end,showAs,sensitivity",
             "$orderby": "start/dateTime",
             "$top": 200,
         }
@@ -522,6 +522,8 @@ def get_freebusy(db, org_id: str, advisor_id: str, start_iso: str, end_iso: str)
                 "start": e["start"]["dateTime"],
                 "end": e["end"]["dateTime"],
                 "subject": e.get("subject") or "(ללא כותרת)",
+                # A private / confidential event: its title is never stored or shown by us.
+                "private": e.get("sensitivity") in ("private", "confidential"),
             }
             for e in events
             if e.get("showAs", "busy") not in ("free", "workingElsewhere")

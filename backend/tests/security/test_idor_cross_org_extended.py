@@ -2371,3 +2371,183 @@ def test_field_days_suggest_own_org_school_works(org_b_client):
         "meetings": {ORG_B_SCHOOL_ID: {"gefen": {"months": {"12": 1}, "physical": ["12"]}}},
     })
     assert resp.status_code == 200, resp.text
+
+
+# "היצע מול ביקוש" while preparing a round (/rounds/capacity-preview): schools and advisors of this org only.
+
+def test_capacity_preview_never_reads_another_orgs_school(org_b_client):
+    resp = org_b_client.post("/rounds/capacity-preview", json={
+        "school_ids": [ORG_A_SCHOOL_ID], "requirement": {"meeting_service_type": "gefen"},
+        "start_date": "2026-12-01", "end_date": "2026-12-31",
+        "advisor_exclusions": {ORG_A_MANAGER_ID: ["all"]},
+        "meetings": {ORG_A_SCHOOL_ID: {"gefen": {"months": {"12": 1}, "physical": []}}},
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["advisors"] == []
+
+
+def test_capacity_preview_own_org_school_works(org_b_client):
+    resp = org_b_client.post("/rounds/capacity-preview", json={
+        "school_ids": [ORG_B_SCHOOL_ID], "requirement": {"meeting_service_type": "gefen"},
+        "start_date": "2026-12-01", "end_date": "2026-12-31",
+        "meetings": {ORG_B_SCHOOL_ID: {"gefen": {"months": {"12": 1}, "physical": []}}},
+    })
+    assert resp.status_code == 200, resp.text
+    assert {m["month"] for m in resp.json()["months"]} == {"12"}
+
+
+# שעות עבודה (/org-settings/work-hours) and the round's blocked dates (/rounds/blocked-dates-preview).
+
+def test_work_hours_list_only_this_orgs_users_and_never_save_another_orgs_advisor(org_b_client, admin_db):
+    before = admin_db.table("organizations").select("work_hours").eq("id", ORG_B_ID).execute().data[0]["work_hours"]
+    try:
+        got = org_b_client.get("/org-settings/work-hours")
+        assert got.status_code == 200, got.text
+        assert ORG_A_MANAGER_ID not in {u["id"] for u in got.json()["users"]}
+        resp = org_b_client.put("/org-settings/work-hours", json={"work_hours": {
+            "days": {"0": ["08:00", "16:00"]},
+            "advisors": {ORG_A_MANAGER_ID: {"1": ["09:00", "12:00"]}, ORG_B_MANAGER_ID: {"2": ["09:00", "12:00"]}}}})
+        assert resp.status_code == 200, resp.text
+        assert set(resp.json()["work_hours"]["advisors"]) == {ORG_B_MANAGER_ID}
+        org_a = admin_db.table("organizations").select("work_hours").eq("id", ORG_A_ID).execute().data[0]["work_hours"]
+        assert not org_a or ORG_B_MANAGER_ID not in (org_a.get("advisors") or {})
+    finally:
+        admin_db.table("organizations").update({"work_hours": before}).eq("id", ORG_B_ID).execute()
+
+
+def test_blocked_dates_preview_never_counts_another_orgs_school(org_b_client):
+    resp = org_b_client.post("/rounds/blocked-dates-preview", json={
+        "start_date": "2026-12-01", "end_date": "2026-12-31", "school_ids": [ORG_A_SCHOOL_ID]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["schools"] == 0
+
+
+def test_blocked_dates_preview_own_org_school_works(org_b_client):
+    resp = org_b_client.post("/rounds/blocked-dates-preview", json={
+        "start_date": "2026-12-01", "end_date": "2026-12-31", "school_ids": [ORG_B_SCHOOL_ID]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["schools"] == 1
+
+
+def test_field_day_impact_never_reads_another_orgs_day(org_b_client, admin_db):
+    foreign = admin_db.table("advisor_field_days").insert({
+        "org_id": ORG_A_ID, "advisor_id": ORG_A_MANAGER_ID, "day": "2099-12-14"}).execute().data[0]
+    try:
+        assert org_b_client.get(f"/rounds/field-days/{foreign['id']}/impact").status_code == 404
+    finally:
+        admin_db.table("advisor_field_days").delete().eq("id", foreign["id"]).execute()
+
+
+def test_field_day_impact_own_org_day_works(org_b_client, admin_db):
+    own = admin_db.table("advisor_field_days").insert({
+        "org_id": ORG_B_ID, "advisor_id": ORG_B_MANAGER_ID, "day": "2099-12-15"}).execute().data[0]
+    try:
+        resp = org_b_client.get(f"/rounds/field-days/{own['id']}/impact")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["day"] == "2099-12-15"
+    finally:
+        admin_db.table("advisor_field_days").delete().eq("id", own["id"]).execute()
+
+
+# "שעות ליועצים" of a round (/rounds/{id}/capacity, /capacity/refresh — round_capacity_daily).
+
+def test_round_capacity_cross_org_rejected(org_a_client, org_b_round, admin_db):
+    rid = org_b_round["id"]
+    assert org_a_client.get(f"/rounds/{rid}/capacity").status_code == 404
+    assert org_a_client.post(f"/rounds/{rid}/capacity/refresh").status_code == 404
+    assert admin_db.table("meeting_rounds").select("capacity_checked_at").eq("id", rid).execute().data[0]["capacity_checked_at"] is None
+
+
+def test_round_capacity_own_org_works(org_b_client, org_b_round, admin_db):
+    rid = org_b_round["id"]
+    got = org_b_client.get(f"/rounds/{rid}/capacity")
+    assert got.status_code == 200 and got.json()["snapshot"] is None
+    assert org_b_client.post(f"/rounds/{rid}/capacity/refresh").status_code == 422  # a fixed-count round
+    admin_db.table("meeting_rounds").update({"plan_mode": "plan", "school_plan": {}}).eq("id", rid).execute()
+    resp = org_b_client.post(f"/rounds/{rid}/capacity/refresh")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["snapshot"]["advisors"] == [] and resp.json()["checked_at"]
+    # "למה?" keeps calendar details on the round — never sent by the round's own endpoints.
+    admin_db.table("meeting_rounds").update({"capacity_baseline": {"k": {"details": {"events": []}}}}).eq("id", rid).execute()
+    assert "capacity_baseline" not in org_b_client.get(f"/rounds/{rid}").json()["round"]
+
+
+# "לאפשר שליחה בכל זאת" for an advisor short of time (/rounds/{id}/capacity/override — 3ב-2א).
+_OVERRIDE_KEY = "00000000-0000-0000-0000-000000000001|12|remote"
+
+
+def test_round_capacity_override_cross_org_rejected(org_a_client, org_b_round, admin_db):
+    rid = org_b_round["id"]
+    resp = org_a_client.post(f"/rounds/{rid}/capacity/override", json={"key": _OVERRIDE_KEY, "allow": True})
+    assert resp.status_code == 404
+    assert not admin_db.table("meeting_rounds").select("capacity_overrides").eq("id", rid).execute().data[0]["capacity_overrides"]
+
+
+def test_round_capacity_override_own_org_works(org_b_client, org_b_round, admin_db):
+    rid = org_b_round["id"]
+    resp = org_b_client.post(f"/rounds/{rid}/capacity/override", json={"key": _OVERRIDE_KEY, "allow": True})
+    assert resp.status_code == 200, resp.text
+    assert _OVERRIDE_KEY in admin_db.table("meeting_rounds").select("capacity_overrides").eq("id", rid).execute().data[0]["capacity_overrides"]
+    assert org_b_client.get(f"/rounds/{rid}/capacity").json()["overrides"][_OVERRIDE_KEY]["by"]
+    resp = org_b_client.post(f"/rounds/{rid}/capacity/override", json={"key": _OVERRIDE_KEY, "allow": False})
+    assert resp.status_code == 200 and resp.json()["overrides"] == {}
+    assert org_b_client.post(f"/rounds/{rid}/capacity/override", json={"key": "bad", "allow": True}).status_code == 422
+
+
+# "מה אם" (/rounds/{id}/capacity/simulate — 3ב-3א): another org's round, school or advisor never.
+
+def test_round_capacity_simulate_cross_org_rejected(org_a_client, org_b_round, admin_db):
+    from tests.security.conftest import ORG_B_OWNER_ID
+    rid = org_b_round["id"]
+    admin_db.table("meeting_rounds").update({"plan_mode": "plan", "school_plan": {}}).eq("id", rid).execute()
+    resp = org_a_client.post(f"/rounds/{rid}/capacity/simulate", json={"advisor_id": ORG_B_OWNER_ID, "month": "12", "changes": []})
+    assert resp.status_code == 404
+
+
+def test_round_capacity_simulate_own_org_works_and_filters_strangers(org_b_client, org_b_round, admin_db):
+    from tests.security.conftest import ORG_A_MANAGER_ID, ORG_A_SCHOOL_ID, ORG_B_OWNER_ID, ORG_B_SCHOOL_ID
+    rid = org_b_round["id"]
+    admin_db.table("meeting_rounds").update({"plan_mode": "plan", "school_plan": {
+        ORG_B_SCHOOL_ID: {"gefen": {"months": {"12": 1}}}}}).eq("id", rid).execute()
+    before = admin_db.table("meeting_rounds").select("school_plan, capacity_snapshot").eq("id", rid).execute().data[0]
+    # Another org's advisor as the line's advisor → 404.
+    assert org_b_client.post(f"/rounds/{rid}/capacity/simulate",
+                             json={"advisor_id": ORG_A_MANAGER_ID, "month": "12", "changes": []}).status_code == 404
+    resp = org_b_client.post(f"/rounds/{rid}/capacity/simulate", json={"advisor_id": ORG_B_OWNER_ID, "month": "12", "changes": [
+        {"kind": "move_advisor", "school_id": ORG_A_SCHOOL_ID, "part": "gefen", "to_advisor_id": ORG_B_OWNER_ID},
+        {"kind": "move_advisor", "school_id": ORG_B_SCHOOL_ID, "part": "gefen", "to_advisor_id": ORG_A_MANAGER_ID},
+    ]})
+    assert resp.status_code == 200, resp.text
+    assert [r["reason"] for r in resp.json()["rejected"]] == ["school", "advisor"]
+    assert all(a["id"] != ORG_A_MANAGER_ID for a in resp.json()["options"]["advisors"])
+    after = admin_db.table("meeting_rounds").select("school_plan, capacity_snapshot").eq("id", rid).execute().data[0]
+    assert after == before  # nothing written
+
+
+# "להחיל" (/rounds/{id}/capacity/apply — 3ב-3ב): never another org's round / advisor / school.
+
+def test_round_capacity_apply_cross_org_rejected(org_a_client, org_b_round, admin_db):
+    from tests.security.conftest import ORG_B_OWNER_ID
+    rid = org_b_round["id"]
+    admin_db.table("meeting_rounds").update({"plan_mode": "plan", "school_plan": {}}).eq("id", rid).execute()
+    resp = org_a_client.post(f"/rounds/{rid}/capacity/apply",
+                             json={"advisor_id": ORG_B_OWNER_ID, "month": "12", "changes": [], "confirm": True})
+    assert resp.status_code == 404
+
+
+def test_round_capacity_apply_own_org_previews_and_refuses_strangers(org_b_client, org_b_round, admin_db):
+    from tests.security.conftest import ORG_A_MANAGER_ID, ORG_A_SCHOOL_ID, ORG_B_OWNER_ID, ORG_B_SCHOOL_ID
+    rid = org_b_round["id"]
+    plan = {ORG_B_SCHOOL_ID: {"gefen": {"months": {"12": 1}}}}
+    admin_db.table("meeting_rounds").update({"plan_mode": "plan", "school_plan": plan}).eq("id", rid).execute()
+    # A change naming another org's school or advisor is refused as a whole — nothing written.
+    resp = org_b_client.post(f"/rounds/{rid}/capacity/apply", json={"advisor_id": ORG_B_OWNER_ID, "month": "12", "confirm": True, "changes": [
+        {"kind": "move_advisor", "school_id": ORG_A_SCHOOL_ID, "part": "gefen", "to_advisor_id": ORG_B_OWNER_ID},
+        {"kind": "move_advisor", "school_id": ORG_B_SCHOOL_ID, "part": "gefen", "to_advisor_id": ORG_A_MANAGER_ID}]})
+    assert resp.status_code == 422 and resp.json()["detail"]["code"] == "rejected_changes"
+    # The preview (confirm=False) of a valid change writes nothing.
+    resp = org_b_client.post(f"/rounds/{rid}/capacity/apply", json={"advisor_id": ORG_B_OWNER_ID, "month": "12", "changes": [
+        {"kind": "length", "school_id": ORG_B_SCHOOL_ID, "part": "gefen", "minutes": 45}]})
+    assert resp.status_code == 200, resp.text
+    assert "preview" in resp.json()
+    assert admin_db.table("meeting_rounds").select("school_plan").eq("id", rid).execute().data[0]["school_plan"] == plan

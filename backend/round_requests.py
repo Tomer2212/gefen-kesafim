@@ -167,11 +167,11 @@ def stale_requests(before: dict, after: dict, data: dict) -> list[dict]:
                 # on: the link offers the old ones, so it goes (a new request offers the new ones).
                 parts = task_logic.meeting_parts(r.get("service_type"))
                 days_after = meeting_rounds.assigned_field_days(after, sid, parts, r["round_month"])
+                hours_after = meeting_rounds.assigned_field_day_hours(after, sid, parts, r["round_month"])
                 if days_after is not None and (
                     days_after != meeting_rounds.assigned_field_days(before, sid, parts, r["round_month"])
-                    or meeting_rounds.assigned_field_day_hours(after, sid, parts, r["round_month"])
-                    != meeting_rounds.assigned_field_day_hours(before, sid, parts, r["round_month"])
-                ):
+                    or hours_after != meeting_rounds.assigned_field_day_hours(before, sid, parts, r["round_month"])
+                ) and not _offers_exactly(r, days_after, hours_after, str(data.get("now") or "")[:10]):
                     add(r, "days")
         for service_type in {r.get("service_type") for r in open_ranges if r.get("round_plan_request")}:
             same = [r for r in open_ranges if r.get("service_type") == service_type and r.get("round_plan_request")
@@ -199,6 +199,19 @@ def stale_requests(before: dict, after: dict, data: dict) -> list[dict]:
                 entry = found.setdefault((t["id"], sid), {"task_id": t["id"], "school_id": sid, "ranges": [], "meetings": []})
                 entry["meetings"] = held
     return list(found.values())
+
+
+def _offers_exactly(range_row: dict, days: list[str], hours: dict, today: str) -> bool:
+    """The link already offers exactly the new days and hours from today on (e.g. a field day
+    deleted with field_day_links.remove took it out of the link before the round was saved) —
+    then the request still fits and stays."""
+    offered = {}
+    for seg in range_row.get("segments") or []:
+        if seg.get("start_date") and seg.get("start_date") == seg.get("end_date") and seg["start_date"] >= today:
+            pair = [seg["start_time"], seg["end_time"]] if seg.get("start_time") and seg.get("end_time") else None
+            offered[seg["start_date"]] = pair
+    wanted = {d: (list(hours[d]) if d in hours else None) for d in days if d >= today}
+    return offered == wanted
 
 
 def drop(db, conflicts: list[dict], schools: dict[str, dict]) -> None:

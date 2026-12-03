@@ -15,6 +15,8 @@ const TYPE_ICONS = {
   meeting_status_updated:   "✅",
   meeting_moved:            "📅",
   advisor_pending_daily:    "👤",
+  round_capacity_alert:     "⏳",
+  round_meeting_reassigned: "🔁",
 };
 
 function Toast({ notif, onDismiss }) {

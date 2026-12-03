@@ -36,10 +36,21 @@ const ALIGN_EFFECT = {
   closed: "לא יישלחו תזכורות והקישורים ייחסמו, עד שהסבב ייפתח מחדש",
 };
 
+// Why a sent request no longer fits the round (round_requests.stale_requests → ranges[].why).
+const WHY_TEXT = {
+  not_needed: "הסבב כבר לא צריך את הפגישה הזו",
+  division: "החטיבה שהסבב מבקש השתנתה",
+  location: "הפגישה עברה בין פיזית למרחוק",
+  days: "הימים או השעות שנבחרו לפגישה השתנו, והקישור עדיין מציע את הישנים",
+  count: "הסבב מבקש פחות פגישות",
+};
+
 function describe(c) {
   const bits = [];
   if (c.parts?.length) bits.push(`פגישת ${c.parts.map(p => PLAN_PART_LABELS[p] || p).join(" + ")}`);
   if (c.messages?.length) bits.push(c.messages.join("; "));
+  const whys = [...new Set((c.ranges || []).map(r => WHY_TEXT[r.why]).filter(Boolean))];
+  if (whys.length) bits.push(whys.join("; "));
   if (c.open_request) bits.push("בקשה פתוחה — עוד לא קבע/ה");
   return bits.join(" · ");
 }

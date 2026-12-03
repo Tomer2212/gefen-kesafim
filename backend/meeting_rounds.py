@@ -23,7 +23,7 @@ _log = logging.getLogger(__name__)
 # The order is the funnel's; a school's status is the first that applies.
 STATUSES = ("done", "booked", "partial", "opened", "requested", "problem", "advisor_pending", "untouched",
             "self_scheduled", "not_needed", "excluded")
-_REQUEST_PROBLEM_SKIPS = {"missing_contact", "coordinator_conflict", "incomplete_meeting_config", "opted_out"}
+_REQUEST_PROBLEM_SKIPS = {"missing_contact", "coordinator_conflict", "incomplete_meeting_config", "opted_out", "capacity_short"}
 # Card advisor lists each meeting type's advisor comes from (takuma: the גפן list).
 _ADVISOR_LISTS = {"gefen": ["gefen"], "current": ["current"], "district": ["district"],
                   "takuma": ["gefen"], "gefen_current": ["gefen", "current"]}
@@ -148,6 +148,42 @@ def marks_per_meeting(rnd: dict, school_id: str) -> bool:
     ["physical"], rounds set up by month). Older rounds mark whole schools (physical_school_ids)."""
     entry = (rnd.get("school_plan") or {}).get(school_id) or {}
     return any(isinstance(e, dict) and isinstance(e.get("physical"), list) for e in entry.values())
+
+
+# --- "להחיל" of "מה אם" (3ב-3ב): an advisor / a meeting length for this round only -------------
+# school_plan[sid][part].advisor_swap = {from: to} and .lengths = {"MM": minutes}. The card never
+# changes. EVERY place that works out a round's advisors or meeting length goes through these two:
+# the check (rounds_router.capacity_for), the dashboard (school_status → round_advisors_on_row), the
+# field-day board, and sending (tasks_router._round_plan_requests).
+
+def plan_advisors(plan: dict | None, school_id: str, parts, advisor_ids: list[str]) -> list[str]:
+    """The advisors of a meeting of these parts in the round: the card's, with the round's swaps."""
+    out = list(advisor_ids or [])
+    for part in parts or []:
+        swap = (((plan or {}).get(school_id) or {}).get(part) or {}).get("advisor_swap") or {}
+        out = [swap.get(a, a) for a in out]
+    return list(dict.fromkeys(out))
+
+
+def plan_length(plan: dict | None, school_id: str, parts, month: str | None) -> int | None:
+    """The round's own length of a meeting of these parts in that month (None = the card's)."""
+    for part in parts or []:
+        n = ((((plan or {}).get(school_id) or {}).get(part) or {}).get("lengths") or {}).get(month or "")
+        if n:
+            return int(n)
+    return None
+
+
+def round_advisors_on_row(rnd: dict, row: dict) -> dict:
+    """A school's row in the round, its advisors per the round's swaps."""
+    plan = rnd.get("school_plan") or {}
+    if not any((e or {}).get("advisor_swap") for e in (plan.get(row["school_id"]) or {}).values() if isinstance(e, dict)):
+        return row
+    for p in row.get("parts") or []:
+        p["advisor_ids"] = plan_advisors(plan, row["school_id"], task_logic.meeting_parts(p["type"]), p["advisor_ids"])
+    row["advisor_ids"] = list(dict.fromkeys(a for p in row.get("parts") or [] for a in p["advisor_ids"])) or \
+        plan_advisors(plan, row["school_id"], list(plan.get(row["school_id"]) or {}), row.get("advisor_ids") or [])
+    return row
 
 
 def physical_parts(rnd: dict, school_id: str) -> set[str] | None:
@@ -587,6 +623,9 @@ def school_status(
         "problem": "missing_service_type" if not expanded and not nothing_asked else "missing_plan" if (
             plan is not None and plan["missing"] and not nothing_asked) else (
             "send_failed" if (msg or {}).get("status") == "failed" else (note or {}).get("skip_reason") if status == "problem" else None),
+        # Held because its advisor is short of time ("שעות ליועצים", round_capacity_daily): no
+        # message was sent, so the task to send again with is only on the skip note.
+        "held_task_id": (note or {}).get("task_id") if status == "problem" and (note or {}).get("skip_reason") == "capacity_short" else None,
         "required_types": types,
         # For the dashboard's "by type" breakdown: the card's service type and whether its גפן and
         # שוטף advisors are the same people (one combined meeting) or not.
@@ -686,7 +725,7 @@ def compute_round(db, rnd: dict, prefetched: tuple | None = None) -> dict:
             marked_parts=physical_parts(rnd, s["id"]),
         )
         row["physical"] = s["id"] in physical
-        rows.append(row)
+        rows.append(round_advisors_on_row(rnd, row))
     # Schools of the round that are no longer active don't come back from the fetch above.
     known = {r["school_id"] for r in rows}
     inactive = [sid for sid in school_ids if sid not in known]

@@ -373,6 +373,10 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
       }
       setScheduleSendAt("");
       setOutlookLimitWarning(null);
+      const held = (res.data?.capacity_held || []).filter(h => !h.sent_rest);
+      if (held.length) {
+        setSendNotice(`${held.length} בתי ספר לא קיבלו הודעה, כי ליועץ שלהם חסר זמן ביומן בחודש הזה בסבב: ${held.map(h => h.school_name).join(", ")}. אפשר לאשר שליחה בכל זאת בלוח הסבב, באזור "שעות ליועצים".`);
+      }
       setBulkSendResult({
         scheduled: wasScheduled, background: !!res.data?.sending_in_background,
         skipped: res.data?.broadcast_skipped_schools || [],
@@ -425,7 +429,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
       } else if (err?.response?.status === 409 && detail?.broadcast_skipped) {
         const schoolName = task?.progress?.schools?.find(r => r.school_id === schoolId)?.school_name || schoolId;
         setBroadcastSkipAlert(`${schoolName} מוחרג מתזכורות גורפות — הסר את ההחרגה בעמודת "החרגות" כדי לשלוח לו תזכורת.`);
-      } else if (err?.response?.status === 409 && (detail?.already_done || detail?.out_of_round)) {
+      } else if (err?.response?.status === 409 && (detail?.already_done || detail?.out_of_round || detail?.code === "capacity_short")) {
         const schoolName = task?.progress?.schools?.find(r => r.school_id === schoolId)?.school_name || schoolId;
         setBroadcastSkipAlert(`${schoolName}: ${detail.message}`);
       } else if (err?.response?.status === 409 && showSendProblems(detail, { rowSchoolId: schoolId })) {
@@ -1102,6 +1106,13 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
                             <span className="text-slate-400 font-medium text-xs cursor-default">הוסר מרשימת תפוצה</span>
                             <div className="pointer-events-none absolute -top-2 right-full mr-1 opacity-0 group-hover:opacity-100 transition-opacity bg-amber-400 text-amber-950 text-[11px] font-medium px-2 py-1.5 rounded-md shadow-lg whitespace-nowrap z-10 text-right">
                               בית הספר ביקש הסרה מרשימת התפוצה — לא נשלחה הודעה, עד ששדה "סטטוס לקוח" יהפוך ל"פעיל".
+                            </div>
+                          </span>
+                        ) : r.skip_reason === "capacity_short" ? (
+                          <span className="relative group inline-block">
+                            <span className="text-amber-600 font-medium text-xs cursor-default">ליועץ חסר זמן</span>
+                            <div className="pointer-events-none absolute -top-2 right-full mr-1 opacity-0 group-hover:opacity-100 transition-opacity bg-amber-400 text-amber-950 text-[11px] font-medium px-2 py-1.5 rounded-md shadow-lg whitespace-nowrap z-10 text-right">
+                              לא נשלח: ליועץ חסר זמן לפגישות בחודש הזה בסבב. אפשר לאשר שליחה בכל זאת בלוח הסבב, באזור "שעות ליועצים".
                             </div>
                           </span>
                         ) : r.skip_reason === "advisor_pending" ? (

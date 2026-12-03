@@ -17,7 +17,7 @@ from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, UploadFile, File
 from fastapi.responses import Response
@@ -29,6 +29,8 @@ import advisor_pending_alerts
 import booking_requests
 import cancel_review_alerts
 import meeting_rounds
+import round_capacity_daily
+import work_hours
 import round_conflicts
 import round_requests
 import overdue_status_alerts
@@ -476,6 +478,9 @@ class SendIn(BaseModel):
     scheduled_at: str | None = None  # ISO datetime; if set (and in the future), messages are
     # queued now but held until process-message-queue's scheduled_at filter releases them.
     confirm_outlook_limit: bool = False  # set after the manager confirms past the warning below
+    # A round task's school with an advisor short of time (round_capacity_daily): "wait" = nothing
+    # goes to it yet; "send_rest" = its other requests go now.
+    capacity_mode: Literal["wait", "send_rest"] = "wait"
 
 
 # Real documented Microsoft Graph/Exchange Online limits: 30 messages/minute (fixed, not
@@ -1352,8 +1357,17 @@ def _round_plan_requests(rnd: dict, conditions: list[dict], school: dict, school
         windows = meeting_rounds.plan_request_windows(rnd, c, school, school_meetings, year_row, today, tagged=True)
         per_meeting = meeting_rounds.marks_per_meeting(rnd, school["id"])
         parts = task_logic.meeting_parts(c.get("meeting_service_type"))
+        plan = rnd.get("school_plan") or {}
+        swap = {}
+        for part in parts:
+            swap.update((((plan.get(school["id"]) or {}).get(part) or {}).get("advisor_swap")) or {})
         for a, b, month in windows:
             where = {}
+            if swap:
+                where["advisor_swap"] = swap
+            length = meeting_rounds.plan_length(plan, school["id"], parts, month)
+            if length:
+                where.update({"duration_mode": "manual", "duration_minutes": length})  # this round's length
             if per_meeting:
                 # The round marks each meeting: in person only in a month marked 🏫 (offered on the
                 # advisor's field days), remote otherwise — whatever the task said.
@@ -1838,8 +1852,32 @@ def _check_meeting_problems(
         })
         entry["opted_out"] = {"email": email}
 
+    # Informational too: a round school whose advisor is short of time that month ("שעות
+    # ליועצים") — its request waits until a manager allows it (round_capacity_daily).
+    if round_id:
+        try:
+            rnd_rows = (db.table("meeting_rounds").select("id, school_plan, capacity_snapshot, capacity_overrides, advisor_exclusions")
+                        .eq("id", round_id).eq("org_id", org_id).execute().data or [])
+            rnd = rnd_rows[0] if rnd_rows else None
+            short = round_capacity_daily.short_keys(rnd)
+            for m in matched if short else []:
+                school = schools_by_id.get(m["school_id"])
+                lines_ = round_capacity_daily.school_short_lines(rnd, m["school_id"], advisor_map.get(m["school_id"], {}), short) if school else []
+                if not lines_:
+                    continue
+                entry = entries_by_school.setdefault(m["school_id"], {
+                    "school_id": m["school_id"], "school_name": school["name"],
+                    "symbol": school.get("symbol"), "authority": school.get("authority"),
+                    "coordinator": None, "participants": None, "meeting_defaults": [],
+                    "advisor_access": [], "coordinator_conflict": None, "opted_out": None,
+                })
+                entry["capacity_short"] = lines_
+        except Exception as exc:
+            logger.warning("_check_meeting_problems: capacity lookup failed (non-fatal): %s", exc)
+
     results = list(entries_by_school.values())
     choice_advisor_ids = {aid for r in results for q in r.get("advisor_choice") or [] for aid in q["advisor_ids"]}
+    choice_advisor_ids |= {c["advisor_id"] for r in results for c in r.get("capacity_short") or []}
     names: dict[str, str] = {}
     if choice_advisor_ids:
         try:
@@ -1852,6 +1890,8 @@ def _check_meeting_problems(
     for r in results:
         for q in r.get("advisor_choice") or []:
             q["advisors"] = [{"id": aid, "name": names.get(aid) or ""} for aid in q["advisor_ids"]]
+        for c in r.get("capacity_short") or []:
+            c["advisor_name"] = names.get(c["advisor_id"]) or ""
     blocking_count = sum(1 for r in results if _has_blocking_meeting_problem(r))
     return {"schools": results, "total_schools": len(matched), "ok_schools": len(matched) - blocking_count,
             "self_scheduled": self_scheduled}
@@ -2358,6 +2398,7 @@ def create_task(body: TaskCreateIn, user: Annotated[dict, Depends(get_current_us
     )
 
     missing_contact_school_ids = []
+    capacity_held: list = []  # schools held back: an advisor short of time (round_capacity_daily)
     if not is_future_scheduled and len(matched_school_ids) > INLINE_SEND_MAX_SCHOOLS:
         _send_in_background(task, user["org_id"], matched_school_ids, skip_done=body.track_success)
         return {**task, "missing_contact_school_ids": [], "sending_in_background": True}
@@ -2372,9 +2413,10 @@ def create_task(body: TaskCreateIn, user: Annotated[dict, Depends(get_current_us
         else:
             send_targets = matched_school_ids
         if send_targets:
-            missing_contact_school_ids, _skipped_broadcast = _queue_messages_for_schools(db, task, user["org_id"], send_targets)
+            missing_contact_school_ids, _skipped_broadcast = _queue_messages_for_schools(
+                db, task, user["org_id"], send_targets, capacity_held=capacity_held)
 
-    return {**task, "missing_contact_school_ids": missing_contact_school_ids}
+    return {**task, "missing_contact_school_ids": missing_contact_school_ids, "capacity_held": capacity_held}
 
 
 @router.get("/")
@@ -2923,7 +2965,7 @@ def _build_booking_link(db, org_id: str, task: dict, school_id: str) -> str | No
     months = []
     if meeting_cond.get("date_from"):
         months = [meeting_cond["date_from"][:7]]
-    window = {"days_of_week": [0, 1, 2, 3, 4], "start_hour": 8, "end_hour": 16, "duration_minutes": 60}
+    window = {**work_hours.link_window(work_hours.fetch(db, org_id)), "duration_minutes": 60}
     # draft_id is nullable on meeting_booking_tokens (FK -> meeting_booking_drafts, which this
     # generalized Tasks feature intentionally does not create rows in — see plan §"extend, don't
     # fork"). Passing None reuses/creates a token keyed only on (school, advisor), which is fine:
@@ -3154,6 +3196,9 @@ def _build_meeting_ranges(
                 )
             # Advisors who book this part themselves (task_logic.apply_advisor_exclusions).
             advisor_ids = [a for a in advisor_ids or [] if a not in (c.get("exclude_advisor_ids") or [])]
+            if c.get("advisor_swap"):
+                # The round's own advisor for this meeting ("להחיל" of "מה אם" — meeting_rounds.plan_advisors).
+                advisor_ids = list(dict.fromkeys(c["advisor_swap"].get(a, a) for a in advisor_ids))
             if not advisor_ids:
                 continue
             range_segments, range_start, range_end = segments, start_date, end_date
@@ -3407,7 +3452,8 @@ def _skip_advisor_pending(db, task: dict, school_id: str, missing: list) -> None
 
 def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[str],
                                  scheduled_at: datetime | None = None, send_now: bool = True,
-                                 conflicts: dict | None = None) -> tuple[list[str], list[dict]]:
+                                 conflicts: dict | None = None, capacity_mode: str = "wait",
+                                 capacity_held: list | None = None) -> tuple[list[str], list[dict]]:
     """Builds and inserts org_task_messages rows. Returns
     ``(missing_contact_ids, broadcast_skipped)`` where:
     - ``missing_contact_ids`` — school_ids missing the contact info required by the chosen
@@ -3417,6 +3463,11 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
       have an active broadcast-reminder exclusion (see _broadcast_skip_active). NOT an error —
       reported so the caller can tell the manager "sent, but N schools were excluded". A 'once'
       exclusion is consumed here (cleared) since this send is its "next broadcast".
+    ``capacity_held`` (optional, filled in place) — schools of a round task held back because an
+    advisor of their request is short of time that month (round_capacity_daily.short_keys — the
+    round's last daily check, minus a manager's "לאפשר בכל זאת"): [{school_id, school_name,
+    advisors, months, partial, sent_rest}]. A school whose other requests are fine waits too
+    (capacity_mode "wait", one email later), or gets those now ("send_rest"). Not "missing".
     ``conflicts`` (optional, filled in place) — {school_id: {school_id, school_name, scopes}} for
     the missing schools whose only problem is an unchosen גפן/שוטף coordinator (skip_reason
     'coordinator_conflict'); they are still listed in ``missing_contact_ids``.
@@ -3498,6 +3549,11 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
         except Exception as exc:
             logger.error("_queue_messages_for_schools: round lookup failed for task %s: %s", task.get("id"), exc, exc_info=True)
             raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — ההודעות לא נשלחו, נסו שוב בעוד מספר שניות")
+
+    # "שעות ליועצים": the round's lines short of time (none for a round without a check).
+    short_lines = round_capacity_daily.short_keys(round_ctx["round"]) if round_ctx else set()
+    if capacity_held is None:
+        capacity_held = []
 
     try:
         notes_map = _fetch_school_notes_map(db, task["id"], school_ids)
@@ -3591,6 +3647,25 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                     round_ctx["round"], school["id"], r.get("advisor_ids"), r)]
                 if not ranges_data:
                     continue
+            if ranges_data and short_lines:
+                held = [round_capacity_daily.blocked_range(r, short_lines) for r in ranges_data]
+                if any(held):
+                    partial = not all(held)
+                    entry = {"school_id": school["id"], "school_name": school.get("name") or "",
+                             "advisor_ids": sorted({a for h in held for a in h}),
+                             "months": sorted({r.get("round_month") for r, h in zip(ranges_data, held) if h}),
+                             "partial": partial, "sent_rest": partial and capacity_mode == "send_rest"}
+                    capacity_held.append(entry)
+                    if entry["sent_rest"]:
+                        ranges_data = [r for r, h in zip(ranges_data, held) if not h]
+                    else:
+                        try:
+                            db.table("org_task_school_notes").upsert(
+                                {"task_id": task["id"], "school_id": school["id"], "skip_reason": "capacity_short"},
+                                on_conflict="task_id,school_id").execute()
+                        except Exception as exc:
+                            logger.warning("_queue_messages_for_schools: failed to persist skip_reason (non-fatal): %s", exc)
+                        continue
             ranges_data = ranges_data or None
             if ranges_data is None:
                 # Defensive hardening (round 6) — POST /tasks/meetings/check + the resolution
@@ -3782,6 +3857,16 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
         except Exception as exc:
             logger.warning("_queue_messages_for_schools: failed to consume 'once' exclusions (non-fatal): %s", exc)
 
+    if capacity_held:
+        # The advisors' names, for the manager's message.
+        try:
+            ids = sorted({a for e in capacity_held for a in e["advisor_ids"]})
+            names = {p["id"]: p.get("full_name") or p.get("email") or "" for p in
+                     db.table("profiles").select("id, full_name, email").in_("id", ids).execute().data or []}
+            for e in capacity_held:
+                e["advisors"] = [names.get(a, "") for a in e["advisor_ids"]]
+        except Exception as exc:
+            logger.warning("_queue_messages_for_schools: advisor names failed (non-fatal): %s", exc)
     return missing, skipped_broadcast
 
 
@@ -3860,7 +3945,8 @@ def _require_open_round(db, task: dict, org_id: str) -> dict | None:
 
 
 def _send_in_background(task: dict, org_id: str, school_ids: list[str],
-                        scheduled_at: datetime | None = None, skip_done: bool = False) -> None:
+                        scheduled_at: datetime | None = None, skip_done: bool = False,
+                        capacity_mode: str = "wait") -> None:
     """A send to more than INLINE_SEND_MAX_SCHOOLS schools: builds the messages (booking links
     included) and sends them on a background thread, so the request returns at once.
     skip_done leaves out schools that already meet the task's success condition (as create_task
@@ -3875,7 +3961,8 @@ def _send_in_background(task: dict, org_id: str, school_ids: list[str],
                 targets = [r["school_id"] for r in progress["schools"] if not r["done"]]
                 _mark_already_done_schools(db, task["id"], school_ids, targets)
             if targets:
-                _queue_messages_for_schools(db, task, org_id, targets, scheduled_at, send_now=False)
+                _queue_messages_for_schools(db, task, org_id, targets, scheduled_at, send_now=False,
+                                            capacity_mode=capacity_mode)
             if not scheduled_at:
                 _drain_task_messages(task["id"])
         except Exception as exc:
@@ -3931,14 +4018,16 @@ def send_task_bulk(task_id: str, body: SendIn, user: Annotated[dict, Depends(get
     if len(target_ids) > INLINE_SEND_MAX_SCHOOLS:
         if task.get("needs_outlook_confirmation"):
             db.table("org_tasks").update({"needs_outlook_confirmation": False}).eq("id", task_id).execute()
-        _send_in_background(task, user["org_id"], target_ids, scheduled_at)
+        _send_in_background(task, user["org_id"], target_ids, scheduled_at, capacity_mode=body.capacity_mode)
         return {"queued": len(target_ids), "missing_contact_school_ids": [], "broadcast_skipped_schools": [],
                 "sending_in_background": True}
 
     conflicts: dict = {}
+    capacity_held: list = []
     missing, broadcast_skipped = _queue_messages_for_schools(db, task, user["org_id"], target_ids, scheduled_at,
-                                                             conflicts=conflicts)
-    queued = len(target_ids) - len(missing) - len(broadcast_skipped)
+                                                             conflicts=conflicts, capacity_mode=body.capacity_mode,
+                                                             capacity_held=capacity_held)
+    queued = len(target_ids) - len(missing) - len(broadcast_skipped) - sum(1 for h in capacity_held if not h["sent_rest"])
     if task.get("needs_outlook_confirmation"):
         # Manual confirmation via this endpoint (the banner's "אשר שליחה" button, see
         # process_scheduled_tasks) resolves the flag regardless of channel — a manager who
@@ -3954,8 +4043,10 @@ def send_task_bulk(task_id: str, body: SendIn, user: Annotated[dict, Depends(get
             "coordinator_conflicts": list(conflicts.values()),
             "broadcast_skipped_schools": broadcast_skipped,
             "queued": queued,
+            "capacity_held": capacity_held,
         })
-    return {"queued": queued, "missing_contact_school_ids": [], "broadcast_skipped_schools": broadcast_skipped}
+    return {"queued": queued, "missing_contact_school_ids": [], "broadcast_skipped_schools": broadcast_skipped,
+            "capacity_held": capacity_held}
 
 
 @router.post("/{task_id}/retry-failed")
@@ -4039,8 +4130,17 @@ def send_task_single(task_id: str, school_id: str, user: Annotated[dict, Depends
             })
 
     conflicts: dict = {}
-    missing, _skipped_broadcast = _queue_messages_for_schools(db, task, user["org_id"], [school_id], conflicts=conflicts)
+    capacity_held: list = []
+    missing, _skipped_broadcast = _queue_messages_for_schools(db, task, user["org_id"], [school_id], conflicts=conflicts,
+                                                              capacity_held=capacity_held)
     task_logic.recompute_task_status_and_cache(db, user["org_id"], task)
+    if capacity_held and not capacity_held[0]["sent_rest"]:
+        held = capacity_held[0]
+        raise HTTPException(status_code=409, detail={
+            "code": "capacity_short", "capacity_held": capacity_held,
+            "message": (f"לא נשלח: ל{' ול'.join(held.get('advisors') or ['יועץ'])} חסר זמן לפגישות בחודש הזה בסבב. "
+                        "אפשר לאשר שליחה בכל זאת בלוח הסבב, באזור \"שעות ליועצים\"."),
+        })
     if school_id in conflicts:
         raise HTTPException(status_code=409, detail={
             "message": COORDINATOR_CONFLICT_MESSAGE,
@@ -4279,13 +4379,26 @@ def _link_has_nothing_open(db, token_id: str) -> bool:
         return False
 
 
+def _held_for_capacity(db, round_id: str, org_id: str, token_id: str) -> bool:
+    """A queued message's link asks for a meeting of an advisor short of time that month."""
+    rnd = db.table("meeting_rounds").select("id, capacity_snapshot, capacity_overrides").eq("id", round_id).eq("org_id", org_id).execute().data or []
+    short = round_capacity_daily.short_keys(rnd[0] if rnd else None)
+    if not short:
+        return False
+    tok = db.table("meeting_booking_tokens").select("date_ranges, booked_ranges").eq("id", token_id).execute().data or []
+    if not tok:
+        return False
+    booked = set(tok[0].get("booked_ranges") or [])
+    return any(round_capacity_daily.blocked_range(r, short) for r in tok[0].get("date_ranges") or [] if r.get("key") not in booked)
+
+
 def _send_queued_row(db, row: dict) -> str:
     """Sends one already-claimed ("sending") org_task_messages row and writes its outcome:
     "sent" | "failed" | "skipped" | "quota" (Resend quota used up — the row goes back to
     "pending" with QUOTA_PENDING_NOTE). Shared by process_message_queue and
     _drain_task_messages. Never raises."""
     try:
-        task = db.table("org_tasks").select("org_id, created_by, academic_year").eq("id", row["task_id"]).execute().data
+        task = db.table("org_tasks").select("org_id, created_by, academic_year, round_id").eq("id", row["task_id"]).execute().data
         org_id = task[0]["org_id"] if task else None
         created_by = task[0]["created_by"] if task else None
         task_academic_year = (task[0].get("academic_year") if task else None) or DEFAULT_ACADEMIC_YEAR
@@ -4312,6 +4425,19 @@ def _send_queued_row(db, row: dict) -> str:
         # long background send), or the link was closed — sending would only ask again.
         if row.get("booking_token_id") and _link_has_nothing_open(db, row["booking_token_id"]):
             db.table("org_task_messages").update({"status": "skipped"}).eq("id", row["id"]).execute()
+            return "skipped"
+
+        # "שעות ליועצים": since it was queued, an advisor of its request turned out short of time
+        # that month (the round's daily check) — it doesn't go out; the school is marked like a
+        # send-time hold (round_capacity_daily.blocked_range).
+        if row.get("booking_token_id") and task[0].get("round_id") and _held_for_capacity(db, task[0]["round_id"], org_id, row["booking_token_id"]):
+            db.table("org_task_messages").update({"status": "skipped"}).eq("id", row["id"]).execute()
+            try:
+                db.table("org_task_school_notes").upsert(
+                    {"task_id": row["task_id"], "school_id": row["school_id"], "skip_reason": "capacity_short"},
+                    on_conflict="task_id,school_id").execute()
+            except Exception as exc:
+                logger.warning("_send_queued_row: failed to persist skip_reason (non-fatal): %s", exc)
             return "skipped"
 
         recipient_email = (row.get("recipient_email") or "").strip().lower()
@@ -4694,6 +4820,15 @@ def recompute_tasks_progress(request: Request):
             logger.info("recompute_tasks_progress: advisor pending alerts %s", pending)
     except Exception as exc:
         logger.warning("recompute_tasks_progress: advisor pending alerts failed (non-fatal): %s", exc)
+    # The daily "היצע מול ביקוש" check of active rounds (round_capacity_daily.py; Sun–Thu 07:00–08:00,
+    # a few rounds a tick) — non-fatal.
+    try:
+        import round_capacity_daily
+        capacity = round_capacity_daily.run(get_admin_client())
+        if capacity.get("checked"):
+            logger.info("recompute_tasks_progress: round capacity checks %s", capacity)
+    except Exception as exc:
+        logger.warning("recompute_tasks_progress: round capacity checks failed (non-fatal): %s", exc)
     return {"ok": True, "orgs": len(tasks_by_org), "tasks": len(tasks), "changed": changed, "failed_orgs": failed_orgs,
             "links_reconciled": reopened_links, "rounds_changed": rounds_changed}
 

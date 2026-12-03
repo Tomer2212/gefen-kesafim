@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import { createPortal } from "react-dom";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
+import FieldDayDeleteDialog from "./FieldDayDeleteDialog";
 import DirectStyleDateInput from "../tasks/DirectStyleDateInput";
 import { DatePickerPopover } from "../meetings/DatePickerPopover";
 import { formatDateDMY } from "../tasks/taskShared";
@@ -81,17 +82,18 @@ function loadGroupBy() {
   return ["city"];
 }
 
-export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMakeRemote }) {
+export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMakeRemote, onHoursPerDay }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   const [month, setMonth] = useState(null);
   const [hoursPerDay, setHoursPerDay] = useState(6);
+  useEffect(() => { onHoursPerDay?.(Number(hoursPerDay) || 6); }, [hoursPerDay]); // eslint-disable-line react-hooks/exhaustive-deps
   const [suggestion, setSuggestion] = useState(null); // {month, advisorId, days: [...]}
   const [suggesting, setSuggesting] = useState(null);
   const [busy, setBusy] = useState(null);
   const [draftDay, setDraftDay] = useState({}); // {advisor_id: date}
-  const [confirmDelete, setConfirmDelete] = useState(null);
+  const [confirmDelete, setConfirmDelete] = useState(null); // {id, aid, day, links?} — FieldDayDeleteDialog
   const [groupBy, setGroupBy] = useState(loadGroupBy);
   const [groupMenu, setGroupMenu] = useState(false);
   const [advisorTab, setAdvisorTab] = useState(null); // the advisor shown on the left (null = the first with something to handle)
@@ -330,8 +332,11 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
     try {
       await axios.delete(`/rounds/field-days/${fieldDay.id}`);
       setReload(n => n + 1);
-    } catch {
-      setError("הסרת יום השטח של היועץ נכשלה. אפשר למחוק אותו ידנית ב\"ימי השטח של\" היועץ.");
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      // Sent links still offer the day: never deleted silently — the delete window shows them.
+      if (detail?.code === "field_day_in_links") setConfirmDelete({ id: fieldDay.id, aid, day, links: detail.links });
+      else setError("הסרת יום השטח של היועץ נכשלה. אפשר למחוק אותו ידנית ב\"ימי השטח של\" היועץ.");
     } finally {
       setBusy(null);
     }
@@ -352,22 +357,15 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
       setBusy(null);
     }
   }
-  async function removeDay(id, aid, day) {
-    setBusy(id);
-    try {
-      await axios.delete(`/rounds/field-days/${id}`);
-      for (const m of current.meetings) {
-        if (m.advisor_ids.includes(aid) && (offerOf(m).includes(day) || m.days.includes(day))) {
-          assign(m, { days: m.days.filter(d => d !== day), offer: offerOf(m).filter(d => d !== day) });
-        }
+  // After FieldDayDeleteDialog deleted the day: it leaves the advisor's meetings on the board too.
+  function dayDeleted({ aid, day }) {
+    for (const m of current.meetings) {
+      if (m.advisor_ids.includes(aid) && (offerOf(m).includes(day) || m.days.includes(day))) {
+        assign(m, { days: m.days.filter(d => d !== day), offer: offerOf(m).filter(d => d !== day) });
       }
-      setConfirmDelete(null);
-      setReload(n => n + 1);
-    } catch {
-      setError("מחיקת יום השטח נכשלה. נסו שוב.");
-    } finally {
-      setBusy(null);
     }
+    setConfirmDelete(null);
+    setReload(n => n + 1);
   }
   async function suggest(aid) {
     setSuggesting(aid);
@@ -700,15 +698,8 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
                           <span key={d.id} className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-sm border ${dm > capacity ? "bg-amber-50 border-amber-400" : "bg-violet-50 border-violet-200"}`}>
                             <b>{dayLabel(d.day)}</b> · {meetingsText(assigned.reduce((s, m) => s + m.count, 0))} · {hoursNum(dm)} ש'{dm > capacity && " ⚠"}
                             {d.source === "row" && !offeredBy.get(aid)?.has(d.day) && <span className="text-slate-500">· לא בשום שורה</span>}
-                            {confirmDelete === d.id ? (
-                              <span className="inline-flex items-center gap-1">
-                                <span>למחוק? ייתכן שבתי ספר כבר קיבלו קישור עם היום הזה.</span>
-                                <button type="button" disabled={busy === d.id} onClick={() => removeDay(d.id, aid, d.day)} className="px-1.5 rounded border border-red-400 text-red-700 bg-white">כן, למחוק</button>
-                                <button type="button" onClick={() => setConfirmDelete(null)} className="px-1.5 rounded border border-slate-400 bg-white">לא</button>
-                              </span>
-                            ) : (
-                              <button type="button" aria-label={`מחיקת יום השטח ${formatDateDMY(d.day)} של ${advisorName(aid)}`} onClick={() => setConfirmDelete(d.id)} className="text-slate-500 hover:text-red-600">✕</button>
-                            )}
+                            <button type="button" aria-label={`מחיקת יום השטח ${formatDateDMY(d.day)} של ${advisorName(aid)}`}
+                              onClick={() => setConfirmDelete({ id: d.id, aid, day: d.day })} className="text-slate-500 hover:text-red-600">✕</button>
                           </span>
                         );
                       })}
@@ -761,6 +752,11 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
           minDate={current.start > todayIso() ? current.start : todayIso()} maxDate={current.end}
           onClose={() => setGroupAdd(null)}
           onChange={day => { const { aid, group } = groupAdd; setGroupAdd(null); addGroupDay(aid, group, day); }} />
+      )}
+      {confirmDelete && (
+        <FieldDayDeleteDialog fieldDayId={confirmDelete.id} deleteUrl={`/rounds/field-days/${confirmDelete.id}`} links={confirmDelete.links}
+          title={`${dayLabel(confirmDelete.day)} · ${advisorName(confirmDelete.aid)}`}
+          onCancel={() => setConfirmDelete(null)} onDone={() => dayDeleted(confirmDelete)} />
       )}
       {hoursEdit && (
         <HoursDialog title={`${dayLabel(hoursEdit.day)} · ${hoursEdit.label}`}

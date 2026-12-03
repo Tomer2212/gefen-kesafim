@@ -21,11 +21,11 @@ const SCOPE_FIELDS = [
   { value: "city", label: "עיר", freeText: true },
 ];
 
-function scopeFieldLabel(field) {
+export function scopeFieldLabel(field) {
   return SCOPE_FIELDS.find(f => f.value === field)?.label || field;
 }
 
-function formatRange(startDate, endDate) {
+export function formatRange(startDate, endDate) {
   const f = d => { const [y, m, day] = d.split("-"); return `${day}/${m}/${y}`; };
   return startDate === endDate ? f(startDate) : `${f(startDate)} – ${f(endDate)}`;
 }
@@ -212,7 +212,7 @@ function ScopeValuesPicker({ field, values, onChange, schools }) {
   );
 }
 
-function AddBlockedDateForm({ onCreated, onCancel, schools }) {
+export function AddBlockedDateForm({ onCreated, onCancel, schools }) {
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [reason, setReason] = useState("");

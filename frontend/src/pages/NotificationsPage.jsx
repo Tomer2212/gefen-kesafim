@@ -58,6 +58,8 @@ const TYPE_ICON = {
   advisor_pending_daily:    "👤",
   task_send_problems:       "⚠️",
   round_school_removed:     "🚪",
+  round_capacity_alert:     "⏳",
+  round_meeting_reassigned: "🔁",
   round_school_returned:    "↩️",
   person_task_assigned:     "📌",
   person_task_updated:      "✏️",
@@ -259,6 +261,7 @@ function SettingsModal({ onClose, role }) {
         { label: "שיחה עם איש קשר ששייך למספר בתי ספר וממתינה לשיוך", prefKey: "notify_call_contact_ambiguous" },
         { label: "שיחה ממספר לא מוכר שלי הממתינה לשיוך לבית ספר", prefKey: "notify_voicenter_unknown_call" },
         { label: "שיחה ממספר ארגוני שאינו משויך לאף משתמש", prefKey: "notify_voicenter_rep_unmapped" },
+        { label: "בסבב פגישות שיצרתי חסר ליועצים זמן לפגישות", prefKey: "notify_round_capacity" },
       ]
     : role === "manager"
     ? [
@@ -270,6 +273,7 @@ function SettingsModal({ onClose, role }) {
         { label: "שיחה עם איש קשר ששייך למספר בתי ספר וממתינה לשיוך", prefKey: "notify_call_contact_ambiguous" },
         { label: "שיחה ממספר לא מוכר שלי הממתינה לשיוך לבית ספר", prefKey: "notify_voicenter_unknown_call" },
         { label: "שיחה ממספר ארגוני שאינו משויך לאף משתמש", prefKey: "notify_voicenter_rep_unmapped" },
+        { label: "בסבב פגישות שיצרתי חסר ליועצים זמן לפגישות", prefKey: "notify_round_capacity" },
       ]
     : [
         { label: "הבקשה שלי לעדכון פרטים אושרה או נדחתה", prefKey: "notify_update_request_reviewed" },
@@ -760,6 +764,21 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
           {callResolveError && (
             <p role="alert" className="text-sm text-red-600 mt-2">{callResolveError}</p>
           )}
+        </div>
+      )}
+
+      {/* Expanded: a round's advisors short of time (round_capacity_daily) — what, and the round */}
+      {/* Expanded: a round moved a school's meeting to / from this advisor ("להחיל" of "מה אם") */}
+      {isExpanded && notif.type === "round_meeting_reassigned" && (
+        <div className="px-4 pb-4 pt-3 border-t border-slate-100">
+          <p className="text-sm text-slate-700 leading-relaxed">{data.text}. כרטיס בית הספר לא השתנה — זה רק לסבב הזה.</p>
+        </div>
+      )}
+
+      {isExpanded && notif.type === "round_capacity_alert" && (
+        <div className="px-4 pb-4 pt-3 border-t border-slate-100 flex flex-col gap-2">
+          <p className="text-sm text-slate-700 leading-relaxed">{data.text}</p>
+          {data.deeplink && <a href={data.deeplink} className="text-sm text-blue-700 underline self-start">ללוח הסבב — "שעות ליועצים"</a>}
         </div>
       )}
 

@@ -187,3 +187,27 @@ def test_booking_outside_the_days_hours_is_rejected(booking, db, policy):
         mbr._book_range_slot(db, tok, "r1", {"meeting_date": DAY, "start_time": "09:00", "end_time": "10:00"})
     assert exc.value.status_code == 409
     assert mbr._book_range_slot(db, tok, "r1", {"meeting_date": DAY, "start_time": "12:00", "end_time": "13:00"})["ok"]
+
+
+# --- the org's working hours (work_hours.py) ---
+@pytest.mark.parametrize("policy", [{}, {"min_free_window_minutes": 120, "start_grid_minutes": 60}])
+def test_org_hours_limit_the_offer_and_the_booking(booking, db, policy):
+    db.tables["organizations"] = [{"id": "org", "work_hours": {"days": {"2": ["08:00", "13:00"]}}}]  # DAY is a Tuesday
+    tok = booking({}, **policy)
+    slots = mbr.get_booking_freebusy("tok", range_key="r1")["days"][0]["slots"]
+    assert all(s["end_time"] <= "13:00" for s in slots)
+    with pytest.raises(HTTPException) as exc:
+        mbr._book_range_slot(db, tok, "r1", {"meeting_date": DAY, "start_time": "14:00", "end_time": "15:00"})
+    assert exc.value.status_code == 409
+
+
+def test_an_advisor_off_that_day_takes_it_from_a_shared_meeting(booking, db):
+    db.tables["organizations"] = [{"id": "org", "work_hours": {"days": {"2": ["08:00", "16:00"]}, "advisors": {"b": {"0": ["08:00", "16:00"]}}}}]
+    booking({}, advisor_ids=["a", "b"])
+    assert mbr.get_booking_freebusy("tok", range_key="r1")["days"] == []
+
+
+def test_no_hours_set_is_exactly_as_before(booking, db):
+    db.tables["organizations"] = [{"id": "org", "work_hours": None}]
+    booking({})
+    assert mbr.get_booking_freebusy("tok", range_key="r1")["days"][0]["slots"] == [{"start_time": "08:00", "end_time": "09:00"}]

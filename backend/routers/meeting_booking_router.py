@@ -13,6 +13,7 @@ import meeting_activity
 import meeting_rounds
 import meeting_rules
 import slot_policy
+import work_hours
 import task_logic
 from academic_years import DEFAULT_ACADEMIC_YEAR
 from supabase_client import get_admin_client, reset_admin_client
@@ -185,7 +186,17 @@ def _field_day_blocks(db, advisor_ids: list[str], start_iso: str, end_iso: str) 
     return out
 
 
-def _local_meeting_busy_blocks(db, advisor_ids: list[str], start_iso: str, end_iso: str, remote: bool = True) -> list[dict]:
+def _off_hours_by_advisor(db, org_id: str | None, advisor_ids: list[str], start_iso: str, end_iso: str) -> dict[str, list[dict]]:
+    """Each advisor's time outside their working hours (work_hours.py: the org's week, or their
+    own override) as busy blocks — so a link never offers it, whoever else is on the meeting."""
+    if not org_id or not advisor_ids:
+        return {}
+    wh = work_hours.fetch(db, org_id)
+    return {aid: work_hours.off_hours_blocks(work_hours.advisor_week(wh, aid), start_iso, end_iso) for aid in advisor_ids}
+
+
+def _local_meeting_busy_blocks(db, advisor_ids: list[str], start_iso: str, end_iso: str, remote: bool = True,
+                               org_id: str | None = None) -> list[dict]:
     """Round 9 — the local counterpart to graph_client.get_freebusy: meetings already written to
     our own `meetings` table (status="scheduled") for any of these advisors, overlapping the
     given date range. Consulted alongside Graph's freebusy so a just-booked meeting is excluded
@@ -214,6 +225,8 @@ def _local_meeting_busy_blocks(db, advisor_ids: list[str], start_iso: str, end_i
     if remote:
         for field_blocks in _field_day_blocks(db, advisor_ids, start_iso, end_iso).values():
             blocks.extend(field_blocks)
+    for off in _off_hours_by_advisor(db, org_id, advisor_ids, start_iso, end_iso).values():
+        blocks.extend(off)
     return blocks
 
 
@@ -240,12 +253,13 @@ def _busy_by_advisor(db, org_id: str, advisor_ids: list[str], start_iso: str, en
     out = _outlook_busy_by_advisor(db, org_id, advisor_ids, start_iso, end_iso)
     if out is None:
         return None
-    for advisor_id, blocks in _local_meeting_busy_by_advisor(db, advisor_ids, start_iso, end_iso, remote).items():
+    for advisor_id, blocks in _local_meeting_busy_by_advisor(db, advisor_ids, start_iso, end_iso, remote, org_id).items():
         out[advisor_id] = out[advisor_id] + blocks
     return out
 
 
-def _local_meeting_busy_by_advisor(db, advisor_ids: list[str], start_iso: str, end_iso: str, remote: bool = True) -> dict[str, list[dict]]:
+def _local_meeting_busy_by_advisor(db, advisor_ids: list[str], start_iso: str, end_iso: str, remote: bool = True,
+                                   org_id: str | None = None) -> dict[str, list[dict]]:
     """_local_meeting_busy_blocks split per advisor, with one query for all of them."""
     out: dict[str, list[dict]] = {aid: [] for aid in advisor_ids}
     rows = (
@@ -262,6 +276,8 @@ def _local_meeting_busy_by_advisor(db, advisor_ids: list[str], start_iso: str, e
     if remote:
         for aid, blocks in _field_day_blocks(db, advisor_ids, start_iso, end_iso).items():
             out[aid].extend(blocks)
+    for aid, blocks in _off_hours_by_advisor(db, org_id, advisor_ids, start_iso, end_iso).items():
+        out[aid].extend(blocks)
     return out
 
 
@@ -801,7 +817,7 @@ def get_booking_freebusy(token: str, month: str | None = None, range_key: str | 
             if advisor_busy is None:
                 return {"days": [], "ok": False}
             busy.extend(graph_client.reconcile_busy_blocks(db, advisor_busy))
-        busy.extend(_local_meeting_busy_blocks(db, advisor_ids, range_start, range_end, _is_remote(range_row)))
+        busy.extend(_local_meeting_busy_blocks(db, advisor_ids, range_start, range_end, _is_remote(range_row), token_row["org_id"]))
 
         days = []
         today = _now_il()
@@ -832,7 +848,7 @@ def get_booking_freebusy(token: str, month: str | None = None, range_key: str | 
     busy = graph_client.get_freebusy(db, token_row["org_id"], token_row["advisor_id"], range_start, range_end)
     if busy is None:
         return {"days": [], "ok": False}
-    busy = graph_client.reconcile_busy_blocks(db, list(busy)) + _local_meeting_busy_blocks(db, [token_row["advisor_id"]], range_start, range_end)
+    busy = graph_client.reconcile_busy_blocks(db, list(busy)) + _local_meeting_busy_blocks(db, [token_row["advisor_id"]], range_start, range_end, org_id=token_row["org_id"])
 
     days = []
     for d in dates:
@@ -924,7 +940,7 @@ def book_meeting_slot(token: str, body: dict):
         booked_months = fresh_token[0].get("booked_months") or []
         if month in booked_months:
             raise HTTPException(status_code=400, detail="חודש זה כבר אינו פתוח לשריון")
-        busy = outlook_busy + _local_meeting_busy_blocks(db, advisor_ids, day_start, day_end)
+        busy = outlook_busy + _local_meeting_busy_blocks(db, advisor_ids, day_start, day_end, org_id=token_row["org_id"])
         if any(_time_overlaps(start_time, end_time, b["start"][11:16], b["end"][11:16]) for b in busy):
             raise HTTPException(status_code=409, detail=booking_lock.TAKEN_DETAIL)
         try:
@@ -1070,7 +1086,7 @@ def _book_range_slot(db, token_row: dict, range_key: str, body: dict) -> dict:
         if _range_blocking_meeting(db, token_row, range_row, recheck_round=True):
             raise HTTPException(status_code=400, detail="כבר קיימת פגישה מסוג זה בטווח התאריכים הזה")
 
-        local_busy = _local_meeting_busy_by_advisor(db, advisor_ids, day_start, day_end, _is_remote(range_row))
+        local_busy = _local_meeting_busy_by_advisor(db, advisor_ids, day_start, day_end, _is_remote(range_row), token_row["org_id"])
         busy_by_advisor = {aid: outlook_busy[aid] + local_busy[aid] for aid in advisor_ids}
         if uses_policy:
             # "יומן יעיל": the submitted time must be one the rule allows on the advisors'

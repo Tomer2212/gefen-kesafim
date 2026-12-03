@@ -4,6 +4,7 @@ import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { MEETING_SERVICE_TYPE_LABELS, formatDateDMY } from "./taskShared";
 import { DURATION_OPTIONS, formatDuration } from "./ConditionGroupsEditor";
 import { SLOT_LABELS } from "../meetings/meetingCoordinatorSlots";
+import { MONTH_NAMES } from "../rounds/roundsShared";
 
 // Tags school-data writes for the school card's "תיעוד פעולות" log (backend school_activity.py).
 const SURFACE_HEADERS = { headers: { "X-Client-Surface": "task_resolution" } };
@@ -693,6 +694,7 @@ export default function TaskMeetingResolutionModal({
                         {school.authority && <span className="text-slate-400 text-xs">· {school.authority}</span>}
                         {!isClear && !isRemoved && <span className="text-xs text-amber-700">— {unresolvedCount} בעיות</span>}
                         {school.opted_out && <span className="text-xs text-slate-500 bg-slate-100 rounded-full px-2 py-0.5">הוסר מרשימת תפוצה</span>}
+                        {school.capacity_short && <span className="text-xs text-slate-500 bg-slate-100 rounded-full px-2 py-0.5">ליועץ חסר זמן</span>}
                       </span>
                       {!taskId && (
                         <span className="flex items-center gap-2">
@@ -715,6 +717,15 @@ export default function TaskMeetingResolutionModal({
                             <p className="text-xs text-slate-600">
                               <b>לתשומת לב:</b> בית ספר זה ביקש הסרה מרשימת התפוצה ({school.opted_out.email}) ולא יקבל את ההודעה, עד ששדה "סטטוס לקוח" שלו יהפוך ל"פעיל". זו הערה בלבד ואינה חוסמת את יצירת המשימה.
                             </p>
+                          </div>
+                        )}
+                        {school.capacity_short && (
+                          <div className="bg-slate-50 rounded-lg border border-slate-200 p-3 space-y-1">
+                            {school.capacity_short.map(c => (
+                              <p key={`${c.advisor_id}|${c.month}|${c.kind}`} className="text-xs text-slate-600">
+                                <b>לתשומת לב:</b> ל{c.advisor_name || "יועץ"} חסר זמן ב{MONTH_NAMES[c.month] || c.month}{c.kind === "physical" ? " (פגישות פיזיות)" : ""}. הבקשה לבית הספר הזה לא תישלח עד שתאשרו בלוח הסבב, באזור "שעות ליועצים". זו הערה בלבד ואינה חוסמת את יצירת המשימה.
+                              </p>
+                            ))}
                           </div>
                         )}
                         {school.coordinator_missing_contact && (

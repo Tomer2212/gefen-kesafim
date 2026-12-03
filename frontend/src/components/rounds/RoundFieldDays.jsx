@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import axios from "axios";
 import DirectStyleDateInput from "../tasks/DirectStyleDateInput";
 import { formatDateDMY } from "../tasks/taskShared";
+import FieldDayDeleteDialog from "./FieldDayDeleteDialog";
 
 // "ימי שטח" of a round: per advisor with physical schools in it — how much in-person meeting
 // time is still needed, a suggested number of days, and the days set. A physical task of the
@@ -21,6 +22,7 @@ export default function RoundFieldDays({ roundId, exemptIds = [], onExemptChange
   const [error, setError] = useState("");
   const [draftDay, setDraftDay] = useState({}); // {advisor_id: "YYYY-MM-DD"}
   const [busyId, setBusyId] = useState(null);
+  const [deleting, setDeleting] = useState(null); // {id, day, name} — FieldDayDeleteDialog
 
   function load() {
     axios.get(`/rounds/${roundId}/field-days`)
@@ -45,15 +47,6 @@ export default function RoundFieldDays({ roundId, exemptIds = [], onExemptChange
     }
   }
 
-  async function removeDay(id) {
-    setBusyId(id);
-    try {
-      await axios.delete(`/rounds/${roundId}/field-days/${id}`);
-      load();
-    } finally {
-      setBusyId(null);
-    }
-  }
 
   // Removing an advisor who doesn't go out (e.g. the שוטף advisor of a גפן+שוטף school when only
   // the גפן advisor visits): no field days are asked of them, and a physical meeting is offered
@@ -78,6 +71,12 @@ export default function RoundFieldDays({ roundId, exemptIds = [], onExemptChange
 
   return (
     <section aria-labelledby="round-field-days-title" className="flex flex-col gap-2">
+      {/* Every delete asks first, and shows the sent links that still offer the day. */}
+      {deleting && (
+        <FieldDayDeleteDialog fieldDayId={deleting.id} deleteUrl={`/rounds/${roundId}/field-days/${deleting.id}`}
+          title={`יום ${weekday(deleting.day)} ${formatDateDMY(deleting.day)}${deleting.name ? ` · ${deleting.name}` : ""}`}
+          onCancel={() => setDeleting(null)} onDone={() => { setDeleting(null); load(); }} />
+      )}
       <h3 id="round-field-days-title" className="font-bold text-slate-800 text-sm">ימי שטח (פגישות פיזיות)</h3>
       <p className="text-xs text-slate-500">
         בית ספר עם פגישה פיזית יוכל לקבוע רק בימי השטח של היועץ שלו, ובימים האלה לא יוצעו ליועץ פגישות מרחוק באף לינק.
@@ -125,7 +124,7 @@ export default function RoundFieldDays({ roundId, exemptIds = [], onExemptChange
                     <span key={d.id} className="inline-flex items-center gap-1 text-xs bg-violet-50 text-violet-800 rounded-full px-2 py-1">
                       יום {weekday(d.day)} <bdi>{formatDateDMY(d.day)}</bdi>
                       <button type="button" aria-label={`הסרת יום השטח ${formatDateDMY(d.day)}`} disabled={busyId === d.id}
-                        onClick={() => removeDay(d.id)} className="text-violet-500 hover:text-red-600">✕</button>
+                        onClick={() => setDeleting({ id: d.id, day: d.day, name: a.name })} className="text-violet-500 hover:text-red-600">✕</button>
                     </span>
                   ))}
                   <span className="flex items-end gap-1.5">

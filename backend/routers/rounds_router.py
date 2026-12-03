@@ -2,6 +2,7 @@
 Owner/manager only, like the tasks area; every endpoint checks the round belongs to the caller's
 org. Tasks join a round through org_tasks.round_id (set in tasks_router.create_task)."""
 import copy
+import re
 import logging
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -14,11 +15,13 @@ from pydantic import BaseModel
 import booking_lock
 import meeting_plan
 import field_day_plan
+import field_day_links
 import meeting_rounds
 import meeting_rules
 import round_conflicts
 import round_membership
 import task_logic
+import work_hours
 from academic_years import DEFAULT_ACADEMIC_YEAR, get_academic_year_date_range, resolve_inherited_year_admin
 from auth import get_current_user
 from routers import tasks_router as _tasks_router
@@ -65,7 +68,13 @@ class PlanPartIn(BaseModel):
     # the school's own (inside the row's). A school books only inside them (meeting_rounds.assigned_field_day_hours).
     field_day_offer_hours: dict[str, dict[str, list[str]]] | None = None
     field_day_hours: dict[str, dict[str, list[str]]] | None = None
+    # "להחיל" of "מה אם" (meeting_rounds.plan_advisors / plan_length) — this round only.
+    advisor_swap: dict[str, str] | None = None
+    lengths: dict[str, int] | None = None
     offer: bool = False
+
+
+_CAPACITY_KEY = re.compile(r"[0-9a-f-]{36}\|\d{2}\|(remote|physical)")
 
 
 class RoundCreateIn(BaseModel):
@@ -97,6 +106,9 @@ class RoundCreateIn(BaseModel):
     meeting_rules: dict | None = None
     # {meeting_id: bool} - the manager's answers about meetings whose length is unclear.
     counted_meetings: dict[str, bool] = {}
+    # "היצע מול ביקוש" shortages the manager accepted ("ידוע לי") — "advisor|MM|remote|physical":
+    # the daily check (round_capacity_daily) doesn't alert about them again the next morning.
+    capacity_acked_short: list[str] = []
 
 
 class PlanPreviewIn(BaseModel):
@@ -409,6 +421,12 @@ def _build_school_plan(org_id: str, rnd: dict, school_ids: list[str], client: di
     start, end = date.fromisoformat(rnd["start_date"]), date.fromisoformat(rnd["end_date"])
     schools, by_school, year_map, cond = _plan_inputs(org_id, rnd, school_ids)
     checked = _check_meetings(get_admin_client(), schools, by_school, year_map, rnd["academic_year"])
+    org_cache: list = []
+
+    def org_advisors() -> set[str]:  # read once, only when a swap needs checking
+        if not org_cache:
+            org_cache.append({p["id"] for p in get_admin_client().table("profiles").select("id").eq("org_id", org_id).execute().data or []})
+        return org_cache[0]
     out: dict = {}
     missing: list[dict] = []
     for school in schools:
@@ -478,6 +496,12 @@ def _build_school_plan(org_id: str, rnd: dict, school_ids: list[str], client: di
                         continue
                     snap[field] = meeting_rounds.clean_field_day_hours(
                         hours, snap.get(days_field) or {}, snap.get("field_day_offer_hours") if field == "field_day_hours" else None)
+            for field in ("advisor_swap", "lengths"):
+                given = getattr(ans, field) if ans is not None else None
+                kept = given if given is not None else (prev.get(field) if prev and isinstance(prev.get(field), dict) else None)
+                cleaned = _clean_round_override(field, kept, org_advisors if field == "advisor_swap" and kept else None, rnd, start, end)
+                if cleaned:
+                    snap[field] = cleaned
             snap["offer"] = ans.offer if ans is not None else bool(prev and prev.get("offer"))
             if keep_carried and prev and "carried" in prev:
                 snap["carried"] = prev["carried"]
@@ -491,6 +515,18 @@ def _build_school_plan(org_id: str, rnd: dict, school_ids: list[str], client: di
         if missing_parts:
             missing.append({"school_id": sid, "school_name": school.get("name"), "parts": missing_parts})
     return out, missing
+
+
+def _clean_round_override(field: str, value, org_advisors, rnd: dict, start: date, end: date) -> dict | None:
+    """advisor_swap: this org's advisors only, never to oneself; lengths: months of the round, 15–240 minutes."""
+    if not isinstance(value, dict):
+        return None
+    if field == "advisor_swap":
+        ids = org_advisors() if org_advisors else set()
+        return {a: b for a, b in value.items() if isinstance(a, str) and isinstance(b, str) and a != b
+                and a in ids and b in ids} or None
+    months = set(meeting_plan.round_months(rnd["academic_year"], start, end))
+    return {m: int(n) for m, n in value.items() if m in months and isinstance(n, int) and 15 <= n <= 240} or None
 
 
 def _round_parts(meeting_service_type: str | None) -> set[str]:
@@ -563,7 +599,13 @@ def list_rounds(user: Annotated[dict, Depends(get_current_user)], academic_year:
             r["task_count"] = counts.get(r["id"], 0)
     except Exception as exc:
         logger.warning("list_rounds task-count enrichment failed (non-fatal): %s", exc)
-    return rounds
+    return [_without_capacity_data(r) for r in rounds]
+
+
+def _without_capacity_data(rnd: dict) -> dict:
+    """The "שעות ליועצים" check (with "למה?" — calendar event titles) is read only through
+    GET /rounds/{id}/capacity; round lists / details never carry it."""
+    return {k: v for k, v in rnd.items() if k not in ("capacity_snapshot", "capacity_baseline")}
 
 
 @router.post("/")
@@ -620,6 +662,10 @@ def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_
         row["physical_visitors"] = {}  # each meeting's own mark already says who goes
     if manual_entries:
         row["auto_removed"] = manual_entries
+    acked = {k: "short" for k in body.capacity_acked_short[:500]
+             if isinstance(k, str) and _CAPACITY_KEY.fullmatch(k)}
+    if acked:
+        row["capacity_alerted"] = acked
     created = db.table("meeting_rounds").insert(row).execute().data[0]
     if body.draft_id:
         try:
@@ -726,10 +772,12 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
         for p in school["parts"]:
             entry = (marked.get(sid) or {}).get(p["part"]) or {}
             counts = entry.get("months") or {}
-            length = sum((durations.get(sid) or {}).get(f) or 0 for f in _DURATION_FIELDS.get(p["part"], [])) or 60
+            card_len = sum((durations.get(sid) or {}).get(f) or 0 for f in _DURATION_FIELDS.get(p["part"], [])) or 60
+            p = {**p, "advisor_ids": meeting_rounds.plan_advisors(marked, sid, [p["part"]], p["advisor_ids"])}
             for m in entry.get("physical") or []:
                 if m not in by_month:
                     continue
+                length = meeting_rounds.plan_length(marked, sid, [p["part"]], m) or card_len
                 n = max(1, int(counts.get(m) or 1))
                 key = field_day_plan.meeting_key(sid, p["part"], m)
                 assignments[key] = list(((entry.get("field_days") or {}).get(m)) or [])
@@ -798,6 +846,617 @@ def field_days_suggest(body: FieldDaysSuggestIn, user: Annotated[dict, Depends(g
                                            date.fromisoformat(month["end"]), body.hours_per_day)}
 
 
+class BlockedDatesPreviewIn(BaseModel):
+    start_date: str
+    end_date: str
+    school_ids: list[str] = []
+
+
+@router.post("/blocked-dates-preview")
+def blocked_dates_preview(body: BlockedDatesPreviewIn, user: Annotated[dict, Depends(get_current_user)]):
+    """The round setup's "תאריכים חסומים ושעות עבודה" step: the org's blocked dates inside the
+    round's dates, each with how many of the round's schools it blocks (a scoped rule — only the
+    schools whose field matches, like schools_router._find_blocking_rule). Nothing is saved."""
+    from routers.schools_router import BLOCKED_DATE_SCOPE_FIELDS
+
+    _require_manager(user)
+    _validate_dates(body.start_date, body.end_date)
+    db = get_admin_client()
+    ids = list(_org_school_ids(db, user["org_id"], list(dict.fromkeys(body.school_ids))))
+    schools = (db.table("schools").select("id, " + ", ".join(BLOCKED_DATE_SCOPE_FIELDS)).eq("org_id", user["org_id"])
+               .in_("id", ids).execute().data or []) if ids else []
+    rules = (db.table("blocked_dates").select("id, start_date, end_date, reason, scope_field, scope_values")
+             .eq("org_id", user["org_id"]).lte("start_date", body.end_date).gte("end_date", body.start_date)
+             .order("start_date").execute().data or [])
+    out = []
+    for r in rules:
+        field = r.get("scope_field")
+        affected = len(schools) if not field else sum(1 for sc in schools if sc.get(field) in (r.get("scope_values") or []))
+        out.append({**r, "affected": affected})
+    # The round's schools' scope fields: the add form offers their values (BlockedDatesModal).
+    return {"rules": out, "schools": len(schools),
+            "school_fields": [{k: sc.get(k) for k in BLOCKED_DATE_SCOPE_FIELDS} for sc in schools]}
+
+
+class CapacityPreviewIn(FieldDaysPreviewIn):
+    # Here `meetings` holds every meeting of the round (remote too):
+    # {school_id: {part: {"months": {"MM": n}, "physical": ["MM"], "field_day_offer_hours": {...}}}}.
+    hours_per_day: float = field_day_plan.DEFAULT_HOURS_PER_DAY
+    # Editing a round: its own open requests are its demand already, never "other" requests.
+    round_id: str | None = None
+
+
+@router.post("/capacity-preview")
+def capacity_preview(body: CapacityPreviewIn, user: Annotated[dict, Depends(get_current_user)]):
+    """"היצע מול ביקוש" of a round being prepared — see capacity_for. Nothing is saved."""
+    _require_manager(user)
+    return capacity_for(body, user)
+
+
+def _our_meeting_schools(db, org_id: str, blocks: list[dict]) -> dict[str, str]:
+    """{Outlook event id: school name} for the events that are our own meetings (calendar_event_index)
+    — "למה?" names the school instead of the event's title. Non-fatal."""
+    ids = [b["id"] for b in blocks if b.get("id")]
+    if not ids:
+        return {}
+    try:
+        idx = db.table("calendar_event_index").select("external_event_id, meeting_id").in_("external_event_id", ids).execute().data or []
+        if not idx:
+            return {}
+        meetings = {m["id"]: m["school_id"] for m in db.table("meetings").select("id, school_id")
+                    .in_("id", list({r["meeting_id"] for r in idx})).execute().data or []}
+        names = {s["id"]: s.get("name") or "" for s in db.table("schools").select("id, name").eq("org_id", org_id)
+                 .in_("id", list(set(meetings.values()))).execute().data or []} if meetings else {}
+        return {r["external_event_id"]: names.get(meetings.get(r["meeting_id"]), "") for r in idx
+                if meetings.get(r["meeting_id"]) in names}
+    except Exception as exc:
+        logger.warning("capacity details: our meetings lookup failed (non-fatal): %s", exc)
+        return {}
+
+
+def _event_span(b: dict) -> tuple[str, str, str]:
+    """(day, from, to) of an Outlook block — an event running past its first day ends "23:59"."""
+    day = str(b.get("start") or "")[:10]
+    return day, str(b["start"])[11:16], str(b["end"])[11:16] if str(b["end"])[:10] == day else "23:59"
+
+
+def _details_events(outlook: list[dict], local: list[dict], ours: dict[str, str], lo: date, hi: date) -> list[dict]:
+    """The month's busy events for "למה?": Outlook's (a private one without its title; our own
+    meetings by school) + our meetings missing from Outlook. Field days are their own reason."""
+    out, seen = [], set()
+    for b in outlook:
+        day = str(b.get("start") or "")[:10]
+        if not (lo.isoformat() <= day <= hi.isoformat()):
+            continue
+        _d, frm, to = _event_span(b)
+        is_ours = b.get("id") in ours
+        out.append({"id": b.get("id"), "day": day, "from": frm, "to": to, "ours": is_ours,
+                    "private": bool(b.get("private")) and not is_ours,
+                    "title": ours[b["id"]] if is_ours else (None if b.get("private") else b.get("subject"))})
+        seen.add((day, frm, to))
+    for b in local:
+        day, frm, to = str(b["start"])[:10], str(b["start"])[11:16], str(b["end"])[11:16]
+        if not (lo.isoformat() <= day <= hi.isoformat()) or (frm == "00:00" and to == "23:59") or (day, frm, to) in seen:
+            continue
+        seen.add((day, frm, to))
+        out.append({"id": None, "day": day, "from": frm, "to": to, "ours": True, "private": False, "title": None})
+    return sorted(out, key=lambda e: (e["day"], e["from"]))
+
+
+def round_capacity_body(rnd: dict) -> "CapacityPreviewIn":
+    """The capacity check's input for a stored round (by the work plan): its dates, requirement,
+    exclusions and school_plan (months / physical / field-day hours); its own open requests are its
+    demand, never "other" ones (round_id)."""
+    return CapacityPreviewIn(
+        academic_year=rnd["academic_year"], start_date=rnd["start_date"], end_date=rnd["end_date"],
+        school_ids=meeting_rounds.round_school_ids(rnd), requirement=rnd.get("requirement") or {},
+        advisor_exclusions=rnd.get("advisor_exclusions") or {}, meetings=rnd.get("school_plan") or {}, round_id=rnd["id"])
+
+
+def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = False, sim: dict | None = None,
+                 only_advisors: set[str] | None = None, outlook_cache: dict | None = None) -> dict:
+    """Per advisor and month (round_capacity.py): the hours of remote / in-person meetings the round
+    asks of them and still aren't booked (and the meetings of advisors who book their own, and
+    other open requests of other tasks) against their free calendar time / field-day hours. One
+    Outlook read per advisor for the round's dates. `user` = the caller, or the org's owner-like
+    context for the daily check (round_capacity_daily).
+    with_details (the daily check only — never returned to a page as is): each remote / physical row
+    also gets `details` — what its numbers are made of (free minutes per day, the calendar's events,
+    blocked dates, field days, working week, the round's booked meetings) — for "למה?"
+    (round_capacity_why). A private event's title is never kept.
+    sim / only_advisors / outlook_cache: "מה אם" (round_capacity_sim) — `sim` changes only the input
+    in memory (advisor of a part, meeting length, "as if" field days, calendar events ignored; plan
+    changes come in `body.meetings`), only_advisors limits the Outlook reads and the answer, and
+    outlook_cache shares the Outlook reads between the "before" and "after" runs. With `sim`, each
+    row also gets `contributions` (the round's meetings it is made of)."""
+    import graph_client
+    import round_capacity
+    import booking_requests
+    from routers.meeting_booking_router import _local_meeting_busy_by_advisor, _now_il
+
+    _validate_dates(body.start_date, body.end_date)
+    start, end = date.fromisoformat(body.start_date), date.fromisoformat(body.end_date)
+    db = get_admin_client()
+    org_id = user["org_id"]
+    ids = sorted(_org_school_ids(db, org_id, list(dict.fromkeys([*body.school_ids, *body.meetings]))))
+    preview = physical_preview(PhysicalPreviewIn(
+        academic_year=body.academic_year, start_date=body.start_date, end_date=body.end_date,
+        school_ids=ids, requirement=body.requirement, advisor_exclusions=body.advisor_exclusions), user) if ids else {"schools": []}
+    exclusions = _clean_exclusions(db, org_id, body.advisor_exclusions) or {}
+    schools, booked_meetings, year_map, _g, _c = task_logic._fetch_schools_and_meetings(
+        org_id, body.academic_year, only_school_ids=ids, meetings_from=body.start_date) if ids else ([], [], {}, {}, {})
+
+    # A month of the round that already ended is no longer checked: its time is gone (no supply), so
+    # a meeting it still misses would read as a shortage no one can fix any more.
+    today_il = _now_il().date()
+    months = [m for m in meeting_plan.round_months(body.academic_year, start, end)
+              if min(meeting_plan.month_end(body.academic_year, m), end) >= today_il]
+    # A meeting already booked in the round is in the calendar (busy) and fills one of the month's
+    # meetings — counting it as demand too would count it twice.
+    booked: dict[tuple[str, str, str], int] = {}
+    booked_rows: dict[tuple[str, str, str], list[dict]] = {}
+    for mt in booked_meetings:
+        day = (mt.get("meeting_date") or "")[:10]
+        if not day or day > body.end_date:
+            continue
+        for part, types in meeting_plan.PART_MEETING_TYPES.items():
+            if mt.get("meeting_service_type") in types:
+                k = (mt["school_id"], part, day[5:7])
+                booked[k] = booked.get(k, 0) + 1
+                booked_rows.setdefault(k, []).append({"id": mt.get("id"), "date": day})
+    def still_needed(sid, part, month, n):
+        return max(0, int(n) - booked.get((sid, part, month), 0))
+    windows = {m: (max(meeting_plan.month_date(body.academic_year, m), start), min(meeting_plan.month_end(body.academic_year, m), end))
+               for m in months}
+    card_length = lambda sid, part: sum((year_map.get(sid) or {}).get(f) or 0 for f in _DURATION_FIELDS.get(part, [])) or 60
+    sim = sim or {}
+
+    def length_of(sid, part, advisor_ids=(), month=None):
+        return meeting_rounds.plan_length(body.meetings, sid, [part], month) or card_length(sid, part)
+    contributions: dict[tuple[str, str, str], list[dict]] = {}
+
+    demand: dict[tuple[str, str, str], int] = {}  # (advisor, month, remote|physical|self) → minutes
+    min_len: dict[str, int] = {}
+    school_names = {s["id"]: s.get("name") or "" for s in schools}
+    # (advisor, month, remote|physical) → the round's meetings already booked there (for "למה?").
+    line_booked: dict[tuple[str, str, str], list[dict]] = {}
+    hours_by_advisor_day: dict[str, dict[str, list]] = {}
+    def add(aid, month, kind, minutes):
+        demand[(aid, month, kind)] = demand.get((aid, month, kind), 0) + minutes
+
+    for school in preview["schools"]:
+        sid = school["school_id"]
+        for p in school["parts"]:
+            entry = (body.meetings.get(sid) or {}).get(p["part"]) or {}
+            p = {**p, "advisor_ids": meeting_rounds.plan_advisors(body.meetings, sid, [p["part"]], p["advisor_ids"])}
+            physical = set(entry.get("physical") or [])
+            for m, n in (entry.get("months") or {}).items():
+                if m not in windows:
+                    continue
+                length = length_of(sid, p["part"], p["advisor_ids"], m)
+                if with_details:
+                    for b in booked_rows.get((sid, p["part"], m), []):
+                        for aid in p["advisor_ids"]:
+                            line_booked.setdefault((aid, m, "physical" if m in physical else "remote"), []).append(
+                                {**b, "school": school_names.get(sid) or school.get("school_name") or ""})
+                n = still_needed(sid, p["part"], m, n or 0)
+                if not n:
+                    continue
+                kind = "physical" if m in physical else "remote"
+                for aid in p["advisor_ids"]:
+                    add(aid, m, kind, int(n) * length)
+                    if sim:
+                        contributions.setdefault((aid, m, kind), []).append(
+                            {"school_id": sid, "school": school_names.get(sid) or "", "part": p["part"], "count": int(n),
+                             "length": length, "advisor_ids": p["advisor_ids"]})
+                    if kind == "remote":
+                        min_len[aid] = min(min_len.get(aid, length), length)
+                    else:
+                        for day, pair in (((entry.get("field_day_offer_hours") or {}).get(m)) or {}).items():
+                            hours_by_advisor_day.setdefault(aid, {}).setdefault(day, []).append(pair)
+    # Advisors who book their own meetings: the card's plan for those parts still takes their time.
+    for school in schools:
+        sid = school["id"]
+        year_row = year_map.get(sid) or {}
+        for part in task_logic.meeting_parts(year_row.get("service_type")):
+            own = [a for a in meeting_rounds._advisor_ids_for(school, [part]) if task_logic._excluded_from(exclusions, a, part)]
+            if not own:
+                continue
+            per_month = meeting_plan.months_in(year_row.get("meeting_plan"), part, body.academic_year, start, end)
+            for m, n in per_month.items():
+                n = still_needed(sid, part, m, n or 0) if m in windows else 0
+                if n:
+                    for aid in own:
+                        add(aid, m, "self", int(n) * length_of(sid, part))
+                        min_len[aid] = min(min_len.get(aid, length_of(sid, part)), length_of(sid, part))
+
+    advisor_ids = sorted({aid for aid, _m, _k in demand})
+    names: dict[str, str] = {}
+    if advisor_ids:
+        names = {p["id"]: p.get("full_name") or p.get("email") or ""
+                 for p in db.table("profiles").select("id, full_name, email").eq("org_id", org_id).in_("id", advisor_ids).execute().data or []}
+    advisor_ids = [a for a in advisor_ids if a in names]  # this org's only
+    if only_advisors is not None:
+        advisor_ids = [a for a in advisor_ids if a in only_advisors]
+
+    # Other open requests (other tasks / rounds / direct coordination), not yet filled.
+    other: dict[tuple[str, str], int] = {}
+    if advisor_ids:
+        try:
+            rows = db.rpc("pending_booking_demand", {"p_org_id": org_id, "p_advisor_ids": advisor_ids,
+                                                     "p_from": body.start_date, "p_to": body.end_date}).execute().data or []
+            filled = booking_requests.requests_already_filled(db, rows)
+            for r in rows:
+                rr = r.get("range_row") or {}
+                if (str(r["token_id"]), r["range_key"]) in filled or (body.round_id and str(rr.get("round_id") or "") == body.round_id):
+                    continue
+                spread = round_capacity.spread_over_months(rr.get("start_date"), rr.get("end_date"), int(rr.get("duration_minutes") or 60), windows)
+                for aid in r.get("advisor_ids") or []:
+                    for m, minutes in spread.items():
+                        other[(aid, m)] = other.get((aid, m), 0) + minutes
+        except Exception as exc:
+            logger.warning("capacity_preview: other open requests failed (non-fatal): %s", exc)
+
+    # Supply.
+    now = _now_il()
+    today, now_min = now.date(), now.hour * 60 + now.minute
+    blocked: set[str] = set()
+    try:
+        for r in (db.table("blocked_dates").select("start_date, end_date, scope_field").eq("org_id", org_id)
+                  .lte("start_date", body.end_date).gte("end_date", body.start_date).execute().data or []):
+            if r.get("scope_field"):
+                continue  # a school-scoped rule doesn't take an advisor's day
+            d, last = date.fromisoformat(r["start_date"][:10]), date.fromisoformat(r["end_date"][:10])
+            while d <= last:
+                blocked.add(d.isoformat())
+                d += timedelta(days=1)
+    except Exception as exc:
+        logger.warning("capacity_preview: blocked dates failed (non-fatal): %s", exc)
+    wh = work_hours.fetch(db, org_id)
+    connection = graph_client.get_org_connection(db, org_id)
+    connected = bool(connection and connection.get("status") == "connected")
+    range_from, range_to = f"{max(start, today).isoformat()}T00:00:00", f"{body.end_date}T23:59:59"
+    local = _local_meeting_busy_by_advisor(db, advisor_ids, range_from, range_to, True) if advisor_ids else {}
+    for aid, extra in (sim.get("field_days") or {}).items():  # "as if" field days: no remote meeting that day
+        if aid in local:
+            local[aid] = local[aid] + [{"start": f"{d['day']}T00:00:00", "end": f"{d['day']}T23:59:00"} for d in extra]
+    field_days: dict[str, list[str]] = {}
+    if advisor_ids:
+        for r in (db.table("advisor_field_days").select("advisor_id, day").eq("org_id", org_id).in_("advisor_id", advisor_ids)
+                  .gte("day", max(start, today).isoformat()).lte("day", body.end_date).execute().data or []):
+            field_days.setdefault(r["advisor_id"], []).append(r["day"][:10])
+    for aid, extra in (sim.get("field_days") or {}).items():
+        for d in extra:
+            if d["day"] not in field_days.get(aid, []):
+                field_days.setdefault(aid, []).append(d["day"])
+            if d.get("from") and d.get("to"):
+                hours_by_advisor_day.setdefault(aid, {}).setdefault(d["day"], []).append([d["from"], d["to"]])
+
+    out = []
+    for aid in advisor_ids:
+        outlook = None
+        if connected and any(demand.get((aid, m, k)) or other.get((aid, m)) for m in months for k in ("remote", "self")) \
+                and graph_client._resolve_advisor_email(db, org_id, aid):
+            if outlook_cache is not None and aid in outlook_cache:
+                outlook = outlook_cache[aid]
+            else:
+                busy = graph_client.get_freebusy(db, org_id, aid, range_from, range_to)
+                outlook = graph_client.reconcile_busy_blocks(db, busy) if busy is not None else None
+                if outlook_cache is not None:
+                    outlook_cache[aid] = outlook
+            ignored = set((sim.get("ignore_events") or {}).get(aid) or [])
+            if outlook is not None and ignored:
+                outlook = [b for b in outlook if _event_span(b) not in ignored]
+        ours = _our_meeting_schools(db, org_id, outlook) if with_details and outlook else {}
+        week = work_hours.advisor_week(wh, aid)
+        rows = []
+        for m in months:
+            lo, hi = windows[m]
+            remote_demand = demand.get((aid, m, "remote"), 0) + demand.get((aid, m, "self"), 0)
+            if remote_demand or other.get((aid, m)):
+                supply, free_by_day = None, None
+                if outlook is not None:
+                    dates = round_capacity.working_dates(lo, hi, today, blocked, week)
+                    free_by_day = round_capacity.free_by_day(dates, outlook + (local.get(aid) or []), min_len.get(aid, 60),
+                                                             today.isoformat(), now_min, week)
+                    supply = sum(free_by_day.values())
+                for kind in ("remote", "self"):
+                    if demand.get((aid, m, kind)) or (kind == "remote" and other.get((aid, m))):
+                        row = {"month": m, "kind": kind, "demand_min": demand.get((aid, m, kind), 0),
+                               "other_demand_min": other.get((aid, m), 0) if kind == "remote" else 0,
+                               "supply_min": supply}
+                        if sim:
+                            row["contributions"] = contributions.get((aid, m, kind), [])
+                            if kind == "remote" and outlook is not None:
+                                ours_sim = _our_meeting_schools(db, org_id, outlook)
+                                row["events"] = [{k: e[k] for k in ("day", "from", "to", "title", "private", "ours")}
+                                                 for e in _details_events(outlook, [], ours_sim, lo, hi) if not e["ours"]]
+                        if with_details and kind == "remote" and free_by_day is not None:
+                            row["details"] = {
+                                "today": today.isoformat(), "days": free_by_day,
+                                "events": _details_events(outlook, local.get(aid) or [], ours, lo, hi),
+                                "blocked": sorted(d for d in blocked if lo.isoformat() <= d <= hi.isoformat()),
+                                "field_days": sorted(d for d in field_days.get(aid, []) if lo.isoformat() <= d <= hi.isoformat()),
+                                "week": week,
+                                "round_min": demand.get((aid, m, "remote"), 0), "self_min": demand.get((aid, m, "self"), 0),
+                                "other_min": other.get((aid, m), 0),
+                                "booked": line_booked.get((aid, m, "remote"), []),
+                            }
+                        rows.append(row)
+            if demand.get((aid, m, "physical")):
+                days = [d for d in field_days.get(aid, []) if lo.isoformat() <= d <= hi.isoformat()]
+                row = {"month": m, "kind": "physical", "demand_min": demand[(aid, m, "physical")], "other_demand_min": 0,
+                       "supply_min": round_capacity.physical_supply(days, hours_by_advisor_day.get(aid, {}), body.hours_per_day),
+                       "field_days": len(days)}
+                if sim:
+                    row["contributions"] = contributions.get((aid, m, "physical"), [])
+                    row["field_day_dates"] = sorted(days)
+                if with_details:
+                    row["details"] = {
+                        "today": today.isoformat(),
+                        "days": {d: round_capacity.physical_supply([d], hours_by_advisor_day.get(aid, {}), body.hours_per_day) for d in days},
+                        "round_min": demand[(aid, m, "physical")],
+                        "booked": line_booked.get((aid, m, "physical"), []),
+                    }
+                rows.append(row)
+        # Remote and "self" share one calendar: judged together.
+        for m in months:
+            shared = [r for r in rows if r["month"] == m and r["kind"] in ("remote", "self")]
+            total = sum(r["demand_min"] + r["other_demand_min"] for r in shared)
+            for r in shared:
+                r["status"] = round_capacity.status(total, r["supply_min"])
+        for r in rows:
+            if r["kind"] == "physical":
+                r["status"] = round_capacity.status(r["demand_min"], r["supply_min"])
+        if rows:
+            out.append({"id": aid, "name": names.get(aid, ""), "rows": rows})
+    return {"months": [{"month": m, "start": windows[m][0].isoformat(), "end": windows[m][1].isoformat()} for m in months],
+            "advisors": out, "calendar_connected": connected,
+            "work_hours": {"days": work_hours.org_week(wh), "advisor_overrides": len((wh or {}).get("advisors") or {})}}
+
+
+@router.get("/{round_id}/capacity")
+def get_round_capacity(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """The round's last "היצע מול ביקוש" check (round_capacity_daily) — no Outlook read here."""
+    _require_manager(user)
+    db = get_admin_client()
+    rnd = _get_round(db, user, round_id)
+    return {"snapshot": rnd.get("capacity_snapshot"), "checked_at": rnd.get("capacity_checked_at"),
+            "plan_mode": rnd.get("plan_mode"), "overrides": rnd.get("capacity_overrides") or {}}
+
+
+class CapacitySimulateIn(BaseModel):
+    advisor_id: str
+    month: str  # "MM"
+    changes: list[dict] = []
+
+
+def _sim_context(db, user: dict, round_id: str, advisor_id: str) -> tuple[dict, dict, list[str]]:
+    """(round, {org person id: name}, the round's months still open) — or 404 / 422."""
+    rnd = _get_round(db, user, round_id)
+    if rnd.get("plan_mode") != "plan":
+        raise HTTPException(status_code=422, detail="הבדיקה זמינה רק בסבב לפי תוכנית העבודה")
+    people = {p["id"]: p.get("full_name") or p.get("email") or ""
+              for p in db.table("profiles").select("id, full_name, email").eq("org_id", user["org_id"]).execute().data or []}
+    if advisor_id not in people:
+        raise HTTPException(status_code=404, detail="היועץ לא נמצא")
+    from routers.meeting_booking_router import _now_il
+    today, end = _now_il().date(), date.fromisoformat(rnd["end_date"])
+    months = [m for m in meeting_plan.round_months(rnd["academic_year"], date.fromisoformat(rnd["start_date"]), end)
+              if min(meeting_plan.month_end(rnd["academic_year"], m), end) >= today]  # as the check: ended months are out
+    return rnd, people, months
+
+
+def _simulate(user: dict, rnd: dict, body: CapacitySimulateIn, people: dict, months: list[str]) -> dict:
+    """The check before / after body.changes (round_capacity_sim.clean) — one Outlook read per advisor."""
+    import round_capacity_sim
+    base = round_capacity_body(rnd)
+    affected = {body.advisor_id} | {c.get("to_advisor_id") for c in body.changes
+                                     if isinstance(c, dict) and c.get("kind") == "move_advisor" and c.get("to_advisor_id") in people}
+    cache: dict = {}
+    before = capacity_for(base, user, sim={"contrib": True}, only_advisors=affected, outlook_cache=cache)
+    line_rows = [r for a in before["advisors"] if a["id"] == body.advisor_id for r in a["rows"] if r["month"] == body.month]
+    line_parts = sorted({(c["school_id"], c["part"]) for r in line_rows for c in r.get("contributions") or []})
+    sim, meetings, kept, more, rejected = round_capacity_sim.clean(
+        body.changes, plan=rnd.get("school_plan") or {}, months=months, start=rnd["start_date"], end=rnd["end_date"],
+        advisor_id=body.advisor_id, org_advisor_ids=set(people), line_month=body.month, line_parts=line_parts)
+    after = capacity_for(base.model_copy(update={"meetings": meetings}), user, sim=sim, only_advisors=affected | more,
+                         outlook_cache=cache) if kept else before
+    return {"before": before, "after": after, "kept": kept, "rejected": rejected, "meetings": meetings,
+            "line_rows": line_rows, "line_parts": line_parts}
+
+
+def _school_access(db, org_id: str, school_ids: list[str], people: dict) -> dict[str, list[str]]:
+    import round_capacity_sim
+    if not school_ids:
+        return {}
+    try:
+        school_rows = db.table("schools").select("id, restrict_access_to").eq("org_id", org_id).in_("id", school_ids).execute().data or []
+        links = db.table("advisor_schools").select("advisor_id, school_id").in_("school_id", school_ids).execute().data or []
+        return round_capacity_sim.advisors_with_access(school_rows, links, list(people))
+    except Exception as exc:
+        logger.warning("capacity simulate: access lookup failed (non-fatal): %s", exc)
+        return {}
+
+
+def _strip_sim(res: dict) -> dict:
+    return {"months": res["months"], "calendar_connected": res["calendar_connected"],
+            "advisors": [{**a, "rows": [{k: v for k, v in r.items() if k not in ("contributions", "events", "field_day_dates")}
+                                         for r in a["rows"]]} for a in res["advisors"]]}
+
+
+def _sim_statuses(res: dict) -> dict[str, str]:
+    """{"advisor|MM|kind": status} — what the page saw ("seen"), compared again before applying."""
+    import round_capacity_daily
+    return {k: line["status"] for k, line in round_capacity_daily.lines(res).items()}
+
+
+@router.post("/{round_id}/capacity/simulate")
+def simulate_round_capacity(round_id: str, body: CapacitySimulateIn, user: Annotated[dict, Depends(get_current_user)]):
+    """"מה אם" (round_capacity_sim): the check before and after the given changes, for the line's
+    advisor and every advisor a change touches. Nothing is written anywhere."""
+    _require_manager(user)
+    db = get_admin_client()
+    rnd, people, months = _sim_context(db, user, round_id, body.advisor_id)
+    out = _simulate(user, rnd, body, people, months)
+    rows = out["line_rows"]
+    contributions = [{**c, "kind": r["kind"]} for r in rows for c in r.get("contributions") or []]
+    access = _school_access(db, user["org_id"], sorted({c["school_id"] for c in contributions}), people)
+    warnings = [{"kind": "no_access", "school_id": c["school_id"], "advisor_id": c["to_advisor_id"]}
+                for c in out["kept"] if c.get("kind") == "move_advisor" and access
+                and c["to_advisor_id"] not in access.get(c["school_id"], [])]
+    return {
+        "before": _strip_sim(out["before"]), "after": _strip_sim(out["after"]), "rejected": out["rejected"],
+        "warnings": warnings, "seen": _sim_statuses(out["after"]),
+        "options": {
+            "contributions": contributions,
+            "events": next((r.get("events") for r in rows if r.get("events") is not None), []),
+            "field_day_dates": next((r.get("field_day_dates") for r in rows if r["kind"] == "physical"), []),
+            "advisors": [{"id": pid, "name": name} for pid, name in sorted(people.items(), key=lambda x: x[1])],
+            "access": access,
+            "months": list(months),
+        },
+    }
+
+
+class CapacityApplyIn(CapacitySimulateIn):
+    confirm: bool = False            # False = what would happen (nothing written)
+    seen: dict[str, str] = {}        # the "after" statuses the page showed (simulate → seen)
+    seen_drops: list[str] = []       # the conflict ids the confirm window listed
+    grant_access: list[str] = []     # schools to give the new advisor access to
+
+
+@router.post("/{round_id}/capacity/apply")
+def apply_round_capacity(round_id: str, body: CapacityApplyIn, user: Annotated[dict, Depends(get_current_user)]):
+    """"להחיל" (3ב-3ב): saves in the round exactly what "מה אם" tried — its school_plan copy
+    (advisor_swap / lengths / months / physical; the card never changes) through _save_round, a new
+    field day as a real one, and the round's open links follow the new advisor / length in place
+    (round_link_update). A request whose dates or in-person/remote changed is removed as any round
+    edit does (listed first: confirm=False). Refused (409 simulation_changed) when the result is no
+    longer what the page showed. An event "cancelled as if" is never applied (it's the advisor's calendar)."""
+    import round_capacity_daily
+    import round_capacity_sim
+    import round_link_update
+    from routers.schools_router import _create_notifications
+    _require_manager(user)
+    db = get_admin_client()
+    rnd, people, months = _sim_context(db, user, round_id, body.advisor_id)
+    out = _simulate(user, rnd, body, people, months)
+    if out["rejected"]:
+        raise HTTPException(status_code=422, detail={"code": "rejected_changes", "rejected": out["rejected"],
+                                                     "message": "חלק מהשינויים לא מתאימים לסבב — הסירו אותם ונסו שוב."})
+    kept = out["kept"]
+    new_plan = copy.deepcopy(out["meetings"])
+    old_plan = rnd.get("school_plan") or {}
+    field_days = [c for c in kept if c["kind"] == "add_field_day"]
+    for c in field_days:  # the line's in-person meetings with chosen days that month get it too
+        m = c["day"][5:7]
+        for sid, part in out["line_parts"]:
+            e = (new_plan.get(sid) or {}).get(part)
+            if isinstance(e, dict) and m in (e.get("physical") or []) and m in (e.get("field_days") or {}):
+                for f in ("field_days", "field_day_offer"):
+                    e.setdefault(f, {})[m] = sorted(set(e.get(f, {}).get(m) or []) | {c["day"]})
+                if c.get("from") and c.get("to"):
+                    e.setdefault("field_day_offer_hours", {}).setdefault(m, {})[c["day"]] = [c["from"], c["to"]]
+    moves = [c for c in kept if c["kind"] == "move_advisor"]
+    access = _school_access(db, user["org_id"], sorted({c["school_id"] for c in moves}), people)
+    needs_access = [{"school_id": c["school_id"], "advisor_id": c["to_advisor_id"]} for c in moves
+                    if c["to_advisor_id"] not in access.get(c["school_id"], [])]
+    conflicts, _data = round_conflicts.new_conflicts(db, rnd, {**rnd, "school_plan": new_plan})
+    conflicts = round_conflicts.with_names(db, user["org_id"], conflicts) if conflicts else []
+    links = round_link_update.round_links(db, rnd["id"])
+    durations = {r["school_id"]: r for r in (db.table("school_year_admin_data").select(
+        "school_id, meeting_duration_gefen, meeting_duration_current, meeting_duration_district")
+        .eq("academic_year", rnd["academic_year"]).in_("school_id", list({lk["school_id"] for lk in links if lk.get("school_id")}))
+        .execute().data or []) } if links else {}
+    card_length = lambda sid, parts: sum((durations.get(sid) or {}).get(f) or 0 for p in parts for f in _DURATION_FIELDS.get(p, [])) or 60
+    updates = round_link_update.planned_updates(links, old_plan, new_plan, card_length)
+    summary = {
+        "changed_parts": [{"school_id": sid, "part": part} for sid, part in round_capacity_sim.changed_parts(old_plan, new_plan)],
+        "link_updates": len(updates), "drops": conflicts, "needs_access": needs_access,
+        "field_days": [c["day"] for c in field_days],
+        "not_applied": [c for c in kept if c["kind"] == "ignore_event"],
+    }
+    if not body.confirm:
+        return {"preview": summary, "seen": _sim_statuses(out["after"])}
+
+    if _sim_statuses(out["after"]) != body.seen or sorted(c["id"] for c in conflicts) != sorted(body.seen_drops):
+        raise HTTPException(status_code=409, detail={"code": "simulation_changed",
+                                                     "message": "הנתונים השתנו מאז שבדקתם — התוצאה עודכנה. בדקו שוב ואשרו."})
+    missing = [n for n in needs_access if n["school_id"] not in set(body.grant_access)]
+    if missing:
+        raise HTTPException(status_code=422, detail={"code": "needs_access", "needs_access": missing,
+                                                     "message": "ליועץ החדש אין גישה לבית הספר — סמנו \"לתת גישה\" כדי להעביר אליו."})
+    for n in needs_access:
+        db.table("advisor_schools").upsert({"advisor_id": n["advisor_id"], "school_id": n["school_id"]},
+                                           on_conflict="advisor_id,school_id").execute()
+    for c in field_days:
+        db.table("advisor_field_days").upsert({"org_id": user["org_id"], "advisor_id": body.advisor_id, "day": c["day"],
+                                               "round_id": rnd["id"]}, on_conflict="advisor_id,day", ignore_duplicates=True).execute()
+    saved = rnd
+    if new_plan != old_plan:
+        saved = _save_round(db, user, rnd, {"school_plan": new_plan}, {c["id"]: "align" for c in conflicts})
+    changed = round_link_update.apply(db, updates) if updates else 0
+    # The advisors whose meetings moved hear it in the bell.
+    names = {sid: n for sid, n in ((c["school_id"], c["school"]) for r in out["line_rows"] for c in r.get("contributions") or [])}
+    notes = []
+    for c in moves:
+        part = meeting_plan.PART_LABELS.get(c["part"], c["part"])
+        text = f"פגישת {part} של {names.get(c['school_id']) or 'בית ספר'}, לסבב הזה בלבד"
+        notes += [{"recipient_id": c["to_advisor_id"], "type": "round_meeting_reassigned", "ref_id": rnd["id"],
+                   "data": {"title": f"סבב \"{rnd['name']}\": הועברה אליך פגישה", "text": text, "round_id": rnd["id"]}},
+                  {"recipient_id": body.advisor_id, "type": "round_meeting_reassigned", "ref_id": rnd["id"],
+                   "data": {"title": f"סבב \"{rnd['name']}\": הועברה ממך פגישה ל{people.get(c['to_advisor_id']) or 'יועץ אחר'}",
+                            "text": text, "round_id": rnd["id"]}}]
+    _create_notifications(db, notes)
+    try:
+        check = round_capacity_daily.check_round(db, _get_round(db, user, rnd["id"]))
+    except Exception as exc:
+        logger.warning("apply_round_capacity: re-check failed (non-fatal): %s", exc)
+        check = None
+    return {"applied": True, "links_updated": changed, "dropped": len(conflicts),
+            "snapshot": (check or {}).get("snapshot"), "checked_at": (check or {}).get("checked_at"),
+            "overrides": (check or {}).get("overrides")}
+
+
+class CapacityOverrideIn(BaseModel):
+    key: str  # "advisor|MM|remote|physical" — a line of the round's check
+    allow: bool
+
+
+@router.post("/{round_id}/capacity/override")
+def set_round_capacity_override(round_id: str, body: CapacityOverrideIn, user: Annotated[dict, Depends(get_current_user)]):
+    """"לאפשר שליחה בכל זאת": requests of an advisor short of time that month go out anyway
+    (round_capacity_daily.short_keys skips the line). allow=false cancels it."""
+    _require_manager(user)
+    if not _CAPACITY_KEY.fullmatch(body.key):
+        raise HTTPException(status_code=422, detail="שורה לא תקינה")
+    db = get_admin_client()
+    rnd = _get_round(db, user, round_id)
+    overrides = dict(rnd.get("capacity_overrides") or {})
+    if body.allow:
+        overrides[body.key] = {"by": user["id"], "by_name": user.get("full_name") or user.get("email") or "",
+                               "at": datetime.now(timezone.utc).isoformat()}
+    else:
+        overrides.pop(body.key, None)
+    db.table("meeting_rounds").update({"capacity_overrides": overrides}).eq("id", round_id).eq("org_id", user["org_id"]).execute()
+    return {"overrides": overrides}
+
+
+@router.post("/{round_id}/capacity/refresh")
+def refresh_round_capacity(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """"לבדוק עכשיו": the same check as the daily one, stored and alerted the same way."""
+    import round_capacity_daily
+    _require_manager(user)
+    db = get_admin_client()
+    rnd = _get_round(db, user, round_id)
+    if rnd.get("plan_mode") != "plan":
+        raise HTTPException(status_code=422, detail="הבדיקה זמינה רק בסבב לפי תוכנית העבודה")
+    out = round_capacity_daily.check_round(db, rnd)
+    return {"snapshot": out["snapshot"], "checked_at": out["checked_at"], "plan_mode": "plan",
+            "overrides": out["overrides"]}
+
+
 @router.post("/field-days")
 def add_setup_field_days(body: SetupFieldDaysIn, user: Annotated[dict, Depends(get_current_user)]):
     """Field days set while preparing a round (no round yet). They belong to the advisor, like
@@ -826,11 +1485,46 @@ def add_setup_field_days(body: SetupFieldDaysIn, user: Annotated[dict, Depends(g
 
 
 @router.delete("/field-days/{field_day_id}")
-def delete_setup_field_day(field_day_id: str, user: Annotated[dict, Depends(get_current_user)]):
+def delete_setup_field_day(field_day_id: str, user: Annotated[dict, Depends(get_current_user)], confirm_links: bool = False):
+    _require_manager(user)
+    return _delete_field_day(get_admin_client(), user, field_day_id, confirm_links)
+
+
+def _field_day_row(db, user: dict, field_day_id: str) -> dict | None:
+    rows = db.table("advisor_field_days").select("id, advisor_id, day").eq("id", field_day_id).eq("org_id", user["org_id"]).execute().data or []
+    return rows[0] if rows else None
+
+
+def _delete_field_day(db, user: dict, field_day_id: str, confirm_links: bool) -> dict:
+    """An advisor's field day goes — and with it, from every sent link that still offers it
+    (field_day_links). Links are touched only once the manager saw them: without confirm_links,
+    409 field_day_in_links with the list (FieldDayDeleteDialog)."""
+    row = _field_day_row(db, user, field_day_id)
+    if not row:
+        return {"ok": True}
+    day = str(row["day"])[:10]
+    hits = field_day_links.affected(db, user["org_id"], row["advisor_id"], day)
+    if hits and not confirm_links:
+        raise HTTPException(status_code=409, detail={
+            "code": "field_day_in_links", "links": hits,
+            "message": "כבר נשלחו לבתי ספר קישורים שמציעים את היום הזה"})
+    # The links first: if that fails, the day is still there and the delete can simply be retried
+    # (the other way round, a failure would leave links offering a day the advisor no longer has).
+    touched = field_day_links.remove(db, user["org_id"], row["advisor_id"], day) if hits else 0
+    db.table("advisor_field_days").delete().eq("id", field_day_id).eq("org_id", user["org_id"]).execute()
+    return {"ok": True, "links_updated": touched}
+
+
+@router.get("/field-days/{field_day_id}/impact")
+def field_day_impact(field_day_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """What deleting this field day would do to sent links (asked before the delete window)."""
     _require_manager(user)
     db = get_admin_client()
-    db.table("advisor_field_days").delete().eq("id", field_day_id).eq("org_id", user["org_id"]).execute()
-    return {"ok": True}
+    row = _field_day_row(db, user, field_day_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="יום השטח לא נמצא")
+    return {"day": str(row["day"])[:10], "advisor_id": row["advisor_id"],
+            "links": field_day_links.affected(db, user["org_id"], row["advisor_id"], str(row["day"])[:10])}
 
 
 @router.post("/physical-check")
@@ -1152,7 +1846,7 @@ def get_round(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
             result["tasks"] = sorted(full, key=lambda t: t.get("created_at") or "", reverse=True)
     except Exception as exc:
         logger.warning("get_round task enrichment failed (non-fatal): %s", exc)
-    return {"round": rnd, **result, "advisor_names": advisor_names}
+    return {"round": _without_capacity_data(rnd), **result, "advisor_names": advisor_names}
 
 
 @router.patch("/{round_id}")
@@ -1545,9 +2239,9 @@ def add_round_field_days(round_id: str, body: FieldDaysIn, user: Annotated[dict,
 
 
 @router.delete("/{round_id}/field-days/{field_day_id}")
-def delete_round_field_day(round_id: str, field_day_id: str, user: Annotated[dict, Depends(get_current_user)]):
+def delete_round_field_day(round_id: str, field_day_id: str, user: Annotated[dict, Depends(get_current_user)],
+                           confirm_links: bool = False):
     _require_manager(user)
     db = get_admin_client()
     _get_round(db, user, round_id)
-    db.table("advisor_field_days").delete().eq("id", field_day_id).eq("org_id", user["org_id"]).execute()
-    return {"ok": True}
+    return _delete_field_day(db, user, field_day_id, confirm_links)

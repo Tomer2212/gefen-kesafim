@@ -76,13 +76,15 @@ def create_direct_booking_token(db, org_id: str, school_id: str, advisor_ids: li
         "draft_id": None,
         "task_id": task_id,
         "months": [],
-        "scheduling_window": {
-            "days_of_week": DIRECT_BOOKING_DAYS_OF_WEEK,
-            "start_hour": DIRECT_BOOKING_START_HOUR,
-            "end_hour": DIRECT_BOOKING_END_HOUR,
-        },
+        # The org's working hours (work_hours.py; none set = Sun–Thu 08:00–16:00, as always).
+        "scheduling_window": _org_link_window(db, org_id),
         "date_ranges": ranges,
         "token": token,
         "expires_at": expires_at.isoformat(),
     }).execute()
     return res.data[0]
+
+
+def _org_link_window(db, org_id: str) -> dict:
+    import work_hours  # work_hours reads this module's defaults
+    return work_hours.link_window(work_hours.fetch(db, org_id))

@@ -51,6 +51,10 @@ def test_request_states():
     assert expired["request"]["open"] is False
     assert status(msg={**sent, "status": "failed"})["status"] == "problem"
     assert status(note={"skip_reason": "missing_contact"})["status"] == "problem"
+    # Held because its advisor is short of time: the dashboard sends it again through that task.
+    held = status(note={"skip_reason": "capacity_short", "task_id": "t9"})
+    assert held["status"] == "problem" and held["problem"] == "capacity_short" and held["held_task_id"] == "t9"
+    assert status(note={"skip_reason": "missing_contact", "task_id": "t9"})["held_task_id"] is None
 
 
 def test_by_service_separate_is_partial_then_booked():

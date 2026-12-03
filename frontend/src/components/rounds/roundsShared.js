@@ -42,6 +42,13 @@ export const ROUND_PROBLEM_LABELS = {
   advisor_pending: "יועץ מלווה טרם הוגדר",
   opted_out: "הוסר/ה מרשימת התפוצה",
   missing_plan: "חסרה תוכנית עבודה — יש למלא כמה פגישות",
+  capacity_short: "ליועץ חסר זמן — לא נשלח",
+};
+
+// Month names by "MM" (a round's months).
+export const MONTH_NAMES = {
+  "09": "ספטמבר", "10": "אוקטובר", "11": "נובמבר", "12": "דצמבר", "01": "ינואר", "02": "פברואר",
+  "03": "מרץ", "04": "אפריל", "05": "מאי", "06": "יוני", "07": "יולי", "08": "אוגוסט",
 };
 
 // A round "לפי תוכנית" — the parts a school's need is made of (backend/meeting_plan.py PART_LABELS).

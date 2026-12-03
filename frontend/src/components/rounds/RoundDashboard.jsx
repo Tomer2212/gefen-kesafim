@@ -6,6 +6,7 @@ import { useTasks } from "../../context/TasksContext";
 import TaskCreateWizard from "../tasks/TaskCreateWizard";
 import RoundFieldDays from "./RoundFieldDays";
 import RoundSetupScreen from "./RoundSetupScreen";
+import RoundCapacitySection from "./RoundCapacitySection";
 import RoundConflictsModal, { EXCEPTION_KIND_LABELS, useRoundSave } from "./RoundConflictsModal";
 import { RoundMembershipList, membershipReasons } from "./RoundMembershipAlerts";
 import PartExclusionsModal, { partExclusionsSavedNotice } from "./PartExclusionsModal";
@@ -17,6 +18,7 @@ import {
   PLAN_PART_LABELS,
   MEETING_KIND_ORDER, meetingKindOf, meetingKindLabel,
   marksPerMeeting,
+  MONTH_NAMES,
 } from "./roundsShared";
 
 // One "סבב פגישות": where every school stands, what to do next, and the round's tasks.
@@ -86,8 +88,12 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   const [audienceDiff, setAudienceDiff] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [capacityShort, setCapacityShort] = useState(false); // "שעות ליועצים": some advisor short of time
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  // Schools whose reminder was held because their advisor is short of time that month
+  // ("שעות ליועצים"): [{taskId, school_id, school_name, advisors, months, partial}].
+  const [capacityHeld, setCapacityHeld] = useState([]);
   const [syncExclusionsOpen, setSyncExclusionsOpen] = useState(false); // "עדכן לפי הסבב" confirm
   const [showNoAdvisor, setShowNoAdvisor] = useState(false); // "ללא יועץ בכרטיס" row expanded
   const [coordinatorChoices, setCoordinatorChoices] = useState([]); // [{taskId, conflicts}] — reminders held for a גפן/שוטף coordinator choice
@@ -123,7 +129,9 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   const stale = schools.filter(s => WAITING.has(s.status) && daysSince(s.request?.sent_at) >= STALE_REQUEST_DAYS);
   const untouched = schools.filter(s => s.status === "untouched");
   const partial = schools.filter(s => s.status === "partial");
-  const problems = schools.filter(s => s.status === "problem");
+  // Held because their advisor is short of time — sent again from their own line below.
+  const capacityWaiting = schools.filter(s => s.held_task_id);
+  const problems = schools.filter(s => s.status === "problem" && !s.held_task_id);
   // Still missing a meeting with no live request asking for it — nothing happens unless a task is made.
   const noRequest = schools.filter(s => s.needs_request);
 
@@ -232,27 +240,81 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
 
   async function sendReminders(rows) {
     const byTask = {};
-    for (const s of rows) if (s.request?.task_id) (byTask[s.request.task_id] ||= []).push(s.school_id);
+    for (const s of rows) {
+      const taskId = s.request?.task_id || s.held_task_id;
+      if (taskId) (byTask[taskId] ||= []).push(s.school_id);
+    }
     setBusy(true);
     let sent = 0;
     let stillSending = 0;
     const needChoice = []; // [{taskId, conflicts}] — combined גפן+שוטף meetings whose coordinator must be chosen
+    const held = [];
     try {
       for (const [taskId, ids] of Object.entries(byTask)) {
         try {
           const r = await axios.post(`/tasks/${taskId}/send`, { only_school_ids: ids });
           sent += r.data?.queued || 0;
+          for (const h of r.data?.capacity_held || []) held.push({ ...h, taskId });
         } catch (e) {
           if (e.response?.data?.detail?.send_in_progress) stillSending += ids.length;
           sent += e.response?.data?.detail?.queued || 0;
           const conflicts = e.response?.data?.detail?.coordinator_conflicts || [];
           if (conflicts.length) needChoice.push({ taskId, conflicts });
+          for (const h of e.response?.data?.detail?.capacity_held || []) held.push({ ...h, taskId });
         }
       }
+      setCapacityHeld(held.filter(h => !h.sent_rest));
       setNotice(`נשלחו ${sent} תזכורות (באותו נוסח של כל משימה, עם קישור חדש).`
         + (stillSending ? ` ${stillSending} בתי ספר לא קיבלו תזכורת כי השליחה הקודמת אליהם עדיין מתבצעת — נסו שוב בעוד כמה דקות.` : "")
         + (needChoice.length ? ` ${needChoice.flatMap(c => c.conflicts).length} בתי ספר ממתינים לבחירה למי לשלוח.` : ""));
       setCoordinatorChoices(needChoice);
+      load();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // "יועץ לסבב" / "אורך לסבב" ("להחיל" of "מה אם") → back to the card: the same apply endpoint with
+  // a "reset" change (nothing else changes; its open links go back to the card's advisor / length).
+  async function resetRoundPart(school, part, entry) {
+    const body = {
+      advisor_id: Object.values(entry.advisor_swap || {})[0] || school.advisor_ids?.[0],
+      month: Object.keys(entry.lengths || {})[0] || Object.keys(entry.months || {})[0] || "",
+      changes: [{ kind: "reset", school_id: school.school_id, part }],
+    };
+    setBusy(true);
+    try {
+      const p = await axios.post(`/rounds/${roundId}/capacity/apply`, body);
+      const r = await axios.post(`/rounds/${roundId}/capacity/apply`, {
+        ...body, confirm: true, seen: p.data.seen, seen_drops: (p.data.preview.drops || []).map(d => d.id),
+      });
+      setNotice(`${school.school_name}: חזר ליועץ ולאורך שבכרטיס.${r.data.links_updated ? ` ${r.data.links_updated} בקשות שכבר נשלחו עודכנו.` : ""}`);
+      load();
+    } catch (e) {
+      setNotice(e.response?.data?.detail?.message || "הפעולה נכשלה — נסו שוב.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // "לשלוח עכשיו רק את שאר הפגישות": a held school that also has a meeting with an advisor who
+  // isn't short gets only that one now (capacity_mode send_rest); the rest waits.
+  async function sendRestNow() {
+    const byTask = {};
+    for (const h of capacityHeld) if (h.partial) (byTask[h.taskId] ||= []).push(h.school_id);
+    setBusy(true);
+    let sent = 0;
+    try {
+      for (const [taskId, ids] of Object.entries(byTask)) {
+        try {
+          const r = await axios.post(`/tasks/${taskId}/send`, { only_school_ids: ids, capacity_mode: "send_rest" });
+          sent += r.data?.queued || 0;
+        } catch (e) {
+          sent += e.response?.data?.detail?.queued || 0;
+        }
+      }
+      setCapacityHeld(prev => prev.filter(h => !h.partial));
+      setNotice(`נשלחו ${sent} תזכורות עם שאר הפגישות בלבד. הפגישות עם היועץ שחסר לו זמן עדיין לא נשלחו.`);
       load();
     } finally {
       setBusy(false);
@@ -501,6 +563,10 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
           <button type="button" disabled={busy} onClick={() => startTask([])} className="btn-blue text-sm px-4 py-2 disabled:opacity-50 disabled:cursor-not-allowed">+ משימה חדשה בסבב</button>
           {rnd.criteria && <button type="button" disabled={busy} onClick={previewAudience} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">עדכון רשימת בתי הספר</button>}
           <button type="button" onClick={() => setEditing(true)} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">עריכת הסבב</button>
+          {rnd.plan_mode === "plan" && (
+            // Straight to the "ימי שטח" board; saving goes through the round's approval window as usual.
+            <button type="button" onClick={() => setEditing("fielddays")} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">עריכת ימי השטח</button>
+          )}
           <button type="button" onClick={exportExcel} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">ייצוא לאקסל</button>
           <button type="button" disabled={busy} onClick={() => patchRound({ status: rnd.status === "closed" ? "active" : "closed" })} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">
             {rnd.status === "closed" ? "פתיחה מחדש" : "סגירת הסבב"}
@@ -513,6 +579,29 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
         <p role="status" className="text-sm bg-blue-50 text-blue-800 rounded-lg px-3 py-2 flex justify-between">
           {notice}<button type="button" aria-label="סגירת ההודעה" onClick={() => setNotice("")}>✕</button>
         </p>
+      )}
+
+      {capacityHeld.length > 0 && (
+        <div role="alert" className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 flex flex-col gap-2 text-sm text-red-900">
+          <span className="flex justify-between gap-2">
+            <span>
+              <b>{capacityHeld.length}</b> בתי ספר לא קיבלו תזכורת, כי ליועץ שלהם חסר זמן ביומן בחודש הזה:{" "}
+              {capacityHeld.map(h => `${h.school_name} (${(h.advisors || []).filter(Boolean).join(", ") || "יועץ"} · ${(h.months || []).map(m => MONTH_NAMES[m] || m).join(", ")})`).join("; ")}.
+            </span>
+            <button type="button" aria-label="סגירת ההודעה" onClick={() => setCapacityHeld([])}>✕</button>
+          </span>
+          <span className="flex flex-wrap gap-2">
+            <button type="button" className={ACTION_BTN}
+              onClick={() => document.getElementById("round-capacity")?.scrollIntoView({ behavior: "smooth", block: "start" })}>
+              לאפשר בכל זאת
+            </button>
+            {capacityHeld.some(h => h.partial) && (
+              <button type="button" disabled={busy} className={ACTION_BTN} onClick={sendRestNow}>
+                לשלוח עכשיו רק את שאר הפגישות ({capacityHeld.filter(h => h.partial).length} בתי ספר)
+              </button>
+            )}
+          </span>
+        </div>
       )}
 
       {autoUndecided.length > 0 && (
@@ -534,6 +623,13 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
             {autoKept.map(s => <li key={s.school_id}>{s.name} — נשאר בסבב לפי החלטה ({membershipReasons(s.reasons)})</li>)}
           </ul>
         </details>
+      )}
+      {capacityShort && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800">
+          <span><b>לחלק מהיועצים חסר זמן לפגישות בסבב.</b> בתי ספר עלולים לא למצוא מועד פנוי.</span>
+          <button type="button" onClick={() => document.getElementById("round-capacity")?.scrollIntoView({ behavior: "smooth" })}
+            className="text-xs px-3 py-1.5 rounded-lg bg-red-600 text-white hover:bg-red-700">לפרטים</button>
+        </div>
       )}
       {taskConflicts.conflicts.length > 0 && (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800">
@@ -624,7 +720,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
         </div>
       </div>
 
-      {(untouched.length > 0 || partial.length > 0 || stale.length > 0 || problems.length > 0 || noRequest.length > 0) && (
+      {(untouched.length > 0 || partial.length > 0 || stale.length > 0 || problems.length > 0 || capacityWaiting.length > 0 || noRequest.length > 0) && (
         <section aria-labelledby="round-actions-title" className="bg-amber-50/60 border border-amber-200 rounded-xl p-4 flex flex-col gap-2 text-sm">
           <h3 id="round-actions-title" className="font-bold text-slate-800">מה עושים עכשיו</h3>
           {noRequest.length > 0 && (
@@ -706,6 +802,17 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
               </span>
             </div>
           )}
+          {capacityWaiting.length > 0 && (
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span>
+                <b>{capacityWaiting.length}</b> בתי ספר עוד לא קיבלו בקשה, כי ליועץ שלהם חסר זמן ביומן. אחרי שמפנים זמן או מאשרים ב"שעות ליועצים", אפשר לשלוח.
+              </span>
+              <span className="flex gap-2">
+                <button type="button" onClick={() => showInTable("problem")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
+                <button type="button" disabled={busy} onClick={() => sendReminders(capacityWaiting)} className={ACTION_BTN}>שלח להם עכשיו</button>
+              </span>
+            </div>
+          )}
           {problems.length > 0 && (
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <span><b>{problems.length}</b> בתי ספר עם בעיה (חסר איש קשר, סוג שירות, או שליחה שנכשלה).</span>
@@ -782,6 +889,11 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
       {(rnd.physical_school_ids || []).length > 0 && (
         <RoundFieldDays roundId={roundId} exemptIds={rnd.field_exempt_advisor_ids || []} onExemptChange={load} refreshKey={rnd.updated_at}
           onData={setFieldDays} onError={() => setFieldDays(prev => prev || { failed: true })} />
+      )}
+
+      {rnd.plan_mode === "plan" && (
+        <RoundCapacitySection roundId={roundId} onShort={setCapacityShort}
+          onChanged={r => { setNotice(`השינויים בוצעו בסבב.${r.links_updated ? ` ${r.links_updated} בקשות שכבר נשלחו עודכנו.` : ""}${r.dropped ? ` מ־${r.dropped} בתי ספר הוסר הקישור — שלחו להם תזכורת.` : ""}`); load(); onChanged?.(); }} />
       )}
 
       <section aria-labelledby="round-schools-title" className="flex flex-col gap-2">
@@ -863,6 +975,15 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                     <a href={`/school/${s.school_id}`} target="_blank" rel="noreferrer" className="text-slate-800 hover:underline">{s.school_name}</a>
                     {s.physical && <span className="mr-1.5 text-[10px] bg-violet-50 text-violet-700 rounded-full px-1.5 py-0.5">פיזי</span>}
                     <span className="block text-[11px] text-slate-400">{[s.authority, s.city].filter(Boolean).join(" · ")}</span>
+                    {Object.entries((rnd.school_plan || {})[s.school_id] || {}).filter(([, e]) => e && (e.advisor_swap || e.lengths)).map(([part, e]) => (
+                      <span key={part} className="block text-[11px] text-blue-800 mt-0.5">
+                        {PLAN_PART_LABELS[part] || part}:
+                        {e.advisor_swap && ` יועץ לסבב — ${Object.values(e.advisor_swap).map(id => names[id] || "יועץ אחר").join(", ")}`}
+                        {e.lengths && ` · אורך לסבב — ${Object.entries(e.lengths).map(([m, n]) => `${MONTH_NAMES[m] || m} ${n} דק'`).join(", ")}`}
+                        {" "}
+                        <button type="button" disabled={busy} onClick={() => resetRoundPart(s, part, e)} className="underline text-blue-700 disabled:opacity-50">לחזור לכרטיס</button>
+                      </span>
+                    ))}
                   </td>
                   <td className="px-3 py-2">
                     <span className={`text-xs rounded-full px-2 py-0.5 ${ROUND_STATUS_META[s.status].chip}`}>{ROUND_STATUS_META[s.status].label}</span>
@@ -1020,7 +1141,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
 
       {editing && (
         <RoundSetupScreen
-          round={rnd} guardRef={guardRef}
+          round={rnd} guardRef={guardRef} initialStep={editing === "fielddays" ? "fielddays" : null}
           onClose={() => setEditing(false)}
           onCreated={() => { setEditing(false); load(); onChanged?.(); }}
         />

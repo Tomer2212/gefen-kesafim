@@ -564,3 +564,25 @@ def test_changing_a_days_hours_drops_the_request():
             "requests": {}, "tokens": {}, "token_ids": {"k"}, "now": "2026-11-01T00:00:00+00:00", "round": before}
     whys = [x["why"] for c in round_requests.stale_requests(before, after, data) for x in c["ranges"]]
     assert "days" in whys
+
+
+def test_a_link_that_already_offers_the_new_days_is_not_dropped():
+    # A field day deleted from the board left the link (field_day_links) before the round was saved:
+    # the round's days changed, but the link offers exactly them — the request still fits.
+    import round_requests
+    before = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1}})
+    after = _per_meeting_round({"gefen": ["12"]}, {"gefen": {"12": 1}})
+    before["school_plan"]["s1"]["gefen"]["field_days"] = {"12": ["2026-12-14", "2026-12-21"]}
+    after["school_plan"]["s1"]["gefen"]["field_days"] = {"12": ["2026-12-14"]}
+    before["school_ids"] = after["school_ids"] = ["s1"]
+    rng = {"key": "a", "service_type": "gefen", "meeting_type": "physical", "round_month": "12", "advisor_ids": ["g"],
+           "round_plan_request": True, "start_date": "2026-12-14", "end_date": "2026-12-14", "label": "a",
+           "segments": [{"start_date": "2026-12-14", "end_date": "2026-12-14"}]}
+    data = {"tasks": [{"id": "t", "status": "active", "success_criteria": {}}],
+            "links": [{"id": "k", "task_id": "t", "school_id": "s1", "date_ranges": [rng], "booked_ranges": []}],
+            "schools": {"s1": school()}, "meetings": {"s1": []}, "year": {"s1": {"service_type": "gefen"}},
+            "requests": {}, "tokens": {}, "token_ids": {"k"}, "now": "2026-11-01T00:00:00+00:00", "round": before}
+    assert not round_requests.stale_requests(before, after, data)
+    # The link still offering the removed day → it goes.
+    rng["segments"].append({"start_date": "2026-12-21", "end_date": "2026-12-21"})
+    assert [x["why"] for c in round_requests.stale_requests(before, after, data) for x in c["ranges"]] == ["days"]

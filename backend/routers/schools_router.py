@@ -676,6 +676,7 @@ class NotificationPreferencesIn(BaseModel):
     notify_call_contact_ambiguous: bool | None = None
     notify_voicenter_unknown_call: bool | None = None
     notify_voicenter_rep_unmapped: bool | None = None
+    notify_round_capacity: bool | None = None  # round_capacity_daily: a round's advisors short of time
 
 
 # ---------------------------------------------------------------------------
@@ -5084,6 +5085,8 @@ def update_notification_preferences(
         new_prefs["notify_voicenter_unknown_call"] = body.notify_voicenter_unknown_call
     if body.notify_voicenter_rep_unmapped is not None:
         new_prefs["notify_voicenter_rep_unmapped"] = body.notify_voicenter_rep_unmapped
+    if body.notify_round_capacity is not None:
+        new_prefs["notify_round_capacity"] = body.notify_round_capacity
     db.table("profiles").update({"notification_preferences": new_prefs}).eq("id", user["id"]).execute()
     invalidate_profile_cache(user["id"])
     return {"ok": True, "notification_preferences": new_prefs}

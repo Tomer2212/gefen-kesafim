@@ -168,7 +168,8 @@ def search_advisors(body: AdvisorFinderSearchIn, user: Annotated[dict, Depends(g
     results = []
     for candidate in candidates:
         advisor_id = candidate["id"]
-        busy: list[dict] = list(_local_meeting_busy_blocks(db, [advisor_id], range_start, range_end))
+        # The advisor's time outside their working hours (work_hours.py) is busy, as on the booking links.
+        busy: list[dict] = list(_local_meeting_busy_blocks(db, [advisor_id], range_start, range_end, org_id=user["org_id"]))
         if mailbox["connected"]:
             graph_busy = graph_client.get_freebusy(db, user["org_id"], advisor_id, range_start, range_end)
             if graph_busy is not None:

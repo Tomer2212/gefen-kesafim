@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 import meeting_rules
+import work_hours
 from academic_years import DEFAULT_ACADEMIC_YEAR
 from auth import get_current_user
 from routers.signup_router import BUSINESS_TYPES
@@ -459,3 +460,39 @@ def preview_meeting_rules(body: MeetingRulesIn, user: Annotated[dict, Depends(ge
         v = meeting_rules.check(m, rule, today)
         out["counted" if v == "counted" else "ask" if v.startswith("ask") else "not_counted"] += 1
     return out
+
+
+# --- שעות עבודה לקביעת פגישות (work_hours.py) ---
+
+class WorkHoursIn(BaseModel):
+    # None = back to the default week (Sun–Thu 08:00–16:00).
+    work_hours: dict | None = None
+
+
+def _org_users(db, org_id: str) -> list[dict]:
+    rows = db.table("profiles").select("id, full_name, email").eq("org_id", org_id).execute().data or []
+    return sorted(({"id": r["id"], "name": r.get("full_name") or r.get("email") or ""} for r in rows), key=lambda u: u["name"])
+
+
+@router.get("/work-hours")
+def get_work_hours(user: Annotated[dict, Depends(get_current_user)]):
+    """The org's working hours for booking meetings. Read by every owner/manager (the round
+    setup shows them); editing needs can_edit_org_settings."""
+    if user.get("role") not in ("owner", "manager"):
+        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+    db = get_admin_client()
+    wh = work_hours.fetch(db, user["org_id"])
+    return {"work_hours": wh, "days": work_hours.org_week(wh), "summary": work_hours.summary(wh),
+            "users": _org_users(db, user["org_id"]), "can_edit": _access(db, user)[1]}
+
+
+@router.put("/work-hours")
+def save_work_hours(body: WorkHoursIn, user: Annotated[dict, Depends(get_current_user)]):
+    db = get_admin_client()
+    _require_edit(db, user)
+    allowed = {u["id"] for u in _org_users(db, user["org_id"])}
+    wh = work_hours.normalize(body.work_hours, allowed)
+    if wh is not None and not wh["days"]:
+        raise HTTPException(status_code=422, detail="יש לבחור לפחות יום עבודה אחד")
+    db.table("organizations").update({"work_hours": wh}).eq("id", user["org_id"]).execute()
+    return {"work_hours": wh, "days": work_hours.org_week(wh), "summary": work_hours.summary(wh)}

@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import axios from "axios";
 import { MultiSelectChips } from "../components/MultiSelectChips";
 import MeetingRulesEditor, { RulesIntro } from "../components/meetingPlan/MeetingRulesEditor";
 import { EMPTY_RULE, cleanRule, firstMissing, ruleSentences } from "../constants/meetingRules";
+import WorkHoursPanel from "../components/workHours/WorkHoursPanel";
 
 // ניהול → "הגדרות": the org's details + office phones. Backend: routers/org_settings_router.py.
 // Owner-only fields stay read-only for managers even with edit permission (the API refuses them).
@@ -145,6 +146,19 @@ function MeetingRulesSection({ canEdit, guardRef }) {
 }
 
 export default function OrgSettingsTab({ guardRef = null }) {
+  // Two sections can hold unsaved changes; the page's leave question (guardRef) asks about both.
+  const rulesGuard = useRef(null);
+  const hoursGuard = useRef(null);
+  useEffect(() => {
+    if (!guardRef) return undefined;
+    const parts = () => [rulesGuard.current, hoursGuard.current].filter(g => g?.hasUnsaved());
+    guardRef.current = {
+      hasUnsaved: () => parts().length > 0,
+      save: async () => { for (const g of parts()) if (!(await g.save())) return false; return true; },
+      discard: () => { rulesGuard.current?.discard(); hoursGuard.current?.discard(); },
+    };
+    return () => { guardRef.current = null; };
+  }, [guardRef]);
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState("");
   const [form, setForm] = useState({});
@@ -330,7 +344,15 @@ export default function OrgSettingsTab({ guardRef = null }) {
         )}
       </section>
 
-      <MeetingRulesSection canEdit={canEdit} guardRef={guardRef} />
+      <MeetingRulesSection canEdit={canEdit} guardRef={rulesGuard} />
+
+      <section aria-labelledby="org-work-hours-title">
+        <h2 id="org-work-hours-title" className="text-xl font-bold text-slate-800 mb-1">שעות עבודה לקביעת פגישות</h2>
+        <p className="text-sm text-slate-600 mb-3">בתי ספר יוכלו לקבוע פגישה עם יועץ רק בימים ובשעות האלה, בכל הקישורים לקביעת פגישות.</p>
+        <div className="glass-card rounded-2xl p-5">
+          <WorkHoursPanel idPrefix="org-wh" guardRef={hoursGuard} />
+        </div>
+      </section>
 
       {/* ---------------- Office phones ---------------- */}
       <section aria-labelledby="org-phones-title">
