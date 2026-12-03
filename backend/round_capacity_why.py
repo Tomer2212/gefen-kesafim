@@ -120,7 +120,8 @@ def explain(baseline: dict | None, now: dict | None, kind: str = "remote") -> di
     if newly_booked and kind == "remote":  # in person a booking only lowers what is asked (a gain, listed as such)
         items.append({"kind": "booked", "count": len(newly_booked), "minutes": 0,
                       "schools": sorted({b.get("school") or "" for b in newly_booked} - {""})})
-    for key, item_kind in (("round_min", "round_demand"), ("self_min", "self_demand"), ("other_min", "other_requests")):
+    for key, item_kind in (("round_min", "round_demand"), ("self_min", "self_demand"), ("other_min", "other_requests"),
+                           ("travel_min", "travel")):
         diff = (now.get(key) or 0) - (base.get(key) or 0)
         if item_kind == "round_demand":
             diff += demand_adjust
@@ -131,7 +132,7 @@ def explain(baseline: dict | None, now: dict | None, kind: str = "remote") -> di
             items.append(item)
 
     supply_delta = sum(n_days.values()) - sum(b_days.values()) + supply_adjust
-    demand_delta = sum((now.get(k) or 0) - (base.get(k) or 0) for k in ("round_min", "self_min", "other_min")) + demand_adjust
+    demand_delta = sum((now.get(k) or 0) - (base.get(k) or 0) for k in ("round_min", "self_min", "other_min", "travel_min")) + demand_adjust
     items.sort(key=lambda i: (i.get("minutes") is None, i.get("minutes") or 0))
     return {"since": baseline.get("at"), "first": False, "supply_delta_min": supply_delta,
             "demand_delta_min": demand_delta, "items": items}
@@ -165,6 +166,7 @@ def main_reason(why: dict | None) -> str | None:
         "round_demand": "נוספו פגישות שצריך לקבוע",
         "self_demand": "נוספו פגישות שהיועץ קובע לעצמו",
         "other_requests": "נוספו בקשות פתוחות ממשימות אחרות",
+        "travel": "נוסף זמן נסיעה בין פגישות",
         "field_day_removed": "נמחק יום שטח",
         "field_day_hours": "השעות של יום שטח קוצרו",
     }.get(top["kind"])

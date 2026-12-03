@@ -56,6 +56,8 @@ function itemText(i) {
       return i.minutes < 0 ? `נוספו ${hoursOf(i.minutes)} של פגישות שהיועץ קובע לעצמו.` : `ירדו ${hoursOf(i.minutes)} של פגישות שהיועץ קובע לעצמו.`;
     case "other_requests":
       return i.minutes < 0 ? `נוספו ${hoursOf(i.minutes)} של בקשות פתוחות ממשימות אחרות באותו חודש.` : `ירדו ${hoursOf(i.minutes)} של בקשות פתוחות ממשימות אחרות.`;
+    case "travel":
+      return i.minutes < 0 ? `נוסף זמן נסיעה בין הפגישות בימי השטח (${hoursOf(i.minutes)}).` : `ירד זמן הנסיעה בין הפגישות בימי השטח (${hoursOf(i.minutes)}).`;
     case "field_day_removed":
       return `${dayText(i.day)}: נמחק יום שטח (${hoursOf(i.minutes)}).`;
     case "field_day_added":
@@ -84,7 +86,8 @@ function adviceFor(top, name) {
       return "אם השינוי לא נחוץ, אפשר לבטל אותו (תאריכים חסומים, שעות עבודה או ימי שטח).";
     case "field_day_removed":
     case "field_day_hours":
-      return "אפשר להוסיף יום שטח או שעות ב\"עריכת ימי השטח\".";
+    case "travel":
+      return "אפשר להוסיף יום שטח או שעות, או לקצר את זמן הנסיעה, ב\"עריכת ימי השטח\".";
     default:
       return null;
   }

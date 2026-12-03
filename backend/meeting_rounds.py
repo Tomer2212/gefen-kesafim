@@ -36,6 +36,8 @@ def round_condition(rnd: dict) -> dict:
         "type": "meeting",
         "meeting_service_type": req.get("meeting_service_type"),
         "gefen_current_split": req.get("gefen_current_split"),
+        "gefen_current_same_split": req.get("gefen_current_same_split"),
+        "gefen_current_split_by_school": req.get("gefen_current_split_by_school") or None,
         "date_segments": [{"date_from": rnd["start_date"], "date_to": rnd["end_date"]}],
         "stage_scope": req.get("stage_scope"),
         "stage_scope_by_school": req.get("stage_scope_by_school") or None,
@@ -48,6 +50,8 @@ def round_condition(rnd: dict) -> dict:
         cond["advisor_exclusions"] = rnd["advisor_exclusions"]
     if rnd.get("part_exclusions"):
         cond["school_part_exclusions"] = rnd["part_exclusions"]
+    if rnd.get("part_additions"):
+        cond["school_part_additions"] = rnd["part_additions"]
     counting = round_counting(rnd)
     if counting:
         cond["counting"] = counting
@@ -208,6 +212,43 @@ def marked_physical(rnd: dict, school_id: str, parts: list[str], month: str | No
     return any(month in ((entry.get(p) or {}).get("physical") or []) for p in parts)
 
 
+def part_physical_count(e: dict | None, month: str | None) -> int | None:
+    """How many of a part's meetings in a month are in person: 0 for a month not marked 🏫; the
+    month's physical_counts[month] (capped at its meetings); None = all of them — a 🏫 month
+    without a count (rounds before the count existed)."""
+    e = e if isinstance(e, dict) else {}
+    if month is None or month not in (e.get("physical") or []):
+        return 0
+    k = (e.get("physical_counts") or {}).get(month)
+    if k is None:
+        return None
+    n = (e.get("months") or {}).get(month)
+    return max(0, min(int(k), int(n))) if n is not None else max(0, int(k))
+
+
+def physical_count(rnd: dict, school_id: str, parts: list[str], month: str | None) -> int | None:
+    """How many meetings of these parts in that month the round holds in person (a combined
+    גפן+שוטף meeting — the higher of its parts); None = every one of them. A round that marks
+    whole schools: None for a physical school, else 0."""
+    if not marks_per_meeting(rnd, school_id):
+        return None if school_id in set(rnd.get("physical_school_ids") or []) else 0
+    entry = (rnd.get("school_plan") or {}).get(school_id) or {}
+    counts = [part_physical_count(entry.get(p), month) for p in parts]
+    if None in counts:
+        return None
+    return max(counts, default=0)
+
+
+def physical_split(rnd: dict, school_id: str, parts: list[str], month: str | None, total: int,
+                   booked_physical: int = 0) -> int:
+    """Of `total` requests still to send for one month, how many are in person: the month's count
+    minus the in-person meetings already booked in it, never more than `total`."""
+    k = physical_count(rnd, school_id, parts, month)
+    if k is None:
+        return total
+    return max(0, min(total, k - booked_physical))
+
+
 def assigned_field_days(rnd: dict, school_id: str, parts: list[str], month: str | None) -> list[str] | None:
     """The field days an in-person meeting may be booked on, as assigned in the round's "ימי שטח"
     board (school_plan[sid][part].field_days[month]; a combined meeting — any of its parts'), or
@@ -292,13 +333,16 @@ def part_options(cond: dict, school: dict, year_row: dict | None) -> list[dict]:
     plain = {k: v for k, v in cond.items() if k not in ("school_part_exclusions", "advisor_exclusions")}
     expanded = task_logic.expand_meeting_condition(
         plain, (year_row or {}).get("service_type"), bool(school.get("advisor_gefen_current_same")),
-        task_logic.gefen_current_separate(year_row),
+        task_logic.gefen_current_separate(year_row), school.get("id"),
     )
+    if plain.get("school_part_additions"):  # "הוסף בכל זאת" parts are the round's choices too
+        expanded = task_logic.apply_part_additions(expanded, plain, school.get("id"))
     out: list[dict] = []
     for c in expanded:
         for part in task_logic.meeting_parts(c.get("meeting_service_type")):
             if part not in [o["part"] for o in out]:
-                out.append({"part": part, "advisor_ids": _advisor_ids_for(school, [part])})
+                out.append({"part": part, "advisor_ids": list(c.get("advisor_ids") or []) if c.get("added_by_round")
+                            else _advisor_ids_for(school, [part])})
     return out
 
 
@@ -536,9 +580,12 @@ def school_status(
     for c in expanded:
         part_ids: list[str] = []
         for scope in task_logic.range_split_scopes(school, task_logic.effective_stage_scope(c, school)):
-            ids, questions = task_logic.chosen_default_advisors(
-                lists, c["meeting_service_type"], c.get("exclude_advisor_ids"), scope, advisor_choices,
-            )
+            if c.get("added_by_round"):  # "הוסף בכל זאת": its own advisors, the card has none for it
+                ids, questions = list(c.get("advisor_ids") or []), []
+            else:
+                ids, questions = task_logic.chosen_default_advisors(
+                    lists, c["meeting_service_type"], c.get("exclude_advisor_ids"), scope, advisor_choices,
+                )
             advisor_ids += [a for a in ids if a not in advisor_ids]
             part_ids += [a for a in ids if a not in part_ids]
             open_ids |= {a for q in questions for a in q["advisor_ids"]}
@@ -547,7 +594,7 @@ def school_status(
                           part_required)
         parts.append({
             "type": c["meeting_service_type"], "advisor_ids": part_ids,
-            "required": part_required, "booked": part_booked,
+            "required": part_required, "booked": part_booked, "added": bool(c.get("added_by_round")),
             # Held in person only when one of its advisors visits (no advisor yet → as marked).
             # marked_parts (a round marking each meeting): only a part with an in-person month.
             "physical": physical and (marked_parts is None or bool(set(task_logic.meeting_parts(c["meeting_service_type"])) & marked_parts))
@@ -572,7 +619,7 @@ def school_status(
     missing_parts = [p for p in parts if p["booked"] < p["required"]]
     # יועץ מלווה "טרם הוגדר" (advisor_pending.py): no link can be sent for these parts until the
     # card has an advisor — the school waits here instead of reading as "no request was sent".
-    pending_parts = advisor_pending.blocked_parts([p["type"] for p in missing_parts], lists,
+    pending_parts = advisor_pending.blocked_parts([p["type"] for p in missing_parts if not p["added"]], lists,
                                                   school.get("advisor_pending_types"))
     only_pending_missing = bool(missing_parts) and all(p["type"] in pending_parts for p in missing_parts)
     # Meetings in the round's dates that don't count under its rule (short ones, or decided so).

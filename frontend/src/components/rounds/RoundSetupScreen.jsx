@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import axios from "axios";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import ConditionGroupsEditor, { GEFEN_CURRENT_SPLIT_OPTIONS } from "../tasks/ConditionGroupsEditor";
+import GefenCurrentCustomizeModal from "../tasks/GefenCurrentCustomizeModal";
 import DirectStyleDateInput from "../tasks/DirectStyleDateInput";
 import { AcademicYearSelector } from "../AcademicYearSelector";
 import { STAGE_SCOPE_OPTIONS } from "../tasks/taskShared";
@@ -14,10 +15,10 @@ import AdvisorExclusionsEditor from "../tasks/AdvisorExclusionsEditor";
 import { useRoundSave } from "./RoundConflictsModal";
 import MeetingRulesEditor, { RulesIntro } from "../meetingPlan/MeetingRulesEditor";
 import { EMPTY_RULE, cleanRule, firstMissing, isRuleComplete, ruleSummary } from "../../constants/meetingRules";
-import RoundPlanStep, { missingParts, partAnswer, partTotal, planPayload, physicalMeetings, schoolZone } from "./RoundPlanStep";
+import RoundPlanStep, { missingParts, partAnswer, partFieldDayOffer, partFieldDays, partMonths, partPhysical, partPhysicalCounts, partTotal, physicalPatch, planPayload, physicalMeetings, schoolZone } from "./RoundPlanStep";
 import FieldDaysStep from "./FieldDaysStep";
 import CapacityStep from "./CapacityStep";
-import RoundBlockedHoursStep from "./RoundBlockedHoursStep";
+import RoundBlockedHoursStep, { CalendarSection } from "./RoundBlockedHoursStep";
 import { WeekSummary } from "../workHours/WorkHoursPanel";
 import RoundAudienceStep from "./RoundAudienceStep";
 import { formatDateDMY } from "../tasks/taskShared";
@@ -28,7 +29,9 @@ import { PLAN_PART_LABELS } from "./roundsShared";
 // or not, and a summary. A new round can be kept as a draft (routers/round_setup_router.py) — saved
 // only when asked. Everything else (wording, channel, advisor calendar rules) is decided per task
 // inside the round. See backend/routers/rounds_router.py.
-const STEP_LABELS = { name: "שם ותאריכים", schools: "בתי ספר", blockhours: "תאריכים חסומים, שעות עבודה ויומנים", need: "מה הפגישה", advisors: "יועצים", plan: "כמה פגישות לכל בית ספר", constraints: "פיזי או מרחוק", fielddays: "ימי שטח", capacity: "היצע מול ביקוש", summary: "סיכום" };
+// "אפיון הפגישות": each question in a box of its own.
+const NEED_BOX = "rounded-2xl border border-black p-4 flex flex-col gap-2";
+const STEP_LABELS = { name: "הגדרות הסבב", schools: "בתי ספר", need: "אפיון הפגישות", advisors: "יועצים", plan: "כמה פגישות לכל בית ספר", constraints: "פיזי או מרחוק", fielddays: "ימי שטח", capacity: "היצע מול ביקוש", summary: "סיכום" };
 const DEFAULT_CONDITIONS = [
   { type: "field", field: "client_status", op: "eq", value: "active" },
 ];
@@ -75,7 +78,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const { ref, handleKeyDown } = useFocusTrap(() => requestClose());
   const saved = draft?.payload || {};
   const req0 = round?.requirement || saved.requirement || {};
-  const [step, setStep] = useState(saved.step || 1);
+  const [step, setStep] = useState(() => (saved.step && !saved.stepsV && saved.step >= 3 ? saved.step - 1 : saved.step || 1));
   const [attempted, setAttempted] = useState(false);
   const [name, setName] = useState(round?.name || saved.name || "");
   const [academicYear, setAcademicYear] = useState(round?.academic_year || saved.academicYear || initialAcademicYear || DEFAULT_ACADEMIC_YEAR);
@@ -119,7 +122,6 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const [canSaveOrgRule, setCanSaveOrgRule] = useState(false);
   const [customRule, setCustomRule] = useState(round?.meeting_rules?.rule || saved.customRule || null);
   const [ruleOverride, setRuleOverride] = useState(!!(round?.meeting_rules?.override || saved.ruleOverride));
-  const [ruleOpen, setRuleOpen] = useState(false);
   const [saveOrgRule, setSaveOrgRule] = useState(saved.saveOrgRule ?? true);
   const [decisions, setDecisions] = useState(saved.decisions || {}); // {meeting_id: bool} — unclear meetings
   const [excludedIds, setExcludedIds] = useState(() => new Set(round?.excluded_school_ids || saved.excludedIds || []));
@@ -127,11 +129,16 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const physicalPrefilledRef = useRef(!!saved.physicalPrefilled);
   // A round by the work plan marks each meeting as in person in its table (🏫), and then sets the
   // advisors' field days; a fixed-count round marks whole schools ("פיזי או מרחוק").
-  const stepKeys = ["name", "schools", "blockhours", "need", "advisors", ...(planMode === "plan" ? ["plan", "fielddays", "capacity"] : ["constraints"]), "summary"];
+  const stepKeys = ["name", "schools", "need", "advisors", ...(planMode === "plan" ? ["plan", "fielddays", "capacity"] : ["constraints"]), "summary"];
   const stepKey = stepKeys[Math.min(step, stepKeys.length) - 1];
   const [stageScope, setStageScope] = useState(req0.stage_scope || null);
   const [scopeBySchool, setScopeBySchool] = useState(req0.stage_scope_by_school || {});
   const [customizing, setCustomizing] = useState(false);
+  // גפן+שוטף: the default for schools with the same advisor for both (an existing round without it =
+  // one combined meeting, as before), and per-school exceptions for any גפן+שוטף school.
+  const [sameSplit, setSameSplit] = useState(req0.gefen_current_same_split || (round ? "combined" : null));
+  const [gcBySchool, setGcBySchool] = useState(req0.gefen_current_split_by_school || {});
+  const [gcCustomizing, setGcCustomizing] = useState(null); // "diff" | "same"
   const [hasPhysical, setHasPhysical] = useState(round ? (round.physical_school_ids || []).length > 0 : saved.hasPhysical ?? null);
   const [physicalIds, setPhysicalIds] = useState(round?.physical_school_ids || saved.physicalIds || []);
   const [physicalQuery, setPhysicalQuery] = useState("");
@@ -159,6 +166,8 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   // "יועצים שקובעים לעצמם" — a new round starts from the org's default list (undefined until it loads).
   const [exclusions, setExclusions] = useState(round ? (round.advisor_exclusions || {}) : saved.exclusions);
   const [orgUsers, setOrgUsers] = useState([]);
+  // "הוסף בכל זאת" — {school_id: {part: {advisor_ids, length}}}: a type the card doesn't have, this round only.
+  const [partAdditions, setPartAdditions] = useState(() => (round ? round.part_additions : saved.partAdditions) || {});
   const [myRole, setMyRole] = useState(null);
 
   useEffect(() => {
@@ -171,7 +180,6 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
         .then(r => {
           setOrgRule(r.data?.rule || null);
           setCanSaveOrgRule(!!r.data?.can_edit);
-          if (!r.data?.rule) setRuleOpen(true);
         })
         .catch(() => setOrgRule(false));
     }
@@ -214,6 +222,16 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const customScopes = Object.fromEntries(sixYearSchools
     .filter(s => scopeBySchool[s.school_id] && scopeBySchool[s.school_id] !== stageScope).map(s => [s.school_id, scopeBySchool[s.school_id]]));
   const customCount = Object.keys(customScopes).length;
+  // גפן+שוטף schools of the round: different advisors for גפן and שוטף, or the same ones.
+  const gcSchools = useMemo(() => previewSchools.filter(s => s.service_type === "gefen_current"), [previewSchools]);
+  const gcDiffSchools = useMemo(() => gcSchools.filter(s => !s.gc_same), [gcSchools]);
+  const gcSameSchools = useMemo(() => gcSchools.filter(s => s.gc_same), [gcSchools]);
+  const gcDefault = s => (s.gc_same ? (s.gc_separate_card ? "separate" : sameSplit) : split);
+  // Exceptions of the schools still in the round that differ from their default.
+  const customGc = Object.fromEntries(gcSchools
+    .filter(s => gcBySchool[s.school_id] && gcBySchool[s.school_id] !== gcDefault(s)).map(s => [s.school_id, gcBySchool[s.school_id]]));
+  const gcCustomCount = group => (group === "same" ? gcSameSchools : gcDiffSchools).filter(s => customGc[s.school_id]).length;
+  const gcCoordinatorsDiffer = gcSameSchools.filter(s => s.gc_coordinators?.differ).length;
   const activePhysicalGroups = readyGroups(physicalGroups);
   useEffect(() => {
     setPhysicalMatchError(false);
@@ -272,6 +290,8 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   // "תאריכים חסומים ושעות עבודה": checked by the manager (kept in the draft), and what it showed.
   const [workConfirm, setWorkConfirm] = useState(!!saved.workConfirm);
   const [blockInfo, setBlockInfo] = useState({});
+  // The summary: how many of the round's schools each blocked date blocks (known only once the schools are chosen).
+  const [summaryBlocked, setSummaryBlocked] = useState(null);
   const [hoursDirty, setHoursDirty] = useState(false);
   // "יומני היועצים": {answer: "yes"|"unsure", taskId, taskCount} — the optional "סמן כבוצע" task.
   const [calendar, setCalendar] = useState(saved.calendar || {});
@@ -309,6 +329,28 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
       return { ...prev, [sid]: { ...(prev[sid] || {}), [part]: next } };
     });
   }
+  // "הצעות לחיסכון בנסיעות" → "להקדים": one meeting of `from` moves to `to`, in person, on that field day.
+  // Like any change in the table, it is saved with the round.
+  function moveMeeting(sid, part, from, to, day) {
+    setPlanAnswers(prev => {
+      const row = planRows.find(r => r.school_id === sid);
+      if (!row?.parts?.[part]) return prev;
+      const months = { ...(partMonths(row, part, prev) || {}) };
+      if (!(Number(months[from]) > 0)) return prev;
+      months[from] = Number(months[from]) - 1;
+      months[to] = Number(months[to] || 0) + 1;
+      if (!months[from]) delete months[from];
+      // The moved meeting was one of `from`'s in-person ones: one less there, one more in `to`.
+      const counts = partPhysicalCounts(row, part, prev);
+      const fromLeft = Math.min((counts[from] || 0) - 1, Number(months[from] || 0));
+      const physical = [...new Set([...partPhysical(row, part, prev).filter(m => m !== from || fromLeft > 0), to])];
+      const add = (map, m) => ({ ...map, [m]: [...new Set([...(map[m] || []), day])].sort() });
+      const days = add(partFieldDays(row, part, prev), to);
+      const offer = add(partFieldDayOffer(row, part, prev), to);
+      const marks = physicalPatch(row, part, prev, physical, { [from]: fromLeft, [to]: (counts[to] || 0) + 1 });
+      return { ...prev, [sid]: { ...(prev[sid] || {}), [part]: { ...(prev[sid]?.[part] || {}), months, ...marks, field_days: days, field_day_offer: offer } } };
+    });
+  }
   function makeRemote(schools, month) {
     setPlanAnswers(prev => {
       const next = { ...prev };
@@ -316,20 +358,29 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
         const row = planRows.find(r => r.school_id === sid);
         if (!row) continue;
         for (const part of parts) {
-          const current = physicalMeetings([row], next, new Set())[sid]?.[part]?.physical || [];
-          next[sid] = { ...(next[sid] || {}), [part]: { ...(next[sid]?.[part] || {}), physical: current.filter(m => m !== month) } };
+          if (!row.parts?.[part]) continue;
+          const physical = partPhysical(row, part, next).filter(m => m !== month);
+          next[sid] = { ...(next[sid] || {}), [part]: { ...(next[sid]?.[part] || {}), ...physicalPatch(row, part, next, physical) } };
         }
       }
       return next;
     });
   }
+  useEffect(() => {
+    if (stepKey !== "summary" || !startDate || !endDate) return;
+    let stale = false;
+    axios.post("/rounds/blocked-dates-preview", { start_date: startDate, end_date: endDate, school_ids: previewSchools.map(x => x.school_id) })
+      .then(r => { if (!stale) setSummaryBlocked(r.data.rules || []); })
+      .catch(() => { if (!stale) setSummaryBlocked(null); });
+    return () => { stale = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stepKey, startDate, endDate, previewSchools.length]);
   const stepValid = {
-    name: name.trim() && startDate && endDate && startDate <= endDate,
+    name: name.trim() && startDate && endDate && startDate <= endDate && !hoursDirty && (round || workConfirm),
     schools: !audienceLoading && !audienceError && previewSchools.length > 0,
-    blockhours: round ? !hoursDirty : workConfirm && !hoursDirty && !!calendar.answer,
-    need: type && (type !== "by_service" || split) && (!hasSixYear || type === "current" || stageScope) && planMode
+    need: type && (type !== "by_service" || (split && (!gcSameSchools.length || sameSplit))) && (!hasSixYear || type === "current" || stageScope) && planMode
       && (customRule ? isRuleComplete(customRule) : round || orgRule),
-    advisors: exclusions !== undefined,
+    advisors: exclusions !== undefined && (round || !!calendar.answer),
     // "דורשים התייחסות" must be empty (RoundPlanStep reports it; the number check stays for safety).
     plan: !planLoading && !planError && planActiveRows.length > 0 && planActiveRows.every(r => !missingParts(r, planAnswers).length)
       && planActiveRows.every(r => ["ok", "none"].includes(schoolZone(r, planAnswers, excludedIds, planFlags))) && planTodoCount === 0,
@@ -357,8 +408,6 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   function next() {
     if (!stepValid[stepKey]) {
       setAttempted(true);
-      // An unanswered question may be inside the closed "אילו פגישות המערכת תספור" box.
-      if (stepKey === "need" && (customRule ? !isRuleComplete(customRule) : !round && !orgRule)) setRuleOpen(true);
       return;
     }
     setAttempted(false);
@@ -377,7 +426,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     return {
       academic_year: academicYear, start_date: startDate, end_date: endDate, manual_school_ids: candidateIds,
       requirement: requirementPayload(), advisor_exclusions: exclusions || {}, round_id: round?.id || null,
-      meeting_rules: rulesPayload(), counted_meetings: decisions, ...extra,
+      meeting_rules: rulesPayload(), counted_meetings: decisions, part_additions: partAdditions, ...extra,
     };
   }
   useEffect(() => {
@@ -435,6 +484,29 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
 
   // One school again after its card's plan or a meeting's status changed in the "כמה פגישות" step;
   // clearParts = parts whose number typed for this round is dropped (the card's plan applies now).
+  // "הוסף בכל זאת" / its ✕ (RoundPlanStep): the school's row is computed again with the new map.
+  async function setPartAddition(schoolId, part, entry) {
+    const mine = { ...(partAdditions[schoolId] || {}) };
+    if (entry) mine[part] = entry; else delete mine[part];
+    const next = { ...partAdditions };
+    if (Object.keys(mine).length) next[schoolId] = mine; else delete next[schoolId];
+    const inputs = planInputsRef.current;
+    // Recorded only once the row came back — a failed request leaves nothing half-added.
+    const r = await axios.post("/rounds/plan-preview", planBody({ only_school_ids: [schoolId], part_additions: next }));
+    setPartAdditions(next);
+    if (planInputsRef.current !== inputs) return;
+    const row = (r.data?.schools || [])[0];
+    if (row) setPlanRows(rows => rows.map(x => x.school_id === schoolId ? row : x));
+    if (!entry) {
+      setPlanAnswers(prev => {
+        if (!prev[schoolId]?.[part]) return prev;
+        const left = { ...prev[schoolId] };
+        delete left[part];
+        return { ...prev, [schoolId]: left };
+      });
+    }
+  }
+
   async function reloadPlanSchool(schoolId, clearParts) {
     const inputs = planInputsRef.current;
     const r = await axios.post("/rounds/plan-preview", planBody({ only_school_ids: [schoolId] }));
@@ -458,6 +530,8 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   function requirementPayload() {
     return {
       meeting_service_type: type, gefen_current_split: type === "by_service" ? split : null,
+      gefen_current_same_split: type === "by_service" ? (sameSplit || "combined") : null,
+      gefen_current_split_by_school: type === "by_service" && Object.keys(customGc).length ? customGc : null,
       count_per_school: planMode === "plan" ? 1 : count, stage_scope: hasSixYear && type !== "current" ? stageScope : null,
       stage_scope_by_school: hasSixYear && type !== "current" && customCount ? customScopes : null,
     };
@@ -472,7 +546,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     setPhysPreviewError(false);
     axios.post("/rounds/physical-preview", {
       academic_year: academicYear, start_date: startDate, end_date: endDate, school_ids: previewSchools.map(s => s.school_id),
-      requirement: requirementPayload(), advisor_exclusions: exclusions || {},
+      requirement: requirementPayload(), advisor_exclusions: exclusions || {}, part_additions: partAdditions,
     })
       .then(r => {
         if (stale) return;
@@ -544,6 +618,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
         physical_school_ids: hasPhysical && planMode !== "plan" ? physicalIdsInRound : [],
         physical_visitors: hasPhysical && planMode !== "plan" ? physicalVisitors : {},
         advisor_exclusions: exclusions || {},
+        part_additions: type === "by_service" ? partAdditions : {},
         ...(customRule ? { meeting_rules: rulesPayload() } : {}),
         excluded_school_ids: [...excludedIds],
         ...(planMode === "plan" ? { school_plan: planPayload(planRows, planAnswers, excludedIds) } : {}),
@@ -587,9 +662,10 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   // --- draft: kept only when asked to ---
   const payload = {
     name, academicYear, startDate, endDate, audienceMode, groups, manualIds, manualAddIds, excludedIds: [...excludedIds],
-    requirement: { meeting_service_type: type, gefen_current_split: split, count_per_school: count, stage_scope: stageScope, stage_scope_by_school: scopeBySchool },
+    requirement: { meeting_service_type: type, gefen_current_split: split, count_per_school: count, stage_scope: stageScope, stage_scope_by_school: scopeBySchool,
+      gefen_current_same_split: sameSplit, gefen_current_split_by_school: gcBySchool },
     planMode, planAnswers, planFlags, decisions, customRule, ruleOverride, saveOrgRule, hasPhysical, physicalIds, physicalVisitors,
-    capacityAcks, workConfirm, calendar,
+    capacityAcks, workConfirm, calendar, partAdditions, stepsV: 2,
   };
   const snapshot = JSON.stringify(payload);
   // What's saved (or the starting point). The org's list of self-scheduling advisors is filled in by
@@ -686,15 +762,27 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const excludedInRound = candidates.length - previewSchools.length;
   const byHandCount = audienceMode === "filter" ? previewSchools.filter(x => !x.matches).length : 0;
   const summaryRows = [
-    { key: "name", text: <><b>{name}</b> · <bdi>{formatDateDMY(startDate)}</bdi> עד <bdi>{formatDateDMY(endDate)}</bdi></> },
-    { key: "schools", text: <><b>{previewSchools.length} בתי ספר</b>{byHandCount > 0 && ` · ${byHandText(byHandCount)}`}{excludedInRound > 0 && ` · ${excludedText(excludedInRound)}`}</> },
-    { key: "blockhours", text: <>
-      תאריכים חסומים ושעות עבודה: <b>נבדקו</b>
-      {blockInfo.blocked !== undefined && ` · ${blockInfo.blocked === 0 ? "אין תאריכים חסומים" : blockInfo.blocked === 1 ? "תאריך חסום אחד" : `${blockInfo.blocked} תאריכים חסומים`} בתאריכי הסבב`}
+    { key: "name", text: <>
+      <b>{name}</b> · <bdi>{formatDateDMY(startDate)}</bdi> עד <bdi>{formatDateDMY(endDate)}</bdi>
+      {" · "}תאריכים חסומים ושעות עבודה: <b>נבדקו</b>
       {blockInfo.hours && <> · <WeekSummary week={blockInfo.hours.days} />{Object.keys(blockInfo.hours.work_hours?.advisors || {}).length > 0 && ` · ${Object.keys(blockInfo.hours.work_hours.advisors).length} חריגות ליועצים`}</>}
-      {" · "}יומני היועצים: <b>{calendar.answer === "yes" ? "מעודכנים" : calendar.taskId ? `לא בטוח — נשלחה משימה ל־${calendar.taskCount || ""} יועצים` : "לא בטוח, בלי משימה"}</b>
+      {summaryBlocked && (summaryBlocked.length === 0 ? " · אין תאריכים חסומים בתאריכי הסבב" : (
+        <ul className="list-disc pr-5 mt-1">
+          {summaryBlocked.map(r => (
+            <li key={r.id}>
+              תאריך חסום <bdi>{formatDateDMY(r.start_date)}{r.end_date !== r.start_date ? `–${formatDateDMY(r.end_date)}` : ""}</bdi>{r.reason ? ` (${r.reason})` : ""}: {r.affected === 0 ? "לא משפיע על בתי הספר בסבב" : r.affected === 1 ? "משפיע על בית ספר אחד בסבב" : `משפיע על ${r.affected} בתי ספר בסבב`}
+            </li>
+          ))}
+        </ul>
+      ))}
     </> },
-    { key: "need", text: <>סוג הפגישה: <b>{TYPE_PILLS.find(o => o.value === type)?.label}</b>{hasSixYear && type !== "current" && stageScope && <> · שש-שנתיים: {STAGE_SCOPE_OPTIONS.find(o => o.value === stageScope)?.label}{customCount > 0 && ` (${customCount} בהתאמה אישית)`}</>}</> },
+    { key: "schools", text: <><b>{previewSchools.length} בתי ספר</b>{byHandCount > 0 && ` · ${byHandText(byHandCount)}`}{excludedInRound > 0 && ` · ${excludedText(excludedInRound)}`}</> },
+    { key: "need", text: <>סוג הפגישה: <b>{TYPE_PILLS.find(o => o.value === type)?.label}</b>{hasSixYear && type !== "current" && stageScope && <> · שש-שנתיים: {STAGE_SCOPE_OPTIONS.find(o => o.value === stageScope)?.label}{customCount > 0 && ` (${customCount} בהתאמה אישית)`}</>}{type === "by_service" && gcSchools.length > 0 && <>
+      {" · גפן+שוטף: "}
+      {gcDiffSchools.length > 0 && <>יועצים שונים — {GEFEN_CURRENT_SPLIT_OPTIONS.find(o => o.value === split)?.label || "—"}{gcCustomCount("diff") > 0 && ` (${gcCustomCount("diff")} בהתאמה אישית)`}</>}
+      {gcDiffSchools.length > 0 && gcSameSchools.length > 0 && "; "}
+      {gcSameSchools.length > 0 && <>אותו יועץ — {sameSplit === "separate" ? "פגישות נפרדות" : "פגישה משותפת אחת"}{gcCustomCount("same") > 0 && ` (${gcCustomCount("same")} בהתאמה אישית)`}</>}
+    </>}</> },
     { key: "advisors", text: !Object.keys(exclusions || {}).length ? "אין יועצים שקובעים לעצמם"
       : Object.keys(exclusions).length === 1 ? "יועץ אחד קובע לעצמו" : `${Object.keys(exclusions).length} יועצים קובעים לעצמם` },
     planMode === "plan"
@@ -752,49 +840,52 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
         <div className="flex-1 min-h-0 overflow-y-auto">
         <div className={`mx-auto px-6 py-5 flex flex-col gap-4 text-sm ${stepKey === "schools" || stepKey === "plan" || stepKey === "fielddays" ? "h-full max-w-[1800px]" : wide ? "max-w-6xl" : "max-w-3xl"}`}>
           {stepKey === "name" && (
-            <>
-              <p className="text-slate-600">
-                סבב הוא מטרה אחת לתקופה — למשל "פגישות דצמבר". מגדירים פעם אחת מי צריך פגישה ואיזו, והסבב מראה בכל רגע מי כבר קבע, מי קיבל בקשה ומי עוד לא טופל. המשימות לקביעת הפגישות נוצרות מתוכו.
-              </p>
-              <div className="flex flex-col gap-1">
-                <label htmlFor="round-name" className="text-sm font-medium text-black">שם הסבב</label>
-                <input id="round-name" value={name} onChange={e => setName(e.target.value)} placeholder='למשל: פגישות דצמבר'
-                  className={`text-sm border rounded-lg px-3 py-2 ${attempted && !name.trim() ? "border-red-400" : "border-black"}`} />
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-medium text-black">שנת לימודים</span>
-                {round ? <span className="text-sm">{academicYear}</span> : <AcademicYearSelector value={academicYear} onChange={setAcademicYear} />}
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="flex flex-col gap-1">
-                  <label htmlFor="round-start" className="text-sm font-medium text-black">מתאריך</label>
-                  <DirectStyleDateInput id="round-start" value={startDate} onChange={setStartDate} invalid={attempted && !startDate} />
+            // Each area in a black rounded box, a blank line between them.
+            <div className="flex flex-col gap-6">
+              <div className={`${NEED_BOX} sm:flex-row sm:items-end sm:gap-6`}>
+                <div className="flex flex-col gap-1 w-full sm:max-w-md">
+                  <label htmlFor="round-name" className="text-base font-bold text-slate-800">שם הסבב</label>
+                  <input id="round-name" value={name} onChange={e => setName(e.target.value)} placeholder='למשל: פגישות דצמבר'
+                    className={`text-sm border rounded-lg px-3 py-2 ${attempted && !name.trim() ? "border-red-400" : "border-black"}`} />
                 </div>
                 <div className="flex flex-col gap-1">
-                  <label htmlFor="round-end" className="text-sm font-medium text-black">עד תאריך</label>
-                  <DirectStyleDateInput id="round-end" value={endDate} onChange={setEndDate} minDate={startDate || undefined} invalid={(attempted && !endDate) || (startDate && endDate && startDate > endDate)} />
+                  <span className="text-base font-bold text-slate-800">שנת לימודים</span>
+                  {round ? <span className="text-sm py-2">{academicYear}</span> : <AcademicYearSelector value={academicYear} onChange={setAcademicYear} />}
                 </div>
               </div>
-              <p className="text-sm text-slate-500">כל פגישה מתאימה בתקופה הזו נספרת לסבב — גם כזו שנקבעה בטלפון או במשימה אחרת.</p>
-              {round && (
-                <p role="note" className="text-sm bg-amber-50 text-amber-900 rounded-lg px-3 py-2">
-                  עריכה משנה את הגדרת הסבב וחלה גם על המשימות שלו. אם משימה כבר ביקשה משהו שההגדרות החדשות לא כוללות, לפני השמירה תיפתח חלונית "בעיות" ותוכלו להחליט מה לעשות.
-                </p>
-              )}
-            </>
-          )}
 
-          {stepKey === "blockhours" && (
-            <>
-              <RoundBlockedHoursStep startDate={startDate} endDate={endDate} schoolIds={previewSchools.map(x => x.school_id)}
-                confirmed={workConfirm} setConfirmed={setWorkConfirm} onInfo={info => setBlockInfo(prev => ({ ...prev, ...info }))}
-                onHoursDirty={setHoursDirty} roundName={name} advisors={roundAdvisors} calendar={calendar} setCalendar={setCalendar} />
-              {attempted && !hoursDirty && (!workConfirm || !calendar.answer) && (
-                <p role="alert" className="text-red-700">
-                  {!calendar.answer ? "ענו על השאלה על יומני היועצים" : ""}{!calendar.answer && !workConfirm ? ", ו" : ""}{!workConfirm ? `${calendar.answer ? "" : ""}סמנו "בדקתי את התאריכים החסומים ואת שעות העבודה"` : ""} כדי להמשיך.
-                </p>
+              <div role="group" aria-labelledby="round-range" className={NEED_BOX}>
+                <h3 id="round-range" className="text-base font-bold text-slate-800">הגדירו טווח תאריכים לפגישות הסבב</h3>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="round-start" className="text-sm font-medium text-black">מתאריך</label>
+                    <DirectStyleDateInput id="round-start" value={startDate} onChange={setStartDate} invalid={attempted && !startDate} />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="round-end" className="text-sm font-medium text-black">עד תאריך</label>
+                    <DirectStyleDateInput id="round-end" value={endDate} onChange={setEndDate} minDate={startDate || undefined} invalid={(attempted && !endDate) || (startDate && endDate && startDate > endDate)} />
+                  </div>
+                </div>
+                <p className="text-sm text-slate-500">כל פגישה מתאימה בתקופה הזו נספרת לסבב — גם כזו שנקבעה בטלפון או במשימה אחרת.</p>
+                {round && (
+                  <p role="note" className="text-sm bg-amber-50 text-amber-900 rounded-lg px-3 py-2">
+                    עריכה משנה את הגדרת הסבב וחלה גם על המשימות שלו. אם משימה כבר ביקשה משהו שההגדרות החדשות לא כוללות, לפני השמירה תיפתח חלונית "בעיות" ותוכלו להחליט מה לעשות.
+                  </p>
+                )}
+              </div>
+
+              {/* Blocked dates + working hours of the round's dates (each in its own box). */}
+              {startDate && endDate && startDate <= endDate ? (
+                <RoundBlockedHoursStep startDate={startDate} endDate={endDate} showCounts={false}
+                  confirmed={workConfirm} setConfirmed={setWorkConfirm} onInfo={info => setBlockInfo(prev => ({ ...prev, ...info }))}
+                  onHoursDirty={setHoursDirty} />
+              ) : (
+                <p className="text-slate-600">אחרי שתבחרו תאריכים יופיעו כאן התאריכים החסומים ושעות העבודה של התקופה.</p>
               )}
-            </>
+              {attempted && !round && !hoursDirty && !workConfirm && startDate && endDate && (
+                <p role="alert" className="text-red-700">סמנו "בדקתי את התאריכים החסומים ואת שעות העבודה" כדי להמשיך.</p>
+              )}
+            </div>
           )}
 
           {stepKey === "schools" && (
@@ -806,30 +897,19 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
           )}
 
           {stepKey === "need" && (
-            <>
-              <fieldset className="flex flex-col gap-1.5">
-                <legend className="text-sm font-medium text-black">איזו פגישה כל בית ספר צריך?</legend>
+            // Each question in a box of its own (black, rounded), a blank line between them.
+            <div className="flex flex-col gap-6">
+              <div role="group" aria-labelledby="need-types" className={NEED_BOX}>
+                <h3 id="need-types" className="text-sm font-medium text-black">אילו פגישות לקבוע?</h3>
                 <div className={`flex flex-wrap gap-2 ${invalid(type)}`}>
                   {TYPE_PILLS.map(o => (
                     <button key={o.value} type="button" aria-pressed={type === o.value} onClick={() => setType(o.value)} className={pill(type === o.value)}>{o.label}</button>
                   ))}
                 </div>
-              </fieldset>
-              {type === "by_service" && (
-                <fieldset className="flex flex-col gap-1.5 rounded-lg border border-blue-200 bg-blue-50/60 p-3">
-                  <legend className="text-sm font-medium text-black px-1">
-                    בית ספר עם סוג שירות גפן+שוטף, שיש לו יועץ גפן ויועץ שוטף שונים — איך לקבוע? <span className="text-red-600">(שדה חובה)</span>
-                  </legend>
-                  <div className={`flex flex-wrap gap-2 ${invalid(split)}`}>
-                    {GEFEN_CURRENT_SPLIT_OPTIONS.map(o => (
-                      <button key={o.value} type="button" aria-pressed={split === o.value} onClick={() => setSplit(o.value)} className={`${pill(split === o.value)}${split === o.value ? "" : " bg-white"}`}>{o.label}</button>
-                    ))}
-                  </div>
-                  <p className="text-sm text-slate-600">גפן ← פגישת גפן, שוטף ← פגישת שוטף, מחוז ← מחוז, תקומה ← תקומה; גפן+שוטף עם אותו יועץ ← פגישה משותפת אחת.</p>
-                </fieldset>
-              )}
-              <fieldset className="flex flex-col gap-1.5">
-                <legend className="text-sm font-medium text-black">כמה פגישות כל בית ספר צריך בתקופה?</legend>
+              </div>
+
+              <div role="group" aria-labelledby="need-count" className={NEED_BOX}>
+                <h3 id="need-count" className="text-sm font-medium text-black">כמה פגישות כל בית ספר צריך בתקופה?</h3>
                 {round ? (
                   <p className="text-sm text-slate-700">{planMode === "plan" ? "לפי תוכנית העבודה של כל בית ספר" : "מספר קבוע לכל בית ספר"}</p>
                 ) : (
@@ -843,61 +923,65 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
                     כל בית ספר יתבקש לקבוע את הפגישות שמסומנות לו בתוכנית העבודה לתקופת הסבב. בשלב הבא תראו את הרשימה, ותוכלו לשנות.
                   </p>
                 )}
-              </fieldset>
-              {planMode === "fixed" && (
-                <div className="flex flex-col gap-1 w-48">
-                  <label htmlFor="round-count" className="text-sm font-medium text-black">כמה פגישות לכל בית ספר?</label>
-                  <select id="round-count" value={count} onChange={e => setCount(Number(e.target.value))} className="text-sm border border-black rounded-lg px-2.5 py-1.5">
-                    {COUNT_OPTIONS.map(n => <option key={n} value={n}>{n}</option>)}
-                  </select>
-                </div>
-              )}
-              {(!round || customRule) && (
-                <div className={`rounded-lg border ${attempted && (customRule ? !isRuleComplete(customRule) : !round && !orgRule) ? "border-red-400" : "border-slate-200"}`}>
-                  <button type="button" aria-expanded={ruleOpen} aria-controls="round-rule" onClick={() => setRuleOpen(o => !o)}
-                    className="w-full flex items-center justify-between gap-2 px-3 py-2 text-right hover:bg-slate-50 rounded-lg">
-                    <span>
-                      <b>אילו פגישות המערכת תספור בסבב הזה? </b>
-                      {customRule ? ruleSummary(customRule)
-                        : orgRule === undefined ? "טוען..." : orgRule === false ? "הטעינה נכשלה. אפשר לקבוע לסבב הזה."
-                        : orgRule ? `לפי מה שהארגון קבע: ${ruleSummary(orgRule)}` : <span className="text-red-600">לפני שממשיכים צריך לקבוע פעם אחת. הבחירה תישמר לסבבים הבאים.</span>}
-                    </span>
-                    <span aria-hidden="true">{ruleOpen ? "▴" : "▾"}</span>
-                  </button>
-                  {ruleOpen && (
-                    <div id="round-rule" className="border-t border-slate-200 p-3 flex flex-col gap-3">
-                      {!customRule ? (
-                        <button type="button" onClick={() => setCustomRule({ ...(orgRule || EMPTY_RULE) })} disabled={orgRule === undefined}
-                          className="text-sm px-3 py-1.5 rounded-lg border border-blue-600 text-blue-700 w-fit hover:bg-blue-50 disabled:opacity-50">
-                          {orgRule ? "לשנות לסבב הזה" : "לקבוע עכשיו"}
+                {planMode === "fixed" && (
+                  <div className="flex flex-col gap-1 w-48">
+                    <label htmlFor="round-count" className="text-sm font-medium text-black">כמה פגישות לכל בית ספר?</label>
+                    <select id="round-count" value={count} onChange={e => setCount(Number(e.target.value))} className="text-sm border border-black rounded-lg px-2.5 py-1.5">
+                      {COUNT_OPTIONS.map(n => <option key={n} value={n}>{n}</option>)}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {type === "by_service" && (
+                <div role="group" aria-labelledby="need-gc" className={NEED_BOX}>
+                  <h3 id="need-gc" className="font-bold text-black">בתי ספר עם סוג שירות גפן+שוטף</h3>
+                  <div role="group" aria-labelledby="need-gc-diff" className="flex flex-col gap-1.5">
+                    <p id="need-gc-diff" className="text-sm font-medium text-black">
+                      כשישנם יועצים שונים לגפן ולשוטף, כמה פגישות יש לקבוע? <span className="text-red-600">(שדה חובה)</span>
+                    </p>
+                    <div className={`flex flex-wrap gap-2 ${invalid(split)}`}>
+                      {GEFEN_CURRENT_SPLIT_OPTIONS.map(o => (
+                        <button key={o.value} type="button" aria-pressed={split === o.value} onClick={() => setSplit(o.value)} className={`${pill(split === o.value)}${split === o.value ? "" : " bg-white"}`}>{o.label}</button>
+                      ))}
+                      {gcDiffSchools.length > 0 && (
+                        <button type="button" onClick={() => setGcCustomizing("diff")}
+                          className={`${pill(false)} ${gcCustomCount("diff") ? "border-blue-600 text-blue-700 bg-blue-50 font-semibold" : "bg-white"}`}>
+                          התאמה אישית{gcCustomCount("diff") ? ` (${gcCustomCount("diff")})` : ""}
                         </button>
-                      ) : (
-                        <>
-                          {!orgRule && <RulesIntro />}
-                          <MeetingRulesEditor value={customRule} onChange={setCustomRule} idPrefix="round-rule" showPreview missing={attempted ? firstMissing(customRule) : null} />
-                          {attempted && !isRuleComplete(customRule) && <p role="alert" className="text-sm text-red-600">נשארה שאלה בלי תשובה — היא מסומנת באדום.</p>}
-                          <label className="flex items-center gap-2 cursor-pointer w-fit">
-                            <input type="checkbox" checked={ruleOverride} onChange={e => setRuleOverride(e.target.checked)} className="accent-blue-600" />
-                            לשנות גם לבתי ספר שנקבע להם אחרת בכרטיס
-                          </label>
-                          {!round && orgRule === null && canSaveOrgRule && (
-                            <label className="flex items-center gap-2 cursor-pointer w-fit">
-                              <input type="checkbox" checked={saveOrgRule} onChange={e => setSaveOrgRule(e.target.checked)} className="accent-blue-600" />
-                              לשמור את הבחירה גם לסבבים הבאים
-                            </label>
-                          )}
-                          {!round && orgRule && (
-                            <button type="button" onClick={() => { setCustomRule(null); setRuleOverride(false); }} className="text-sm text-slate-500 hover:underline w-fit">חזרה למה שהארגון קבע</button>
-                          )}
-                        </>
+                      )}
+                    </div>
+                  </div>
+                  {gcSameSchools.length > 0 && (
+                    <div role="group" aria-labelledby="need-gc-same" className="flex flex-col gap-1.5 mt-3">
+                      <p id="need-gc-same" className="text-sm font-medium text-black">
+                        כשאותו היועץ מלווה גם בגפן וגם בשוטף, כמה פגישות יש לקבוע? <span className="text-red-600">(שדה חובה)</span>
+                      </p>
+                      <div className={`flex flex-wrap gap-2 ${invalid(sameSplit)}`}>
+                        {[{ value: "separate", label: "פגישות נפרדות" }, { value: "combined", label: "פגישה משותפת אחת" }].map(o => (
+                          <button key={o.value} type="button" aria-pressed={sameSplit === o.value} onClick={() => setSameSplit(o.value)} className={`${pill(sameSplit === o.value)}${sameSplit === o.value ? "" : " bg-white"}`}>{o.label}</button>
+                        ))}
+                        <button type="button" onClick={() => setGcCustomizing("same")}
+                          className={`${pill(false)} ${gcCustomCount("same") ? "border-blue-600 text-blue-700 bg-blue-50 font-semibold" : "bg-white"}`}>
+                          התאמה אישית{gcCustomCount("same") ? ` (${gcCustomCount("same")})` : ""}
+                        </button>
+                      </div>
+                      {gcSameSchools.some(x => x.gc_separate_card) && (
+                        <p className="text-sm text-slate-600">בית ספר שבכרטיס שלו מסומן "פגישות גפן ושוטף נקבעות בנפרד" — נפרדות, אלא אם תבחרו לו אחרת ב"התאמה אישית".</p>
+                      )}
+                      {gcCoordinatorsDiffer > 0 && (
+                        <p className="text-sm text-amber-900 bg-amber-50 rounded-md px-2 py-1">
+                          ⚠ ל{gcCoordinatorsDiffer === 1 ? "בית ספר אחד" : `־${gcCoordinatorsDiffer} בתי ספר`} מתאם פגישות שונה לגפן ולשוטף — בפגישה משותפת תצטרכו לבחור למי לשלוח את הבקשה. אפשר לראות אותם ב"התאמה אישית".
+                        </p>
                       )}
                     </div>
                   )}
                 </div>
               )}
+
               {hasSixYear && type !== "current" && (
-                <fieldset className="flex flex-col gap-1.5">
-                  <legend className="text-sm font-medium text-black">בתי ספר שש-שנתיים: לאילו חטיבות? <span className="text-red-600">(שדה חובה)</span></legend>
+                <div role="group" aria-labelledby="need-six" className={NEED_BOX}>
+                  <h3 id="need-six" className="text-sm font-medium text-black">בתי ספר שש-שנתיים: לאילו חטיבות לקבוע? <span className="text-red-600">(שדה חובה)</span></h3>
                   <div className={`flex flex-wrap gap-2 ${invalid(stageScope)}`}>
                     {STAGE_SCOPE_OPTIONS.map(o => (
                       <button key={o.value} type="button" aria-pressed={stageScope === o.value} onClick={() => setStageScope(o.value)}
@@ -912,14 +996,60 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
                     הבחירה חלה על {sixYearSchools.length === 1 ? "בית הספר השש-שנתי" : `${sixYearSchools.length} בתי הספר השש-שנתיים`} בסבב. ב"התאמה אישית" אפשר לקבוע אחרת לכל בית ספר.
                   </p>
                   {attempted && !stageScope && customCount > 0 && <p role="alert" className="text-red-600">יש לבחור גם אפשרות שתחול על בתי הספר שלא נבחרו בהתאמה האישית.</p>}
-                </fieldset>
+                </div>
               )}
-            </>
+
+              {/* Always open: what counts as a meeting matters. */}
+              {(!round || customRule) && (
+                <div role="group" aria-labelledby="need-rule"
+                  className={`${NEED_BOX} ${attempted && (customRule ? !isRuleComplete(customRule) : !round && !orgRule) ? "border-red-500!" : ""}`}>
+                  <h3 id="need-rule" className="text-sm text-black">
+                    <b>אילו פגישות המערכת תספור בסבב הזה? </b>
+                    {customRule ? null
+                      : orgRule === undefined ? "טוען..." : orgRule === false ? "הטעינה נכשלה. אפשר לקבוע לסבב הזה."
+                      : orgRule ? `לפי מה שהארגון קבע: ${ruleSummary(orgRule)}` : <span className="text-red-600">לפני שממשיכים צריך לקבוע פעם אחת. הבחירה תישמר לסבבים הבאים.</span>}
+                  </h3>
+                  {/* Shown open with the organization's answers; changing one makes it this round's own rule. */}
+                  <div id="round-rule" className="flex flex-col gap-3">
+                    {orgRule === undefined ? null : (
+                      <>
+                        {!orgRule && !customRule && <RulesIntro />}
+                        {orgRule && !customRule && <p className="text-sm text-slate-600">אלה התשובות שהארגון קבע. שינוי של תשובה כאן חל על הסבב הזה בלבד.</p>}
+                        <MeetingRulesEditor value={customRule || orgRule || EMPTY_RULE} onChange={setCustomRule} idPrefix="round-rule" showPreview
+                          missing={attempted && (customRule || !orgRule) ? firstMissing(customRule || EMPTY_RULE) : null} />
+                        {attempted && customRule && !isRuleComplete(customRule) && <p role="alert" className="text-sm text-red-600">נשארה שאלה בלי תשובה — היא מסומנת באדום.</p>}
+                      </>
+                    )}
+                    {customRule && (
+                      <>
+                        <label className="flex items-center gap-2 cursor-pointer w-fit">
+                          <input type="checkbox" checked={ruleOverride} onChange={e => setRuleOverride(e.target.checked)} className="accent-blue-600" />
+                          לשנות גם לבתי ספר שנקבע להם אחרת בכרטיס
+                        </label>
+                        {!round && orgRule === null && canSaveOrgRule && (
+                          <label className="flex items-center gap-2 cursor-pointer w-fit">
+                            <input type="checkbox" checked={saveOrgRule} onChange={e => setSaveOrgRule(e.target.checked)} className="accent-blue-600" />
+                            לשמור את הבחירה גם לסבבים הבאים
+                          </label>
+                        )}
+                        {!round && orgRule && (
+                          <button type="button" onClick={() => { setCustomRule(null); setRuleOverride(false); }} className="text-sm text-slate-500 hover:underline w-fit">חזרה למה שהארגון קבע</button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           {stepKey === "advisors" && (
-            <AdvisorExclusionsEditor value={exclusions} onChange={setExclusions} users={orgUsers} idPrefix="round-exclusions"
-              impact={exclusionImpact} firstIds={roundAdvisorIds} firstLabel="מלווים בתי ספר בסבב" />
+            <div className="flex flex-col gap-8">
+              <AdvisorExclusionsEditor value={exclusions} onChange={setExclusions} users={orgUsers} idPrefix="round-exclusions"
+                impact={exclusionImpact} firstIds={roundAdvisorIds} firstLabel="מלווים בתי ספר בסבב" />
+              <CalendarSection roundName={name} startDate={startDate} endDate={endDate} advisors={roundAdvisors} calendar={calendar} setCalendar={setCalendar} />
+              {attempted && !round && !calendar.answer && <p role="alert" className="text-red-700">ענו על השאלה על יומני היועצים כדי להמשיך.</p>}
+            </div>
           )}
 
           {stepKey === "plan" && (
@@ -927,13 +1057,14 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
               excludedIds={excludedIds} setExcludedIds={setExcludedIds} overlaps={planOverlaps} attempted={attempted}
               onDecide={decideMeeting} decideError={decideError} onRetry={() => setPlanReload(n => n + 1)}
               academicYear={academicYear} startDate={startDate} months={planMonths} onSchoolChanged={reloadPlanSchool}
-              flags={planFlags} setFlags={setPlanFlags} onTodoCount={setPlanTodoCount} />
+              flags={planFlags} setFlags={setPlanFlags} onTodoCount={setPlanTodoCount}
+              canAddParts={type === "by_service"} partAdditions={partAdditions} onPartAddition={setPartAddition} orgUsers={orgUsers} />
           )}
 
           {planMode === "plan" && ["fielddays", "summary"].includes(stepKey) && (
             <div className={stepKey === "fielddays" ? "" : "hidden"}>
-              <FieldDaysStep meetings={fieldMeetings} onStatus={setFieldDaysStatus} onMakeRemote={makeRemote} onAssign={assignFieldDays} onHoursPerDay={setFieldHoursPerDay}
-                body={{ academic_year: academicYear, start_date: startDate, end_date: endDate, requirement: requirementPayload(), advisor_exclusions: exclusions || {} }} />
+              <FieldDaysStep meetings={fieldMeetings} onStatus={setFieldDaysStatus} onMakeRemote={makeRemote} onAssign={assignFieldDays} onMoveMeeting={moveMeeting} onHoursPerDay={setFieldHoursPerDay}
+                body={{ academic_year: academicYear, start_date: startDate, end_date: endDate, requirement: requirementPayload(), advisor_exclusions: exclusions || {}, part_additions: partAdditions }} />
               {/* The step's one summary line */}
               {stepKey === "fielddays" && !fieldDaysStatus.loading && (fieldDaysStatus.ok
                 ? <p role="status" className="mt-3 bg-emerald-50 text-emerald-800 rounded-lg px-3 py-2">✓ לכל הפגישות הפיזיות נבחרו תאריכים.</p>
@@ -951,7 +1082,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
               <CapacityStep meetings={planPayload(planRows, planAnswers, excludedIds)} hoursPerDay={fieldHoursPerDay} calendarTaskId={calendar.taskId}
                 schoolIds={planRows.map(r => r.school_id).filter(id => !excludedIds.has(id))}
                 acks={capacityAcks} setAcks={setCapacityAcks} onStatus={setCapacityStatus}
-                body={{ academic_year: academicYear, start_date: startDate, end_date: endDate, requirement: requirementPayload(), advisor_exclusions: exclusions || {}, round_id: round?.id || null }} />
+                body={{ academic_year: academicYear, start_date: startDate, end_date: endDate, requirement: requirementPayload(), advisor_exclusions: exclusions || {}, round_id: round?.id || null, part_additions: partAdditions }} />
               {stepKey === "capacity" && attempted && !capacityStatus.ok && !capacityStatus.loading && (
                 <p role="alert" className="mt-3 bg-red-50 text-red-800 rounded-lg px-3 py-2">
                   יש יועצים שחסר להם זמן, או שלא הצלחנו לקרוא את היומן שלהם. סמנו "ידוע לי, להמשיך בכל זאת" בכל שורה כזו, או תקנו בשלבים הקודמים.
@@ -1092,6 +1223,34 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
           />
         )}
 
+        {gcCustomizing && (() => {
+          const same = gcCustomizing === "same";
+          const name = ids => (ids || []).map(id => orgUsers.find(u => u.id === id)?.full_name || "").filter(Boolean).join(", ");
+          return (
+            <GefenCurrentCustomizeModal
+              title={same ? "גפן+שוטף עם אותו יועץ" : "גפן+שוטף עם יועצים שונים"}
+              explain={same ? `בתי ספר שלא תשנו עבורם יקבלו: ${sameSplit === "separate" ? "פגישות נפרדות" : sameSplit === "combined" ? "פגישה משותפת אחת" : "את האפשרות שתבחרו במסך הקודם"} (חוץ ממי שבכרטיס שלו "נקבעות בנפרד").`
+                : `בתי ספר שלא תשנו עבורם יקבלו: ${GEFEN_CURRENT_SPLIT_OPTIONS.find(o => o.value === split)?.label || "את האפשרות שתבחרו במסך הקודם"}.`}
+              schools={same ? gcSameSchools : gcDiffSchools}
+              options={same ? [{ value: "separate", label: "פגישות נפרדות" }, { value: "combined", label: "פגישה משותפת אחת" }] : GEFEN_CURRENT_SPLIT_OPTIONS}
+              columns={same
+                ? [{ key: "adv", label: "יועץ מלווה", render: s => name(s.advisors?.gefen) },
+                   { key: "cg", label: "מתאם פגישות גפן", render: s => s.gc_coordinators?.gefen },
+                   { key: "cc", label: "מתאם פגישות שוטף", render: s => s.gc_coordinators?.current }]
+                : [{ key: "ag", label: "יועץ מלווה גפן", render: s => name(s.advisors?.gefen) },
+                   { key: "ac", label: "יועץ מלווה שוטף", render: s => name(s.advisors?.current) }]}
+              defaultOf={gcDefault}
+              noteOf={s => (s.gc_separate_card ? 'בכרטיס: "פגישות גפן ושוטף נקבעות בנפרד"' : null)}
+              warnOf={same ? (s => (s.gc_coordinators?.differ ? "מתאם שונה לגפן ולשוטף — בפגישה משותפת תצטרכו לבחור למי לשלוח את הבקשה" : null)) : undefined}
+              overrides={Object.fromEntries((same ? gcSameSchools : gcDiffSchools).filter(s => customGc[s.school_id]).map(s => [s.school_id, customGc[s.school_id]]))}
+              onConfirm={d => {
+                const group = new Set((same ? gcSameSchools : gcDiffSchools).map(s => s.school_id));
+                setGcBySchool(prev => ({ ...Object.fromEntries(Object.entries(prev).filter(([sid]) => !group.has(sid))), ...d }));
+                setGcCustomizing(null);
+              }}
+              onCancel={() => setGcCustomizing(null)} />
+          );
+        })()}
         {customizing && (
           <StageScopeCustomizeModal meetingLabel="בסבב הזה" schools={sixYearSchools} defaultScope={stageScope} overrides={customScopes}
             onConfirm={d => {

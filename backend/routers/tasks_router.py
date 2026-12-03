@@ -1084,8 +1084,25 @@ class MeetingRequirementIn(BaseModel):
     # "פגישה לא נדרשת בסבב" — {school_id: [part, ...]} copied from the task's round
     # (task_logic.apply_part_exclusions); never taken from the request body.
     school_part_exclusions: dict | None = None
+    # "הוסף בכל זאת" — {school_id: {part: {advisor_ids, length}}} from the task's round
+    # (task_logic.apply_part_additions); never taken from the request body.
+    school_part_additions: dict | None = None
+    added_by_round: bool = False
+    # A round's גפן+שוטף choices (task_logic.expand_meeting_condition) — stamped from the round only.
+    gefen_current_same_split: str | None = None
+    gefen_current_split_by_school: dict | None = None
     # Stamped at creation (_prepare_meeting_conditions) — see task_logic._matching_meetings.
     count_any_meeting_type: bool = False
+
+
+def _stamp_gefen_current_choices(cond: dict, requirement: dict | None) -> None:
+    """A round's גפן+שוטף choices on one of its tasks' meeting conditions (task_logic.expand_meeting_condition)."""
+    req = requirement or {}
+    for key in ("gefen_current_same_split", "gefen_current_split_by_school"):
+        if req.get(key):
+            cond[key] = req[key]
+        else:
+            cond.pop(key, None)
 
 
 def _stamp_round_plan(db, org_id: str, round_id: str | None, success_criteria: dict | None) -> None:
@@ -1096,17 +1113,21 @@ def _stamp_round_plan(db, org_id: str, round_id: str | None, success_criteria: d
     counts what the school has, and that option would count only meetings booked through this task."""
     if not round_id or not success_criteria:
         return
-    rows = db.table("meeting_rounds").select("plan_mode, part_exclusions").eq("id", round_id).eq("org_id", org_id).execute().data or []
+    rows = db.table("meeting_rounds").select("plan_mode, part_exclusions, part_additions, requirement").eq("id", round_id).eq("org_id", org_id).execute().data or []
     if not rows:
         return
     is_plan = rows[0].get("plan_mode") == "plan"
     part_exclusions = rows[0].get("part_exclusions") or None
+    part_additions = rows[0].get("part_additions") or None
     for g in success_criteria.get("groups") or []:
         for c in g.get("conditions") or []:
             if c.get("type") != "meeting":
                 continue
             if part_exclusions:
                 c["school_part_exclusions"] = part_exclusions
+            if part_additions:
+                c["school_part_additions"] = part_additions
+            _stamp_gefen_current_choices(c, rows[0].get("requirement"))
             if is_plan:
                 c["round_plan"] = True
                 c["require_additional_meeting"] = None
@@ -1129,6 +1150,18 @@ def _require_inside_round(db, org_id: str, round_id: str | None, success_criteri
             "code": "outside_round", "problems": problems,
             "message": "המשימה חורגת מהגדרות הסבב: " + "; ".join(p["message"] for p in problems),
         })
+
+
+def _round_part_additions(db, org_id: str, round_id: str | None) -> dict:
+    """The round's "הוסף בכל זאת" map, for the wizard's pre-check (like _round_part_exclusions)."""
+    if not round_id:
+        return {}
+    try:
+        rows = db.table("meeting_rounds").select("part_additions").eq("id", round_id).eq("org_id", org_id).execute().data or []
+    except Exception as exc:
+        logger.warning("_round_part_additions failed (non-fatal): %s", exc)
+        return {}
+    return (rows[0].get("part_additions") if rows else None) or {}
 
 
 def _round_part_exclusions(db, org_id: str, round_id: str | None) -> dict:
@@ -1298,7 +1331,9 @@ def _school_meeting_conditions(
     same = _same_gefen_current_advisors(school_advisors)
     out: list[dict] = []
     for c in conditions:
-        expanded = task_logic.expand_meeting_condition(c, card_service_type, same, separate)
+        expanded = task_logic.expand_meeting_condition(c, card_service_type, same, separate, school_id)
+        if c.get("school_part_additions"):
+            expanded = task_logic.apply_part_additions(expanded, c, school_id)  # "הוסף בכל זאת" of its round
         if not expanded:
             return None
         for e in expanded:
@@ -1361,6 +1396,19 @@ def _round_plan_requests(rnd: dict, conditions: list[dict], school: dict, school
         swap = {}
         for part in parts:
             swap.update((((plan.get(school["id"]) or {}).get(part) or {}).get("advisor_swap")) or {})
+        # How many of each month's requests go in person: the month's 🏫 count minus the in-person
+        # meetings already booked in it (meeting_rounds.physical_split); the first ones of the month.
+        in_person_left: dict = {}
+        if per_meeting:
+            booked = {}
+            for m in task_logic._matching_meetings(c, school_meetings, None):
+                d = (m.get("meeting_date") or "")[:10]
+                if rnd["start_date"] <= d <= rnd["end_date"] and m.get("meeting_type") == "physical":
+                    booked[d[5:7]] = booked.get(d[5:7], 0) + 1
+            for month in {w[2] for w in windows}:
+                total = sum(1 for w in windows if w[2] == month)
+                in_person_left[month] = meeting_rounds.physical_split(
+                    rnd, school["id"], parts, month, total, booked.get(month, 0)) if month else 0
         for a, b, month in windows:
             where = {}
             if swap:
@@ -1369,10 +1417,12 @@ def _round_plan_requests(rnd: dict, conditions: list[dict], school: dict, school
             if length:
                 where.update({"duration_mode": "manual", "duration_minutes": length})  # this round's length
             if per_meeting:
-                # The round marks each meeting: in person only in a month marked 🏫 (offered on the
-                # advisor's field days), remote otherwise — whatever the task said.
-                physical = meeting_rounds.marked_physical(rnd, school["id"], parts, month)
-                where = {"use_field_days": physical, "meeting_type": "physical" if physical else "remote"}
+                # The round marks each meeting: in person only as many as the month's 🏫 count
+                # (offered on the advisor's field days), remote otherwise — whatever the task said.
+                physical = in_person_left.get(month, 0) > 0
+                if physical:
+                    in_person_left[month] -= 1
+                where.update({"use_field_days": physical, "meeting_type": "physical" if physical else "remote"})
                 assigned = meeting_rounds.assigned_field_days(rnd, school["id"], parts, month) if physical else None
                 if assigned is not None:
                     where["field_day_dates"] = assigned  # booked only on these days (none → no request)
@@ -1571,7 +1621,21 @@ def _check_meeting_problems(
         # The wizard's requirements aren't stamped yet (a created task's conditions are).
         task_requirements = [r if r.school_part_exclusions else r.model_copy(update={"school_part_exclusions": round_part_exclusions})
                              for r in task_requirements]
-    has_exclusions = any(r.advisor_exclusions or r.school_part_exclusions for r in task_requirements)
+    if round_id:
+        # The round's גפן+שוטף choices (a created task's conditions carry them stamped).
+        try:
+            rq = (db.table("meeting_rounds").select("requirement").eq("id", round_id).eq("org_id", org_id).execute().data or [{}])[0].get("requirement")
+        except Exception as exc:
+            logger.warning("_check_meeting_problems: round requirement lookup failed (non-fatal): %s", exc)
+            rq = None
+        if rq:
+            task_requirements = [r.model_copy(update={k: rq.get(k) for k in ("gefen_current_same_split", "gefen_current_split_by_school")})
+                                 for r in task_requirements]
+    round_part_additions = _round_part_additions(db, org_id, round_id) if round_id else {}
+    if round_part_additions:
+        task_requirements = [r if r.school_part_additions else r.model_copy(update={"school_part_additions": round_part_additions})
+                             for r in task_requirements]
+    has_exclusions = any(r.advisor_exclusions or r.school_part_exclusions or r.school_part_additions for r in task_requirements)
     has_by_service = any(r.meeting_service_type == task_logic.BY_SERVICE for r in task_requirements)
     service_type_by_school = (
         {sid: f.get("service_type") for sid, f in resolve_inherited_year_admin(db, school_ids, academic_year).items()}
@@ -1698,6 +1762,8 @@ def _check_meeting_problems(
                 "missing_advisor": False, "missing_duration": False,
                 "missing_advisor_types": [], "missing_duration_types": [],
             })
+            if req.added_by_round:
+                entry["added_by_round"] = True  # its advisors are the round's (apply_part_additions)
             # A saved "קבע אחר לפגישה זו בלבד" value fills the gap, exactly as in
             # _build_meeting_ranges — otherwise a scheduled task that used one would be held back.
             type_override = school_overrides.get(service_type) or {}
@@ -1716,7 +1782,7 @@ def _check_meeting_problems(
         advisor_pending_types = []
         pending_marked = school.get("advisor_pending_types")
         for t in list(type_needs):
-            if not advisor_pending.blocked_parts([t], school_advisors, pending_marked):
+            if type_needs[t].get("added_by_round") or not advisor_pending.blocked_parts([t], school_advisors, pending_marked):
                 continue
             pending_advisor_types = [a for a in advisor_pending.pending_types(pending_marked, school_advisors)
                                      if a in _card_types_for_meeting(t)]
@@ -2170,6 +2236,10 @@ def _prepare_meeting_conditions(success_criteria: dict | None, org_id: str, advi
                 c.pop("exclude_advisor_ids", None)
                 c.pop("also_matches_types", None)
                 c.pop("school_part_exclusions", None)  # from the round only (_stamp_round_plan)
+                c.pop("school_part_additions", None)
+                c.pop("added_by_round", None)
+                c.pop("gefen_current_same_split", None)  # גפן+שוטף choices: from the round only
+                c.pop("gefen_current_split_by_school", None)
                 if advisor_exclusions:
                     c["advisor_exclusions"] = advisor_exclusions
                 else:
@@ -3607,7 +3677,8 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                 continue  # its advisors book every meeting themselves — nothing to request
             if school_conditions and pending_marked:
                 blocked = advisor_pending.blocked_parts(
-                    [c.get("meeting_service_type") for c in school_conditions], advisor_map.get(school["id"], {}), pending_marked,
+                    [c.get("meeting_service_type") for c in school_conditions if not c.get("added_by_round")],
+                    advisor_map.get(school["id"], {}), pending_marked,
                 )
                 if blocked:
                     # No link for a meeting whose advisor is "טרם הוגדר"; the school's other meetings still go.

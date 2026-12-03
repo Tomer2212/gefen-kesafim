@@ -5,18 +5,20 @@ import WorkHoursPanel from "../workHours/WorkHoursPanel";
 import DirectStyleDateInput from "../tasks/DirectStyleDateInput";
 import { formatDateDMY } from "../tasks/taskShared";
 
-// "תאריכים חסומים ושעות עבודה" — the round setup's step after "בתי ספר": the org's blocked dates
-// inside the round's dates (each with how many of the round's schools it blocks —
-// POST /rounds/blocked-dates-preview; add / delete through the existing /schools/blocked-dates),
-// and the org's working hours (WorkHoursPanel — a change there is the org's, for every link).
-// Then "יומני היועצים": are the advisors' calendars surely up to date? If not sure, a "סמן כבוצע"
-// person task can go to the round's advisors at once (POST /person-tasks/, users mode, checkbox) —
-// optional. calendar = {answer: "yes"|"unsure", taskId}, kept in the draft.
-// "הבא" waits for "בדקתי…" (confirmed) and an answer to the calendar question.
+// "פרטים טכניים" of the round setup's first step (under its dates): the org's blocked dates inside
+// the round's dates (POST /rounds/blocked-dates-preview; add / delete through the existing
+// /schools/blocked-dates) and the org's working hours (WorkHoursPanel — a change there is the org's,
+// for every link). The round's schools aren't known yet here, so how many of them each date blocks
+// is told in the summary step. "הבא" waits for "בדקתי…" (confirmed).
+// CalendarSection ("יומני היועצים") is shown in the "יועצים" step, where the round's advisors are known:
+// are their calendars surely up to date? If not sure, a "סמן כבוצע" person task can go to them at
+// once (POST /person-tasks/, users mode, checkbox) — optional. calendar = {answer, taskId}, in the draft.
 
 // onHoursDirty(bool): the hours are being edited and not saved yet — "הבא" waits for them.
-export default function RoundBlockedHoursStep({ startDate, endDate, schoolIds, confirmed, setConfirmed, onInfo, onHoursDirty,
-  roundName, advisors = [], calendar = {}, setCalendar }) {
+// The round setup's boxes: a black rounded frame around each area (like "אפיון הפגישות").
+const BOX = "rounded-2xl border border-black p-4 flex flex-col gap-3";
+
+export default function RoundBlockedHoursStep({ startDate, endDate, schoolIds = [], confirmed, setConfirmed, onInfo, onHoursDirty, showCounts = true }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
@@ -51,7 +53,7 @@ export default function RoundBlockedHoursStep({ startDate, endDate, schoolIds, c
 
   return (
     <div className="flex flex-col gap-6">
-      <section aria-labelledby="rb-blocked" className="flex flex-col gap-3">
+      <section aria-labelledby="rb-blocked" className={BOX}>
         <h3 id="rb-blocked" className="text-base font-bold text-slate-800">תאריכים חסומים בתאריכי הסבב</h3>
         <p className="text-slate-700">בתאריך חסום בתי הספר לא יוכלו לקבוע פגישה (למשל חג או יום חופש). בדקו שלא חסר כאן יום, ושאין יום מיותר.</p>
         {error && <p role="alert" className="text-red-700 bg-red-50 rounded-lg px-3 py-2">{error} <button type="button" className="underline" onClick={() => setReload(n => n + 1)}>לנסות שוב</button></p>}
@@ -63,7 +65,7 @@ export default function RoundBlockedHoursStep({ startDate, endDate, schoolIds, c
                 <th scope="col" className="text-right px-3 py-2">תאריכים</th>
                 <th scope="col" className="text-right px-3 py-2">סיבה</th>
                 <th scope="col" className="text-right px-3 py-2">חסום ל</th>
-                <th scope="col" className="text-right px-3 py-2">בתי ספר בסבב</th>
+                {showCounts && <th scope="col" className="text-right px-3 py-2">בתי ספר בסבב</th>}
                 <th scope="col" className="px-3 py-2"><span className="sr-only">פעולות</span></th>
               </tr>
             </thead>
@@ -73,7 +75,7 @@ export default function RoundBlockedHoursStep({ startDate, endDate, schoolIds, c
                   <th scope="row" className="text-right font-medium px-3 py-2 whitespace-nowrap"><span dir="ltr" className="inline-block">{formatRange(r.start_date, r.end_date)}</span></th>
                   <td className="px-3 py-2">{r.reason}</td>
                   <td className="px-3 py-2">{r.scope_field ? `${scopeFieldLabel(r.scope_field)}: ${(r.scope_values || []).join(", ")}` : "כל בתי הספר"}</td>
-                  <td className="px-3 py-2">{r.affected === 0 ? "אף אחד" : r.affected === data.schools ? `כולם (${r.affected})` : r.affected}</td>
+                  {showCounts && <td className="px-3 py-2">{r.affected === 0 ? "אף אחד" : r.affected === data.schools ? `כולם (${r.affected})` : r.affected}</td>}
                   <td className="px-3 py-2 text-left whitespace-nowrap">
                     {confirmDelete === r.id ? (
                       <span className="inline-flex items-center gap-2">
@@ -99,15 +101,12 @@ export default function RoundBlockedHoursStep({ startDate, endDate, schoolIds, c
         ))}
       </section>
 
-      <section aria-labelledby="rb-hours" className="flex flex-col gap-3">
+      <section aria-labelledby="rb-hours" className={BOX}>
         <h3 id="rb-hours" className="text-base font-bold text-slate-800">שעות עבודה</h3>
-        <WorkHoursPanel idPrefix="round-wh" onLoaded={d => onInfo?.({ hours: d })} onSaved={d => onInfo?.({ hours: d })}
+        <WorkHoursPanel idPrefix="round-wh" alwaysOpen onLoaded={d => onInfo?.({ hours: d })} onSaved={d => onInfo?.({ hours: d })}
           onDirty={d => { setHoursDirty(d); onHoursDirty?.(d); }}
           note="בתי הספר יוכלו לקבוע פגישה עם יועץ רק בימים ובשעות האלה. שינוי כאן משנה את שעות העבודה של כל הארגון, בכל הקישורים לקביעת פגישות." />
       </section>
-
-      <CalendarSection roundName={roundName} startDate={startDate} endDate={endDate} advisors={advisors}
-        calendar={calendar} setCalendar={setCalendar} />
 
       {hoursDirty && (
         <p role="status" className="text-amber-800 bg-amber-50 rounded-lg px-3 py-2">⚠ יש שינויים בשעות העבודה שלא נשמרו. לחצו "שמור שינויים" או "ביטול" כדי להמשיך.</p>
@@ -127,7 +126,7 @@ function inDays(n) {
 }
 
 // "יומני היועצים" — a question, and (only when not sure) an optional task to the advisors.
-function CalendarSection({ roundName, startDate, endDate, advisors, calendar, setCalendar }) {
+export function CalendarSection({ roundName, startDate, endDate, advisors, calendar, setCalendar }) {
   const assignable = advisors.filter(a => !a.cantAssign);
   const [picked, setPicked] = useState(() => new Set(assignable.map(a => a.id)));
   const [due, setDue] = useState(() => inDays(3));

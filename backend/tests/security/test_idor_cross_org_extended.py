@@ -2223,6 +2223,8 @@ def test_round_audience_and_plan_never_show_another_orgs_school(org_a_client, or
     assert mine.status_code == theirs.status_code == 200
     ids = {s["school_id"] for s in mine.json()["schools"]}
     assert ORG_B_SCHOOL_ID in ids and not ids & {s["school_id"] for s in theirs.json()["schools"]}
+    # גפן+שוטף data (5ב) rides on the same org-scoped rows.
+    assert all({"gc_same", "gc_separate_card", "gc_coordinators"} <= set(s) for s in mine.json()["schools"])
     rule = {"rule": {"count_by": "all", "show_past": False,
                      "past_status": {k: "skip" for k in ("scheduled", "postponed", "cancelled", "cancelled_reviewed", "other")}}, "override": False}
     for key in ("manual_school_ids", "only_school_ids"):
@@ -2518,7 +2520,8 @@ def test_round_capacity_simulate_own_org_works_and_filters_strangers(org_b_clien
         {"kind": "move_advisor", "school_id": ORG_B_SCHOOL_ID, "part": "gefen", "to_advisor_id": ORG_A_MANAGER_ID},
     ]})
     assert resp.status_code == 200, resp.text
-    assert [r["reason"] for r in resp.json()["rejected"]] == ["school", "advisor"]
+    # Both refused: another org's school, another org's advisor (also "not this advisor's meeting").
+    assert [r["index"] for r in resp.json()["rejected"]] == [0, 1]
     assert all(a["id"] != ORG_A_MANAGER_ID for a in resp.json()["options"]["advisors"])
     after = admin_db.table("meeting_rounds").select("school_plan, capacity_snapshot").eq("id", rid).execute().data[0]
     assert after == before  # nothing written
@@ -2547,7 +2550,56 @@ def test_round_capacity_apply_own_org_previews_and_refuses_strangers(org_b_clien
     assert resp.status_code == 422 and resp.json()["detail"]["code"] == "rejected_changes"
     # The preview (confirm=False) of a valid change writes nothing.
     resp = org_b_client.post(f"/rounds/{rid}/capacity/apply", json={"advisor_id": ORG_B_OWNER_ID, "month": "12", "changes": [
-        {"kind": "length", "school_id": ORG_B_SCHOOL_ID, "part": "gefen", "minutes": 45}]})
+        {"kind": "length", "minutes": 45}]})
     assert resp.status_code == 200, resp.text
     assert "preview" in resp.json()
     assert admin_db.table("meeting_rounds").select("school_plan").eq("id", rid).execute().data[0]["school_plan"] == plan
+
+
+# "הוסף בכל זאת" (part_additions on PATCH /rounds/{id} — 5א): another org's advisor or school is never kept.
+
+def test_round_part_additions_cross_org_rejected(org_a_client, org_b_round, admin_db):
+    rid = org_b_round["id"]
+    resp = org_a_client.patch(f"/rounds/{rid}", json={"part_additions": {ORG_B_SCHOOL_ID: {"current": {"advisor_ids": [ORG_A_MANAGER_ID]}}}})
+    assert resp.status_code == 404
+    assert admin_db.table("meeting_rounds").select("part_additions").eq("id", rid).execute().data[0]["part_additions"] is None
+
+
+def test_round_part_additions_own_org_works_and_filters_strangers(org_b_client, org_b_round, admin_db):
+    from tests.security.conftest import ORG_B_OWNER_ID
+    rid = org_b_round["id"]
+    members = admin_db.table("meeting_rounds").select("school_ids").eq("id", rid).execute().data[0]["school_ids"] or []
+    sid = members[0] if members else ORG_B_SCHOOL_ID
+    resp = org_b_client.patch(f"/rounds/{rid}", json={"part_additions": {
+        sid: {"current": {"advisor_ids": [ORG_B_OWNER_ID, ORG_A_MANAGER_ID], "length": 45}},
+        ORG_A_SCHOOL_ID: {"current": {"advisor_ids": [ORG_B_OWNER_ID]}}}})
+    assert resp.status_code == 200, resp.text
+    stored = admin_db.table("meeting_rounds").select("part_additions").eq("id", rid).execute().data[0]["part_additions"]
+    expected = {sid: {"current": {"advisor_ids": [ORG_B_OWNER_ID], "length": 45}}} if sid in members else None
+    assert stored == expected
+
+
+# "זמן נסיעה" of a field day (PATCH /rounds/field-days/{id}/travel — 4ב).
+
+def test_field_day_travel_never_writes_another_orgs_day(org_b_client, admin_db):
+    foreign = admin_db.table("advisor_field_days").insert({
+        "org_id": ORG_A_ID, "advisor_id": ORG_A_MANAGER_ID, "day": "2099-12-16"}).execute().data[0]
+    try:
+        assert org_b_client.patch(f"/rounds/field-days/{foreign['id']}/travel", json={"minutes": 30}).status_code == 404
+        row = admin_db.table("advisor_field_days").select("travel_minutes").eq("id", foreign["id"]).execute().data[0]
+        assert row["travel_minutes"] is None
+    finally:
+        admin_db.table("advisor_field_days").delete().eq("id", foreign["id"]).execute()
+
+
+def test_field_day_travel_own_org_day_works(org_b_client, admin_db):
+    own = admin_db.table("advisor_field_days").insert({
+        "org_id": ORG_B_ID, "advisor_id": ORG_B_MANAGER_ID, "day": "2099-12-17"}).execute().data[0]
+    try:
+        resp = org_b_client.patch(f"/rounds/field-days/{own['id']}/travel", json={"minutes": 30})
+        assert resp.status_code == 200, resp.text
+        assert admin_db.table("advisor_field_days").select("travel_minutes").eq("id", own["id"]).execute().data[0]["travel_minutes"] == 30
+        assert org_b_client.patch(f"/rounds/field-days/{own['id']}/travel", json={"minutes": 0}).json()["travel_minutes"] is None
+        assert org_b_client.patch(f"/rounds/field-days/{own['id']}/travel", json={"minutes": 500}).status_code == 422
+    finally:
+        admin_db.table("advisor_field_days").delete().eq("id", own["id"]).execute()

@@ -117,3 +117,11 @@ def test_reset_brings_a_part_back_to_the_card():
         [{"kind": "reset", "school_id": "s1", "part": "gefen"}], plan=plan, months=["12"], start="2026-12-01",
         end="2026-12-31", advisor_id="a2", org_advisor_ids={"a1", "a2"}, line_month="12")
     assert rejected == [] and meetings["s1"]["gefen"] == {"months": {"12": 1}} and {"a1", "a2"} <= affected
+
+
+def test_a_change_to_a_meeting_outside_the_advisors_line_is_refused():
+    _s, meetings, kept, _a, rejected = sim_mod.clean(
+        [{"kind": "move_advisor", "school_id": "s2", "part": "gefen", "to_advisor_id": "a2"}],
+        plan=PLAN, months=["12"], start="2026-12-01", end="2026-12-31", advisor_id="a1",
+        org_advisor_ids={"a1", "a2"}, line_month="12", line_parts=[("s1", "gefen")])
+    assert kept == [] and rejected == [{"index": 0, "reason": "school"}] and meetings == PLAN

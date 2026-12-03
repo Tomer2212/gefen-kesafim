@@ -115,6 +115,59 @@ def _span(hours) -> int | None:
     return (h2 * 60 + m2) - (h1 * 60 + m1)
 
 
+def smart_suggestions(months: list[dict], advisors: dict, hours_per_day: float = DEFAULT_HOURS_PER_DAY) -> list[dict]:
+    """"הצעות לחיסכון בנסיעות" (stage 4ג) — only ever suggested, never done by itself. An advisor
+    goes to a city on a field day of month M; a later month of the round has one in-person meeting
+    of that advisor in that city and nothing else there that month, so that trip only exists for
+    it: offer to move it to the day in M, when the day still has room (its hours — the row's, else
+    hours_per_day — minus the meetings already on it and the travel between them). By city only
+    (no maps). Each meeting is offered once, to the first day that fits.
+    months = the board's months in round order ({month, start, end, meetings}); advisors =
+    {advisor_id: {days: [{day, travel_minutes}]}}."""
+    out: list[dict] = []
+    offered: set[str] = set()
+    day_sets = {aid: {d["day"][:10] for d in (a.get("days") or [])} for aid, a in (advisors or {}).items()}
+    for i, mo in enumerate(months):
+        for aid, a in (advisors or {}).items():
+            for fd in a.get("days") or []:
+                day = fd["day"][:10]
+                if not (mo["start"] <= day <= mo["end"]):
+                    continue
+                mine = [x for x in mo["meetings"] if aid in (x.get("advisor_ids") or [])]
+                on_day = [x for x in mine if day in set(x.get("days") or []) | set(x.get("offer") or [])]
+                cities = {x["city"] for x in on_day if x.get("city")}
+                if not cities:
+                    continue  # nothing of this day says where the advisor goes
+                assigned = [x for x in mine if day in (x.get("days") or [])]
+                spans = [_span((x.get("day_hours") or {}).get(day)) for x in on_day]
+                capacity = next((s for s in spans if s), None) or int(hours_per_day * 60)
+                travel = int(fd.get("travel_minutes") or 0)
+                used = sum(x["length"] * x.get("count", 1) / max(1, len(x.get("days") or [])) for x in assigned)
+                free = capacity - used - travel * max(0, len(assigned) - 1)
+                for later in months[i + 1:]:
+                    for x in later["meetings"]:
+                        if x["key"] in offered or aid not in (x.get("advisor_ids") or []) or x.get("city") not in cities:
+                            continue
+                        if x.get("booked"):
+                            continue  # the school already booked it that month — moving would ask for another
+                        # Every advisor of the meeting must be out in the field that day.
+                        if any(day not in day_sets.get(other, set()) for other in x.get("advisor_ids") or []):
+                            continue
+                        there = sum(y.get("count", 1) for y in later["meetings"]
+                                    if aid in (y.get("advisor_ids") or []) and y.get("city") == x["city"])
+                        if there != 1:
+                            continue  # the advisor goes there that month anyway — no trip saved
+                        need = x["length"] + (travel if assigned or used else 0)
+                        if need > free:
+                            continue
+                        offered.add(x["key"])
+                        free -= need
+                        out.append({"key": x["key"], "school_id": x["school_id"], "school_name": x.get("school_name") or "",
+                                    "city": x["city"], "part": x["part"], "advisor_id": aid, "from_month": later["month"],
+                                    "to_month": mo["month"], "day": day, "length": x["length"]})
+    return out
+
+
 def validate(meetings: list[dict], assignments: dict[str, list[str]], field_days: dict[str, list[str]]) -> list[dict]:
     """Meetings a school couldn't book: no day assigned ("none"), every assigned day misses a
     field day of one of its visiting advisors ("not_field_day"), or every such day's hours

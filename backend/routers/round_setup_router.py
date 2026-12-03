@@ -191,6 +191,22 @@ def audience_explain(body: AudienceExplainIn, user: Annotated[dict, Depends(get_
     by_school: dict[str, list[dict]] = {}
     for m in meetings:
         by_school.setdefault(m["school_id"], []).append(m)
+    # גפן+שוטף schools: their meeting coordinators for גפן and for שוטף (the "התאמה אישית" window
+    # flags the ones that differ — a combined meeting then needs a choice of whom to send it to).
+    gc_coordinators: dict[str, dict] = {}
+    try:
+        gc_ids = [s["id"] for s in schools if (year_map.get(s["id"]) or {}).get("service_type") == "gefen_current"]
+        if gc_ids:
+            from routers import tasks_router
+            for row in (get_admin_client().table("schools").select("*").eq("org_id", user["org_id"])
+                        .in_("id", gc_ids).execute().data or []):
+                g, c = tasks_router._gefen_current_coordinators(row, None)
+                gc_coordinators[row["id"]] = {
+                    "gefen": (g or {}).get("name") or (g or {}).get("email"), "current": (c or {}).get("name") or (c or {}).get("email"),
+                    "differ": bool(g and c and not tasks_router._same_coordinator(g, c)),
+                }
+    except Exception as exc:
+        logger.warning("audience_explain gefen+current coordinators failed (non-fatal): %s", exc)
     out = []
     for s in schools:
         sid = s["id"]
@@ -204,6 +220,9 @@ def audience_explain(body: AudienceExplainIn, user: Annotated[dict, Depends(get_
             "service_type": (year_row or {}).get("service_type"),
             "advisors": task_logic.school_advisor_lists(s),
             "principal_same_person": bool(same_person.get(sid)),
+            "gc_same": bool(s.get("advisor_gefen_current_same")),
+            "gc_separate_card": task_logic.gefen_current_separate(year_row),
+            "gc_coordinators": gc_coordinators.get(sid),
             "reasons": [_reason(c, s, year_row, names) for c in failed or []],
         })
     out.sort(key=lambda r: r["school_name"] or "")

@@ -50,6 +50,8 @@ def clean(changes: list, *, plan: dict, months: list[str], start: str, end: str,
         elif kind in ("move_advisor", "move_month", "to_remote", "reset") or (kind == "length" and c.get("school_id")):
             if part_entry(c) is None:
                 reason = "school"
+            elif kind != "reset" and line_parts is not None and (c.get("school_id"), c.get("part")) not in set(line_parts):
+                reason = "school"  # not one of this advisor's meetings that month — it would change nothing here
         if reason is None and kind == "move_advisor":
             to = c.get("to_advisor_id")
             if to not in org_advisor_ids or to == advisor_id:
@@ -122,11 +124,17 @@ def clean(changes: list, *, plan: dict, months: list[str], start: str, end: str,
 
 
 def _tidy(entry: dict) -> None:
-    """In person only in months that still have a meeting; field days only of in-person months."""
-    have = {m for m, n in (entry.get("months") or {}).items() if n}
+    """In person only in months that still have a meeting (never more of them than the month has);
+    field days only of in-person months."""
+    months = entry.get("months") or {}
+    have = {m for m, n in months.items() if n}
     if isinstance(entry.get("physical"), list):
         entry["physical"] = [m for m in entry["physical"] if m in have]
     keep = set(entry.get("physical") or [])
+    if isinstance(entry.get("physical_counts"), dict):
+        entry["physical_counts"] = {m: min(int(k), int(months[m])) for m, k in entry["physical_counts"].items() if m in keep}
+        if not entry["physical_counts"]:
+            entry.pop("physical_counts")
     for field in ("field_days", "field_day_offer", "field_day_hours", "field_day_offer_hours"):
         if isinstance(entry.get(field), dict):
             entry[field] = {m: v for m, v in entry[field].items() if m in keep}

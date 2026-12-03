@@ -246,6 +246,9 @@ export default function CapacitySimulator({ roundId, advisorId, advisorName, mon
                 <li>{preview.preview.link_updates === 1 ? "בקשה אחת שכבר נשלחה" : `${preview.preview.link_updates} בקשות שכבר נשלחו`} תתעדכן באותו קישור (יועץ או אורך). פגישות שכבר נקבעו לא משתנות.</li>
               )}
               {preview.preview.field_days.length > 0 && <li>יתווסף ל{advisorName} יום שטח: {preview.preview.field_days.map(dayText).join(", ")}.</li>}
+              {(preview.preview.hours_not_kept || []).length > 0 && (
+                <li>השעות שבחרתם ליום השטח ({preview.preview.hours_not_kept.map(dayText).join(", ")}) לא נשמרות, כי לפגישות של החודש לא נבחרו ימים מסוימים — ביום הזה אפשר יהיה לקבוע בכל שעות העבודה.</li>
+              )}
             </ul>
             {preview.preview.drops.length > 0 && (
               <p className="text-amber-900 bg-amber-50 rounded px-2 py-1">

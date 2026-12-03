@@ -27,7 +27,7 @@ _log = logging.getLogger(__name__)
 
 # The round's settings whose change can leave a task's requests outside it.
 ROUND_FIELDS = ("start_date", "end_date", "requirement", "school_ids", "excluded_school_ids",
-                "advisor_exclusions", "part_exclusions", "status", "school_plan", "meeting_rules", "physical_school_ids",
+                "advisor_exclusions", "part_exclusions", "part_additions", "status", "school_plan", "meeting_rules", "physical_school_ids",
                 "physical_visitors", "field_exempt_advisor_ids")
 
 

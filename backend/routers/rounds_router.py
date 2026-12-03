@@ -48,6 +48,11 @@ class RequirementIn(BaseModel):
     # "התאמה אישית" — {school_id: scope}: six-year schools whose choice differs from stage_scope
     # (read through task_logic.effective_stage_scope, like a task condition's).
     stage_scope_by_school: dict[str, str] | None = None
+    # גפן+שוטף whose גפן and שוטף advisors are the same people: combined (one meeting — also when
+    # missing, as before) | separate; and {school_id: combined|separate} exceptions for any גפן+שוטף
+    # school ("התאמה אישית") — task_logic.expand_meeting_condition.
+    gefen_current_same_split: str | None = None
+    gefen_current_split_by_school: dict[str, str] | None = None
 
 
 class PlanPartIn(BaseModel):
@@ -59,6 +64,8 @@ class PlanPartIn(BaseModel):
     months: dict[str, int] | None = None
     # The months ("MM") whose meetings are held in person (🏫); None = the round marks whole schools.
     physical: list[str] | None = None
+    # How many of each 🏫 month's meetings are in person ({"MM": k}); a 🏫 month without one = all.
+    physical_counts: dict[str, int] | None = None
     # The field days each in-person month's meeting may be booked on ({"MM": ["YYYY-MM-DD"]}).
     field_days: dict[str, list[str]] | None = None
     # The dates offered to the meeting on the "ימי שטח" board (its row's dates, by city etc.) — the
@@ -109,6 +116,9 @@ class RoundCreateIn(BaseModel):
     # "היצע מול ביקוש" shortages the manager accepted ("ידוע לי") — "advisor|MM|remote|physical":
     # the daily check (round_capacity_daily) doesn't alert about them again the next morning.
     capacity_acked_short: list[str] = []
+    # "הוסף בכל זאת" — {school_id: {part: {advisor_ids, length}}}: a meeting type the card doesn't
+    # have, asked in this round only (task_logic.apply_part_additions).
+    part_additions: dict | None = None
 
 
 class PlanPreviewIn(BaseModel):
@@ -123,6 +133,7 @@ class PlanPreviewIn(BaseModel):
     round_id: str | None = None  # editing a round: its own answers are shown, and it isn't an overlap
     meeting_rules: dict | None = None
     counted_meetings: dict[str, bool] = {}
+    part_additions: dict | None = None  # "הוסף בכל זאת"
 
 
 class MeetingDecisionIn(BaseModel):
@@ -140,6 +151,7 @@ class PhysicalCheckIn(BaseModel):
     school_ids: list[str]
     requirement: RequirementIn
     advisor_exclusions: dict = {}
+    part_additions: dict | None = None  # "הוסף בכל זאת"
 
 
 class PhysicalPreviewIn(PhysicalCheckIn):
@@ -170,6 +182,7 @@ class RoundPatchIn(BaseModel):
     # {conflict id: "align"} — the manager's approval in the "בעיות" window (_save_round).
     conflict_resolutions: dict[str, str] | None = None
     meeting_rules: dict | None = None
+    part_additions: dict | None = None  # "הוסף בכל זאת" — replaces the round's map when sent
 
 
 class AudienceApplyIn(BaseModel):
@@ -248,6 +261,17 @@ def _validate_requirement(req: RequirementIn, db=None, org_id: str | None = None
     out = req.model_dump()
     if out["meeting_service_type"] != task_logic.BY_SERVICE:
         out["gefen_current_split"] = None
+        out["gefen_current_same_split"] = None
+        out["gefen_current_split_by_school"] = None
+    else:
+        if out.get("gefen_current_same_split") not in (None, *task_logic.GEFEN_CURRENT_SPLIT_VALUES):
+            raise HTTPException(status_code=422, detail="בחירה לא תקינה לבתי ספר גפן+שוטף עם אותו יועץ")
+        gc = {sid: v for sid, v in (out.get("gefen_current_split_by_school") or {}).items()
+              if isinstance(sid, str) and v in task_logic.GEFEN_CURRENT_SPLIT_VALUES}
+        if gc and db is not None and org_id:
+            allowed = {r["id"] for r in db.table("schools").select("id").in_("id", list(gc)).eq("org_id", org_id).execute().data or []}
+            gc = {sid: v for sid, v in gc.items() if sid in allowed}
+        out["gefen_current_split_by_school"] = gc or None
     by_school = out.pop("stage_scope_by_school", None) if out["meeting_service_type"] != "current" else None
     out.pop("stage_scope_by_school", None)
     if by_school:
@@ -464,14 +488,30 @@ def _build_school_plan(org_id: str, rnd: dict, school_ids: list[str], client: di
             # the round that still have a meeting of this part.
             physical = ans.physical if ans is not None and ans.physical is not None else (
                 prev.get("physical") if prev and isinstance(prev.get("physical"), list) else None)
-            if physical is None and default_physical:
-                # A school joining a round that marks each meeting: its card's 🏫 months.
+            from_card = physical is None and default_physical
+            if from_card:
+                # A school joining a round that marks each meeting: its card's 🏫 months — one
+                # meeting of each in person (the card's 🏫 = "one of them"), as the setup table offers.
                 physical = meeting_plan.physical_in(card, part, rnd["academic_year"], start, end)
             if physical is not None:
                 allowed = set(meeting_plan.round_months(rnd["academic_year"], start, end))
                 if isinstance(snap.get("months"), dict):
                     allowed &= {m for m, n in snap["months"].items() if n}
                 snap["physical"] = [m for m in meeting_plan.ACADEMIC_MONTHS if m in allowed and m in set(physical)]
+                # How many of a 🏫 month's meetings are in person (1..its meetings); a month without
+                # a count = all of them (meeting_rounds.part_physical_count).
+                given = ans.physical_counts if ans is not None and ans.physical_counts is not None else (
+                    prev.get("physical_counts") if prev and isinstance(prev.get("physical_counts"), dict) else None)
+                if given is None and from_card:
+                    given = {m: 1 for m in snap["physical"]}
+                if isinstance(given, dict):
+                    counts = {}
+                    for m in snap["physical"]:
+                        k, n = given.get(m), (snap.get("months") or {}).get(m)
+                        if isinstance(k, int) and not isinstance(k, bool) and k >= 1:
+                            counts[m] = min(k, int(n)) if n else k
+                    if counts:
+                        snap["physical_counts"] = counts
                 # The days a school may book each in-person month on (and the days offered to it on
                 # the board): inside that month of the round.
                 for field in ("field_days", "field_day_offer"):
@@ -515,6 +555,32 @@ def _build_school_plan(org_id: str, rnd: dict, school_ids: list[str], client: di
         if missing_parts:
             missing.append({"school_id": sid, "school_name": school.get("name"), "parts": missing_parts})
     return out, missing
+
+
+def _clean_part_additions(db, org_id: str, raw, school_ids) -> dict | None:
+    """"הוסף בכל זאת": the round's schools only, this org's advisors only (at least one), known
+    parts, a length of 15–240 minutes or none."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    members = set(school_ids or [])
+    wanted = {a for parts in raw.values() if isinstance(parts, dict) for e in parts.values() if isinstance(e, dict)
+              for a in e.get("advisor_ids") or [] if isinstance(a, str)}
+    org = ({p["id"] for p in db.table("profiles").select("id").eq("org_id", org_id).in_("id", list(wanted)).execute().data or []}
+           if wanted else set())
+    out: dict = {}
+    for sid, parts in raw.items():
+        if sid not in members or not isinstance(parts, dict):
+            continue
+        for part, e in parts.items():
+            if part not in task_logic.ADVISOR_EXCLUSION_TYPES or not isinstance(e, dict):
+                continue
+            ids = [a for a in dict.fromkeys(e.get("advisor_ids") or []) if a in org]
+            if not ids:
+                continue
+            length = e.get("length")
+            out.setdefault(sid, {})[part] = {"advisor_ids": ids,
+                                             "length": int(length) if isinstance(length, int) and 15 <= length <= 240 else None}
+    return out or None
 
 
 def _clean_round_override(field: str, value, org_advisors, rnd: dict, start: date, end: date) -> dict | None:
@@ -625,6 +691,7 @@ def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_
     db = get_admin_client()
     excluded = [sid for sid in dict.fromkeys(body.excluded_school_ids) if sid in set(school_ids)]
     exclusions = _clean_exclusions(db, user["org_id"], body.advisor_exclusions) or None
+    additions = _clean_part_additions(db, user["org_id"], body.part_additions, school_ids)
     rules = _round_rules(db, user["org_id"], body.meeting_rules)
     decisions = _fix_decisions(db, school_ids, rules, body.start_date, body.end_date, body.academic_year, user["org_id"],
                                _clean_decisions(db, school_ids, body.counted_meetings))
@@ -632,7 +699,7 @@ def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_
     if body.plan_mode == "plan":
         rnd_like = {"academic_year": body.academic_year, "start_date": body.start_date, "end_date": body.end_date,
                     "requirement": requirement, "advisor_exclusions": exclusions, "plan_mode": "plan",
-                    "meeting_rules": rules, "counted_meetings": decisions}
+                    "meeting_rules": rules, "counted_meetings": decisions, "part_additions": additions}
         # Excluded schools get their card numbers too (so returning one to the round just works),
         # but only the round's active schools must have a number before it is saved.
         school_plan, missing = _build_school_plan(user["org_id"], rnd_like, school_ids, body.school_plan, None, False)
@@ -651,6 +718,7 @@ def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_
         "physical_school_ids": [sid for sid in body.physical_school_ids if sid in set(school_ids)],
         "physical_visitors": _clean_visitors(db, user["org_id"], body.physical_visitors, set(body.physical_school_ids) & set(school_ids)),
         "advisor_exclusions": exclusions,
+        "part_additions": additions,
         "excluded_school_ids": excluded,
         "plan_mode": body.plan_mode, "school_plan": school_plan,
         "meeting_rules": rules, "counted_meetings": decisions,
@@ -688,7 +756,8 @@ def physical_preview(body: PhysicalPreviewIn, user: Annotated[dict, Depends(get_
     ids = list(_org_school_ids(db, user["org_id"], list(dict.fromkeys(body.school_ids))))
     exclusions = _clean_exclusions(db, user["org_id"], body.advisor_exclusions) or None
     rnd_like = {"academic_year": body.academic_year, "start_date": body.start_date, "end_date": body.end_date,
-                "requirement": requirement, "advisor_exclusions": exclusions}
+                "requirement": requirement, "advisor_exclusions": exclusions,
+                "part_additions": _clean_part_additions(db, user["org_id"], body.part_additions, ids)}
     cond = meeting_rounds.round_condition(rnd_like)
     schools, _m, year_map, _g, _c = task_logic._fetch_schools_and_meetings(
         user["org_id"], body.academic_year, only_school_ids=ids, details_only=True) if ids else ([], [], {}, {}, {})
@@ -702,7 +771,8 @@ def physical_preview(body: PhysicalPreviewIn, user: Annotated[dict, Depends(get_
             for part in task_logic.meeting_parts(c.get("meeting_service_type")):
                 if part in [p["part"] for p in parts]:
                     continue
-                aids = [a for a in meeting_rounds._advisor_ids_for(school, [part]) if a not in removed]
+                own = c.get("advisor_ids") if c.get("added_by_round") else meeting_rounds._advisor_ids_for(school, [part])
+                aids = [a for a in own or [] if a not in removed]
                 parts.append({"part": part, "advisor_ids": aids})
                 advisor_ids.update(aids)
         out.append({"school_id": school["id"], "parts": parts})
@@ -731,6 +801,7 @@ class FieldDaysPreviewIn(PhysicalPreviewIn):
     # The setup table's in-person meetings:
     # {school_id: {part: {"months": {"MM": n}, "physical": ["MM"], "field_days": {"MM": ["YYYY-MM-DD"]}}}}.
     meetings: dict[str, dict[str, dict]] = {}
+    hours_per_day: float = field_day_plan.DEFAULT_HOURS_PER_DAY  # "יום שטח = X שעות" (a day without its own hours)
 
 
 class SetupFieldDaysIn(BaseModel):
@@ -752,7 +823,8 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
               if any((p or {}).get("physical") for p in (parts or {}).values())}
     preview = physical_preview(PhysicalPreviewIn(
         academic_year=body.academic_year, start_date=body.start_date, end_date=body.end_date,
-        school_ids=list(marked), requirement=body.requirement, advisor_exclusions=body.advisor_exclusions), user) if marked else {"schools": []}
+        school_ids=list(marked), requirement=body.requirement, advisor_exclusions=body.advisor_exclusions,
+        part_additions=body.part_additions), user) if marked else {"schools": []}
     ids = [s["school_id"] for s in preview["schools"]]  # this org's only
     info: dict[str, dict] = {}
     durations: dict[str, dict] = {}
@@ -764,6 +836,21 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
                 .eq("academic_year", body.academic_year).in_("school_id", ids).execute().data or []}
         except Exception as exc:
             logger.warning("field day board: durations failed (non-fatal): %s", exc)
+    # Meetings already booked in the round's dates, per (school, part, month) — a suggestion never
+    # moves a month the school already booked (its meeting would then count twice / need another).
+    booked: dict[tuple[str, str, str], int] = {}
+    if ids:
+        try:
+            for mt in (db.table("meetings").select("school_id, meeting_date, meeting_service_type")
+                       .in_("school_id", ids).in_("status", ["scheduled", "completed"])
+                       .gte("meeting_date", body.start_date).lte("meeting_date", body.end_date).execute().data or []):
+                for part, types in meeting_plan.PART_MEETING_TYPES.items():
+                    if mt.get("meeting_service_type") in types:
+                        k = (mt["school_id"], part, (mt.get("meeting_date") or "")[5:7])
+                        booked[k] = booked.get(k, 0) + 1
+        except Exception as exc:
+            logger.warning("field day board: booked meetings failed (non-fatal, no suggestions): %s", exc)
+            booked = None
     months = meeting_plan.round_months(body.academic_year, start, end)
     by_month: dict[str, list[dict]] = {m: [] for m in months}
     assignments: dict[str, list[str]] = {}
@@ -772,13 +859,15 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
         for p in school["parts"]:
             entry = (marked.get(sid) or {}).get(p["part"]) or {}
             counts = entry.get("months") or {}
-            card_len = sum((durations.get(sid) or {}).get(f) or 0 for f in _DURATION_FIELDS.get(p["part"], [])) or 60
+            card_len = ((((body.part_additions or {}).get(sid) or {}).get(p["part"]) or {}).get("length")
+                        or sum((durations.get(sid) or {}).get(f) or 0 for f in _DURATION_FIELDS.get(p["part"], [])) or 60)
             p = {**p, "advisor_ids": meeting_rounds.plan_advisors(marked, sid, [p["part"]], p["advisor_ids"])}
             for m in entry.get("physical") or []:
                 if m not in by_month:
                     continue
                 length = meeting_rounds.plan_length(marked, sid, [p["part"]], m) or card_len
-                n = max(1, int(counts.get(m) or 1))
+                k = meeting_rounds.part_physical_count(entry, m)  # only the month's in-person ones
+                n = max(1, int(k if k is not None else (counts.get(m) or 1)))
                 key = field_day_plan.meeting_key(sid, p["part"], m)
                 assignments[key] = list(((entry.get("field_days") or {}).get(m)) or [])
                 by_month[m].append({
@@ -788,6 +877,8 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
                     "district": (info.get(sid) or {}).get("district") or "",
                     "advisor_ids": p["advisor_ids"], "length": length, "count": n, "minutes": length * n,
                     "days": assignments[key],
+                    "offer": list(((entry.get("field_day_offer") or {}).get(m)) or []),
+                    "booked": (booked or {}).get((sid, p["part"], m), 0),
                     # The hours of each assigned day (the school's own, else its row's) — validate.
                     "day_hours": {d: h for d, h in {**(((entry.get("field_day_offer_hours") or {}).get(m)) or {}),
                                                     **(((entry.get("field_day_hours") or {}).get(m)) or {})}.items()
@@ -798,11 +889,11 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
     if advisor_ids:
         for p in db.table("profiles").select("id, full_name, email").eq("org_id", user["org_id"]).in_("id", advisor_ids).execute().data or []:
             advisors[p["id"]] = {"name": p.get("full_name") or p.get("email") or "", "days": []}
-        for r in (db.table("advisor_field_days").select("id, advisor_id, day, source").eq("org_id", user["org_id"])
+        for r in (db.table("advisor_field_days").select("id, advisor_id, day, source, travel_minutes").eq("org_id", user["org_id"])
                   .in_("advisor_id", advisor_ids).gte("day", max(start, date.today()).isoformat()).lte("day", body.end_date)
                   .order("day").execute().data or []):
             advisors.setdefault(r["advisor_id"], {"name": "", "days": []})["days"].append(
-                {"id": r["id"], "day": r["day"], "source": r.get("source")})
+                {"id": r["id"], "day": r["day"], "source": r.get("source"), "travel_minutes": r.get("travel_minutes")})
     field_days = {aid: [d["day"] for d in a["days"]] for aid, a in advisors.items()}
     out = []
     for m in months:
@@ -815,8 +906,11 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
             "meetings": ms, "summary": field_day_plan.summarize(ms),
             "problems": field_day_plan.validate(ms, assignments, field_days),
         })
+    hours_per_day = getattr(body, "hours_per_day", None) or field_day_plan.DEFAULT_HOURS_PER_DAY
     return {"months": out, "advisors": advisors, "ok": all(not x["problems"] for x in out),
-            "hours_per_day": field_day_plan.DEFAULT_HOURS_PER_DAY}
+            "hours_per_day": hours_per_day,
+            # "הצעות לחיסכון בנסיעות" — only suggested; the page moves a meeting when the manager asks.
+            "suggestions": field_day_plan.smart_suggestions(out, advisors, hours_per_day) if booked is not None else []}
 
 
 @router.post("/field-days-preview")
@@ -873,15 +967,17 @@ def blocked_dates_preview(body: BlockedDatesPreviewIn, user: Annotated[dict, Dep
         field = r.get("scope_field")
         affected = len(schools) if not field else sum(1 for sc in schools if sc.get(field) in (r.get("scope_values") or []))
         out.append({**r, "affected": affected})
-    # The round's schools' scope fields: the add form offers their values (BlockedDatesModal).
+    # The round's schools' scope fields: the add form offers their values (BlockedDatesModal). Before
+    # the schools are chosen (the setup's first step) — every active school of the org.
+    fields_from = schools if ids else (db.table("schools").select(", ".join(BLOCKED_DATE_SCOPE_FIELDS)).eq("org_id", user["org_id"])
+                                       .eq("status", "active").execute().data or [])
     return {"rules": out, "schools": len(schools),
-            "school_fields": [{k: sc.get(k) for k in BLOCKED_DATE_SCOPE_FIELDS} for sc in schools]}
+            "school_fields": [{k: sc.get(k) for k in BLOCKED_DATE_SCOPE_FIELDS} for sc in fields_from]}
 
 
 class CapacityPreviewIn(FieldDaysPreviewIn):
     # Here `meetings` holds every meeting of the round (remote too):
     # {school_id: {part: {"months": {"MM": n}, "physical": ["MM"], "field_day_offer_hours": {...}}}}.
-    hours_per_day: float = field_day_plan.DEFAULT_HOURS_PER_DAY
     # Editing a round: its own open requests are its demand already, never "other" requests.
     round_id: str | None = None
 
@@ -950,7 +1046,8 @@ def round_capacity_body(rnd: dict) -> "CapacityPreviewIn":
     return CapacityPreviewIn(
         academic_year=rnd["academic_year"], start_date=rnd["start_date"], end_date=rnd["end_date"],
         school_ids=meeting_rounds.round_school_ids(rnd), requirement=rnd.get("requirement") or {},
-        advisor_exclusions=rnd.get("advisor_exclusions") or {}, meetings=rnd.get("school_plan") or {}, round_id=rnd["id"])
+        advisor_exclusions=rnd.get("advisor_exclusions") or {}, meetings=rnd.get("school_plan") or {}, round_id=rnd["id"],
+        part_additions=rnd.get("part_additions"))
 
 
 def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = False, sim: dict | None = None,
@@ -981,7 +1078,8 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
     ids = sorted(_org_school_ids(db, org_id, list(dict.fromkeys([*body.school_ids, *body.meetings]))))
     preview = physical_preview(PhysicalPreviewIn(
         academic_year=body.academic_year, start_date=body.start_date, end_date=body.end_date,
-        school_ids=ids, requirement=body.requirement, advisor_exclusions=body.advisor_exclusions), user) if ids else {"schools": []}
+        school_ids=ids, requirement=body.requirement, advisor_exclusions=body.advisor_exclusions,
+        part_additions=body.part_additions), user) if ids else {"schools": []}
     exclusions = _clean_exclusions(db, org_id, body.advisor_exclusions) or {}
     schools, booked_meetings, year_map, _g, _c = task_logic._fetch_schools_and_meetings(
         org_id, body.academic_year, only_school_ids=ids, meetings_from=body.start_date) if ids else ([], [], {}, {}, {})
@@ -994,6 +1092,7 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
     # A meeting already booked in the round is in the calendar (busy) and fills one of the month's
     # meetings — counting it as demand too would count it twice.
     booked: dict[tuple[str, str, str], int] = {}
+    booked_in_person: dict[tuple[str, str, str], int] = {}
     booked_rows: dict[tuple[str, str, str], list[dict]] = {}
     for mt in booked_meetings:
         day = (mt.get("meeting_date") or "")[:10]
@@ -1003,17 +1102,30 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
             if mt.get("meeting_service_type") in types:
                 k = (mt["school_id"], part, day[5:7])
                 booked[k] = booked.get(k, 0) + 1
-                booked_rows.setdefault(k, []).append({"id": mt.get("id"), "date": day})
+                if mt.get("meeting_type") == "physical":
+                    booked_in_person[k] = booked_in_person.get(k, 0) + 1
+                booked_rows.setdefault(k, []).append({"id": mt.get("id"), "date": day, "physical": mt.get("meeting_type") == "physical"})
     def still_needed(sid, part, month, n):
         return max(0, int(n) - booked.get((sid, part, month), 0))
+
+    def still_needed_split(sid, part, month, n, entry):
+        """(in person, remote) still needed: the month's 🏫 count (meeting_rounds.part_physical_count)
+        minus the in-person meetings already booked, the rest remote — as the send splits them."""
+        left = still_needed(sid, part, month, n)
+        k = meeting_rounds.part_physical_count(entry, month)
+        k = int(n) if k is None else k
+        in_person = max(0, min(left, k - booked_in_person.get((sid, part, month), 0)))
+        return in_person, left - in_person
     windows = {m: (max(meeting_plan.month_date(body.academic_year, m), start), min(meeting_plan.month_end(body.academic_year, m), end))
                for m in months}
-    card_length = lambda sid, part: sum((year_map.get(sid) or {}).get(f) or 0 for f in _DURATION_FIELDS.get(part, [])) or 60
+    card_length = lambda sid, part: (((((body.part_additions or {}).get(sid) or {}).get(part) or {}).get("length"))
+                                     or sum((year_map.get(sid) or {}).get(f) or 0 for f in _DURATION_FIELDS.get(part, [])) or 60)
     sim = sim or {}
 
     def length_of(sid, part, advisor_ids=(), month=None):
         return meeting_rounds.plan_length(body.meetings, sid, [part], month) or card_length(sid, part)
     contributions: dict[tuple[str, str, str], list[dict]] = {}
+    physical_count: dict[tuple[str, str], int] = {}  # (advisor, month) → in-person meetings still needed
 
     demand: dict[tuple[str, str, str], int] = {}  # (advisor, month, remote|physical|self) → minutes
     min_len: dict[str, int] = {}
@@ -1024,12 +1136,26 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
     def add(aid, month, kind, minutes):
         demand[(aid, month, kind)] = demand.get((aid, month, kind), 0) + minutes
 
+    def add_part_demand(sid, p, entry, m, kind, n, length):
+        for aid in p["advisor_ids"]:
+            add(aid, m, kind, int(n) * length)
+            if kind == "physical":
+                physical_count[(aid, m)] = physical_count.get((aid, m), 0) + int(n)
+            if sim:
+                contributions.setdefault((aid, m, kind), []).append(
+                    {"school_id": sid, "school": school_names.get(sid) or "", "part": p["part"], "count": int(n),
+                     "length": length, "advisor_ids": p["advisor_ids"]})
+            if kind == "remote":
+                min_len[aid] = min(min_len.get(aid, length), length)
+            else:
+                for day, pair in (((entry.get("field_day_offer_hours") or {}).get(m)) or {}).items():
+                    hours_by_advisor_day.setdefault(aid, {}).setdefault(day, []).append(pair)
+
     for school in preview["schools"]:
         sid = school["school_id"]
         for p in school["parts"]:
             entry = (body.meetings.get(sid) or {}).get(p["part"]) or {}
             p = {**p, "advisor_ids": meeting_rounds.plan_advisors(body.meetings, sid, [p["part"]], p["advisor_ids"])}
-            physical = set(entry.get("physical") or [])
             for m, n in (entry.get("months") or {}).items():
                 if m not in windows:
                     continue
@@ -1037,23 +1163,12 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
                 if with_details:
                     for b in booked_rows.get((sid, p["part"], m), []):
                         for aid in p["advisor_ids"]:
-                            line_booked.setdefault((aid, m, "physical" if m in physical else "remote"), []).append(
-                                {**b, "school": school_names.get(sid) or school.get("school_name") or ""})
-                n = still_needed(sid, p["part"], m, n or 0)
-                if not n:
-                    continue
-                kind = "physical" if m in physical else "remote"
-                for aid in p["advisor_ids"]:
-                    add(aid, m, kind, int(n) * length)
-                    if sim:
-                        contributions.setdefault((aid, m, kind), []).append(
-                            {"school_id": sid, "school": school_names.get(sid) or "", "part": p["part"], "count": int(n),
-                             "length": length, "advisor_ids": p["advisor_ids"]})
-                    if kind == "remote":
-                        min_len[aid] = min(min_len.get(aid, length), length)
-                    else:
-                        for day, pair in (((entry.get("field_day_offer_hours") or {}).get(m)) or {}).items():
-                            hours_by_advisor_day.setdefault(aid, {}).setdefault(day, []).append(pair)
+                            line_booked.setdefault((aid, m, "physical" if b.get("physical") else "remote"), []).append(
+                                {"id": b["id"], "date": b["date"], "school": school_names.get(sid) or school.get("school_name") or ""})
+                in_person, remote = still_needed_split(sid, p["part"], m, n or 0, entry)
+                for kind, n in (("physical", in_person), ("remote", remote)):
+                    if n:
+                        add_part_demand(sid, p, entry, m, kind, n, length)
     # Advisors who book their own meetings: the card's plan for those parts still takes their time.
     for school in schools:
         sid = school["id"]
@@ -1121,10 +1236,13 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
         if aid in local:
             local[aid] = local[aid] + [{"start": f"{d['day']}T00:00:00", "end": f"{d['day']}T23:59:00"} for d in extra]
     field_days: dict[str, list[str]] = {}
+    travel: dict[tuple[str, str], int] = {}  # (advisor, day) → "זמן נסיעה בין פגישות"
     if advisor_ids:
-        for r in (db.table("advisor_field_days").select("advisor_id, day").eq("org_id", org_id).in_("advisor_id", advisor_ids)
+        for r in (db.table("advisor_field_days").select("advisor_id, day, travel_minutes").eq("org_id", org_id).in_("advisor_id", advisor_ids)
                   .gte("day", max(start, today).isoformat()).lte("day", body.end_date).execute().data or []):
             field_days.setdefault(r["advisor_id"], []).append(r["day"][:10])
+            if r.get("travel_minutes"):
+                travel[(r["advisor_id"], r["day"][:10])] = int(r["travel_minutes"])
     for aid, extra in (sim.get("field_days") or {}).items():
         for d in extra:
             if d["day"] not in field_days.get(aid, []):
@@ -1185,7 +1303,13 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
                         rows.append(row)
             if demand.get((aid, m, "physical")):
                 days = [d for d in field_days.get(aid, []) if lo.isoformat() <= d <= hi.isoformat()]
+                # Travel between meetings: one gap per meeting beyond the first of each day (the
+                # month's average travel time) — field_day_plan has no meeting order to do better.
+                gaps = max(0, physical_count.get((aid, m), 0) - len(days))
+                avg_travel = round(sum(travel.get((aid, d), 0) for d in days) / len(days)) if days else 0
+                demand[(aid, m, "physical")] += gaps * avg_travel
                 row = {"month": m, "kind": "physical", "demand_min": demand[(aid, m, "physical")], "other_demand_min": 0,
+                       "travel_min": gaps * avg_travel,
                        "supply_min": round_capacity.physical_supply(days, hours_by_advisor_day.get(aid, {}), body.hours_per_day),
                        "field_days": len(days)}
                 if sim:
@@ -1195,7 +1319,8 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
                     row["details"] = {
                         "today": today.isoformat(),
                         "days": {d: round_capacity.physical_supply([d], hours_by_advisor_day.get(aid, {}), body.hours_per_day) for d in days},
-                        "round_min": demand[(aid, m, "physical")],
+                        # The travel between meetings apart, so "למה?" tells it from more meetings asked.
+                        "round_min": demand[(aid, m, "physical")] - gaps * avg_travel, "travel_min": gaps * avg_travel,
                         "booked": line_booked.get((aid, m, "physical"), []),
                     }
                 rows.append(row)
@@ -1349,8 +1474,10 @@ def apply_round_capacity(round_id: str, body: CapacityApplyIn, user: Annotated[d
     new_plan = copy.deepcopy(out["meetings"])
     old_plan = rnd.get("school_plan") or {}
     field_days = [c for c in kept if c["kind"] == "add_field_day"]
+    hours_not_kept = []  # hours are kept only on meetings with chosen days; elsewhere it's a whole working day
     for c in field_days:  # the line's in-person meetings with chosen days that month get it too
         m = c["day"][5:7]
+        kept_hours = False
         for sid, part in out["line_parts"]:
             e = (new_plan.get(sid) or {}).get(part)
             if isinstance(e, dict) and m in (e.get("physical") or []) and m in (e.get("field_days") or {}):
@@ -1358,6 +1485,9 @@ def apply_round_capacity(round_id: str, body: CapacityApplyIn, user: Annotated[d
                     e.setdefault(f, {})[m] = sorted(set(e.get(f, {}).get(m) or []) | {c["day"]})
                 if c.get("from") and c.get("to"):
                     e.setdefault("field_day_offer_hours", {}).setdefault(m, {})[c["day"]] = [c["from"], c["to"]]
+                    kept_hours = True
+        if c.get("from") and c.get("to") and not kept_hours:
+            hours_not_kept.append(c["day"])
     moves = [c for c in kept if c["kind"] == "move_advisor"]
     access = _school_access(db, user["org_id"], sorted({c["school_id"] for c in moves}), people)
     needs_access = [{"school_id": c["school_id"], "advisor_id": c["to_advisor_id"]} for c in moves
@@ -1374,7 +1504,7 @@ def apply_round_capacity(round_id: str, body: CapacityApplyIn, user: Annotated[d
     summary = {
         "changed_parts": [{"school_id": sid, "part": part} for sid, part in round_capacity_sim.changed_parts(old_plan, new_plan)],
         "link_updates": len(updates), "drops": conflicts, "needs_access": needs_access,
-        "field_days": [c["day"] for c in field_days],
+        "field_days": [c["day"] for c in field_days], "hours_not_kept": hours_not_kept,
         "not_applied": [c for c in kept if c["kind"] == "ignore_event"],
     }
     if not body.confirm:
@@ -1387,15 +1517,21 @@ def apply_round_capacity(round_id: str, body: CapacityApplyIn, user: Annotated[d
     if missing:
         raise HTTPException(status_code=422, detail={"code": "needs_access", "needs_access": missing,
                                                      "message": "ליועץ החדש אין גישה לבית הספר — סמנו \"לתת גישה\" כדי להעביר אליו."})
+    # The round first: if it can't be saved (changed meanwhile), nothing else is written either.
+    if new_plan != old_plan:
+        try:
+            _save_round(db, user, rnd, {"school_plan": new_plan}, {c["id"]: "align" for c in conflicts})
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise HTTPException(status_code=409, detail={"code": "simulation_changed",
+                                                             "message": "הסבב השתנה מאז שבדקתם — התוצאה עודכנה. בדקו שוב ואשרו."})
+            raise
     for n in needs_access:
         db.table("advisor_schools").upsert({"advisor_id": n["advisor_id"], "school_id": n["school_id"]},
                                            on_conflict="advisor_id,school_id").execute()
     for c in field_days:
         db.table("advisor_field_days").upsert({"org_id": user["org_id"], "advisor_id": body.advisor_id, "day": c["day"],
                                                "round_id": rnd["id"]}, on_conflict="advisor_id,day", ignore_duplicates=True).execute()
-    saved = rnd
-    if new_plan != old_plan:
-        saved = _save_round(db, user, rnd, {"school_plan": new_plan}, {c["id"]: "align" for c in conflicts})
     changed = round_link_update.apply(db, updates) if updates else 0
     # The advisors whose meetings moved hear it in the bell.
     names = {sid: n for sid, n in ((c["school_id"], c["school"]) for r in out["line_rows"] for c in r.get("contributions") or [])}
@@ -1488,6 +1624,25 @@ def add_setup_field_days(body: SetupFieldDaysIn, user: Annotated[dict, Depends(g
 def delete_setup_field_day(field_day_id: str, user: Annotated[dict, Depends(get_current_user)], confirm_links: bool = False):
     _require_manager(user)
     return _delete_field_day(get_admin_client(), user, field_day_id, confirm_links)
+
+
+class FieldDayTravelIn(BaseModel):
+    minutes: int = 0  # 0 = no travel time
+
+
+@router.patch("/field-days/{field_day_id}/travel")
+def set_field_day_travel(field_day_id: str, body: FieldDayTravelIn, user: Annotated[dict, Depends(get_current_user)]):
+    """"זמן נסיעה בין פגישות" of one field day: the advisor's meetings that day keep it free around
+    them when a school books in person (meeting_booking_router._travel_by_advisor_day) — live, so
+    links already sent follow it at once."""
+    _require_manager(user)
+    if not 0 <= body.minutes <= 180:
+        raise HTTPException(status_code=422, detail="זמן נסיעה בין 0 ל־180 דקות")
+    db = get_admin_client()
+    if not _field_day_row(db, user, field_day_id):
+        raise HTTPException(status_code=404, detail="יום השטח לא נמצא")
+    db.table("advisor_field_days").update({"travel_minutes": body.minutes or None}).eq("id", field_day_id).eq("org_id", user["org_id"]).execute()
+    return {"id": field_day_id, "travel_minutes": body.minutes or None}
 
 
 def _field_day_row(db, user: dict, field_day_id: str) -> dict | None:
@@ -1594,7 +1749,8 @@ def plan_preview(body: PlanPreviewIn, user: Annotated[dict, Depends(get_current_
         school_ids, _entries = _audience(user["org_id"], body.criteria, body.academic_year, None, [])
     exclusions = _clean_exclusions(db, user["org_id"], body.advisor_exclusions) or None
     rnd_like = {"academic_year": body.academic_year, "start_date": body.start_date, "end_date": body.end_date,
-                "requirement": requirement, "advisor_exclusions": exclusions, "plan_mode": "plan"}
+                "requirement": requirement, "advisor_exclusions": exclusions, "plan_mode": "plan",
+                "part_additions": _clean_part_additions(db, user["org_id"], body.part_additions, school_ids)}
     start, end = date.fromisoformat(body.start_date), date.fromisoformat(body.end_date)
     same_dates = bool(existing) and existing["start_date"] == body.start_date and existing["end_date"] == body.end_date
     saved = (existing or {}).get("school_plan") or {}
@@ -1639,6 +1795,7 @@ def plan_preview(body: PlanPreviewIn, user: Annotated[dict, Depends(get_current_
                 "card_planned_in": (snap or {}).get("planned_in"),
                 "card_months": card_months, "months": entry.get("months"),
                 "physical": prev.get("physical") if isinstance(prev, dict) and isinstance(prev.get("physical"), list) else None,
+                "physical_counts": prev.get("physical_counts") if isinstance(prev, dict) and isinstance(prev.get("physical_counts"), dict) else None,
                 "field_days": prev.get("field_days") if isinstance(prev, dict) and isinstance(prev.get("field_days"), dict) else None,
                 "field_day_offer": prev.get("field_day_offer") if isinstance(prev, dict) and isinstance(prev.get("field_day_offer"), dict) else None,
                 "field_day_offer_hours": prev.get("field_day_offer_hours") if isinstance(prev, dict) and isinstance(prev.get("field_day_offer_hours"), dict) else None,
@@ -1660,7 +1817,14 @@ def plan_preview(body: PlanPreviewIn, user: Annotated[dict, Depends(get_current_
                      # Every part of the card's service type, also those the round doesn't ask (shown greyed).
                      "card_parts": card_parts,
                      "separate_parts": _separate_part_advisors(school, card_parts, set(parts), exclusions),
-                     "allocations": {p: year_row.get(f"meeting_allocation_{p}") for p in meeting_plan.PLAN_TYPES}})
+                     "allocations": {p: year_row.get(f"meeting_allocation_{p}") for p in meeting_plan.PLAN_TYPES},
+                     # "הוסף בכל זאת": the parts added to this round only, and what the card has for any
+                     # part (its advisors of that type, its length) as the add window's defaults.
+                     "added_parts": sorted(((rnd_like.get("part_additions") or {}).get(sid) or {}).keys()),
+                     "card_defaults": {part: {
+                         "advisor_ids": task_logic.school_advisor_lists(school).get("gefen" if part == "takuma" else part) or [],
+                         "length": sum(year_row.get(f) or 0 for f in _DURATION_FIELDS.get(part, [])) or None,
+                     } for part in task_logic.ADVISOR_EXCLUSION_TYPES}})
     rows.sort(key=lambda r: r["school_name"] or "")
     advisor_ids = list({a for r in rows for ids in r["separate_parts"].values() for a in ids})
     names: dict[str, str] = {}
@@ -1889,6 +2053,7 @@ def update_round(round_id: str, body: RoundPatchIn, user: Annotated[dict, Depend
         patch["physical_school_ids"] = [sid for sid in rnd.get("physical_school_ids") or [] if sid in members]
         patch["physical_visitors"] = {sid: v for sid, v in (rnd.get("physical_visitors") or {}).items() if sid in members}
         patch["part_exclusions"] = {sid: v for sid, v in (rnd.get("part_exclusions") or {}).items() if sid in members} or None
+        patch["part_additions"] = {sid: v for sid, v in (rnd.get("part_additions") or {}).items() if sid in members} or None
     if body.physical_school_ids is not None:
         patch["physical_school_ids"] = [sid for sid in dict.fromkeys(body.physical_school_ids) if sid in members]
     if body.excluded_school_ids is not None:
@@ -1901,6 +2066,9 @@ def update_round(round_id: str, body: RoundPatchIn, user: Annotated[dict, Depend
         patch["physical_visitors"] = {sid: v for sid, v in (rnd.get("physical_visitors") or {}).items() if sid in physical}
     if body.advisor_exclusions is not None:
         patch["advisor_exclusions"] = _clean_exclusions(db, user["org_id"], body.advisor_exclusions) or None
+    if body.part_additions is not None:
+        patch["part_additions"] = _clean_part_additions(
+            db, user["org_id"], body.part_additions, patch.get("school_ids") or meeting_rounds.round_school_ids(rnd))
     if body.field_exempt_advisor_ids is not None:
         ids = list(dict.fromkeys(body.field_exempt_advisor_ids))
         allowed = {r["id"] for r in db.table("profiles").select("id").eq("org_id", user["org_id"]).in_("id", ids).execute().data or []} if ids else set()
@@ -1909,6 +2077,7 @@ def update_round(round_id: str, body: RoundPatchIn, user: Annotated[dict, Depend
         merged = {**rnd, **patch}
         dates_same = merged["start_date"] == rnd["start_date"] and merged["end_date"] == rnd["end_date"]
         reshaped = ("requirement" in patch or "advisor_exclusions" in patch or "school_ids" in patch
+                    or "part_additions" in patch
                     or not dates_same)
         if body.school_plan is not None or reshaped:
             plan, _missing = _build_school_plan(
@@ -1926,7 +2095,57 @@ def update_round(round_id: str, body: RoundPatchIn, user: Annotated[dict, Depend
     if not patch:
         return rnd
     patch["updated_at"] = datetime.now(timezone.utc).isoformat()
-    return _save_round(db, user, rnd, patch, body.conflict_resolutions)
+    saved = _save_round(db, user, rnd, patch, body.conflict_resolutions)
+    if "part_additions" in patch and (patch["part_additions"] or None) != (rnd.get("part_additions") or None):
+        _restamp_part_additions(db, user["org_id"], round_id, saved.get("part_additions"))
+    gc_keys = ("gefen_current_same_split", "gefen_current_split_by_school")
+    if "requirement" in patch and any((patch["requirement"] or {}).get(k) != (rnd.get("requirement") or {}).get(k) for k in gc_keys):
+        _restamp_gefen_current(db, user["org_id"], round_id, saved.get("requirement"))
+    return saved
+
+
+def _restamp_gefen_current(db, org_id: str, round_id: str, requirement: dict | None) -> None:
+    """The round's גפן+שוטף choices changed: every task of the round follows them at once
+    (tasks_router._stamp_gefen_current_choices on each meeting condition)."""
+    tasks = db.table("org_tasks").select("*").eq("round_id", round_id).eq("org_id", org_id).execute().data or []
+    for task in tasks:
+        criteria = copy.deepcopy(task.get("success_criteria") or {})
+        conds = [c for g in criteria.get("groups") or [] for c in g.get("conditions") or [] if c.get("type") == "meeting"]
+        if not conds:
+            continue
+        for c in conds:
+            _tasks_router._stamp_gefen_current_choices(c, requirement)
+        db.table("org_tasks").update({"success_criteria": criteria}).eq("id", task["id"]).execute()
+        try:
+            task_logic.recompute_task_status_and_cache(db, org_id, {**task, "success_criteria": criteria})
+        except Exception as exc:
+            logger.warning("gefen+current restamp progress refresh failed (non-fatal, next cron run): %s", exc)
+
+
+def _restamp_part_additions(db, org_id: str, round_id: str, additions: dict | None) -> None:
+    """"הוסף בכל זאת" changed: every task of the round asks by it at once (school_part_additions on
+    its meeting conditions — sends, reminders, progress and the pre-check follow). A part no longer
+    added was already handled by _save_round's conflicts (its open requests removed)."""
+    tasks = db.table("org_tasks").select("*").eq("round_id", round_id).eq("org_id", org_id).execute().data or []
+    for task in tasks:
+        criteria = copy.deepcopy(task.get("success_criteria") or {})
+        changed = False
+        for g in criteria.get("groups") or []:
+            for c in g.get("conditions") or []:
+                if c.get("type") != "meeting":
+                    continue
+                if additions:
+                    c["school_part_additions"] = additions
+                else:
+                    c.pop("school_part_additions", None)
+                changed = True
+        if not changed:
+            continue
+        db.table("org_tasks").update({"success_criteria": criteria}).eq("id", task["id"]).execute()
+        try:
+            task_logic.recompute_task_status_and_cache(db, org_id, {**task, "success_criteria": criteria})
+        except Exception as exc:
+            logger.warning("part additions progress refresh failed (non-fatal, next cron run): %s", exc)
 
 
 @router.patch("/{round_id}/part-exclusions/{school_id}")

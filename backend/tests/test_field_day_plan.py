@@ -67,3 +67,65 @@ def test_validate_hours_shorter_than_the_meeting():
     ok = {**short, "day_hours": {"2099-12-10": ["08:00", "09:00"], "2099-12-11": ["12:00", "14:00"]}}
     assert fdp.validate([ok], two_days, fd) == []
     assert fdp.validate([{**short, "day_hours": {"2099-12-10": ["08:00", "09:00"]}}], two_days, fd) == []
+
+
+# --- "הצעות לחיסכון בנסיעות" (4ג): smart_suggestions ---
+
+def _m(key, city, month, aid="a1", days=(), count=1, length=60, offer=(), day_hours=None):
+    return {"key": key, "school_id": key, "school_name": key, "city": city, "part": "gefen", "month": month,
+            "advisor_ids": [aid] if isinstance(aid, str) else list(aid), "length": length, "count": count,
+            "days": list(days), "offer": list(offer), "day_hours": day_hours or {}}
+
+
+def _months(dec, jan):
+    return [{"month": "12", "start": "2099-12-01", "end": "2099-12-31", "meetings": dec},
+            {"month": "01", "start": "2100-01-01", "end": "2100-01-31", "meetings": jan}]
+
+
+ADV = {"a1": {"days": [{"day": "2099-12-10", "travel_minutes": None}]}}
+
+
+def test_a_lonely_january_meeting_in_the_same_city_is_offered_the_december_day():
+    from field_day_plan import smart_suggestions
+    out = smart_suggestions(_months([_m("alon", "אילת", "12", days=["2099-12-10"])], [_m("brosh", "אילת", "01")]), ADV)
+    assert out == [{"key": "brosh", "school_id": "brosh", "school_name": "brosh", "city": "אילת", "part": "gefen",
+                    "advisor_id": "a1", "from_month": "01", "to_month": "12", "day": "2099-12-10", "length": 60}]
+
+
+def test_no_suggestion_for_another_city_advisor_or_a_trip_that_happens_anyway():
+    from field_day_plan import smart_suggestions
+    dec = [_m("alon", "אילת", "12", days=["2099-12-10"])]
+    assert smart_suggestions(_months(dec, [_m("brosh", "חיפה", "01")]), ADV) == []
+    assert smart_suggestions(_months(dec, [_m("brosh", "אילת", "01", aid="a2")]), ADV) == []
+    # January has two meetings in Eilat: the advisor goes there anyway — nothing saved.
+    assert smart_suggestions(_months(dec, [_m("brosh", "אילת", "01"), _m("gefen", "אילת", "01")]), ADV) == []
+    assert smart_suggestions(_months(dec, [_m("brosh", "אילת", "01", count=2)]), ADV) == []
+
+
+def test_only_ever_earlier_and_only_while_the_day_has_room():
+    from field_day_plan import smart_suggestions
+    # December meeting, January field day: never postponed.
+    adv = {"a1": {"days": [{"day": "2100-01-10", "travel_minutes": None}]}}
+    assert smart_suggestions(_months([_m("brosh", "אילת", "12")], [_m("alon", "אילת", "01", days=["2100-01-10"])]), adv) == []
+    # A full day (row hours 09:00–11:00 with two hours already on it) has no room.
+    full = [_m("alon", "אילת", "12", days=["2099-12-10"], length=120, day_hours={"2099-12-10": ["09:00", "11:00"]})]
+    assert smart_suggestions(_months(full, [_m("brosh", "אילת", "01")]), ADV) == []
+
+
+def test_travel_counts_and_each_meeting_is_offered_once():
+    from field_day_plan import smart_suggestions
+    # 6 h day, 4 h on it + 60 min travel → room for one more 60-min meeting + travel? 4h+1h+1h = 6h: exactly one.
+    adv = {"a1": {"days": [{"day": "2099-12-10", "travel_minutes": 60}, {"day": "2099-12-11", "travel_minutes": None}]}}
+    dec = [_m("alon", "אילת", "12", days=["2099-12-10"], length=240), _m("arava", "אילת", "12", days=["2099-12-11"])]
+    jan = [_m("brosh", "אילת", "01")]
+    out = smart_suggestions(_months(dec, jan), adv)
+    assert [(s["key"], s["day"]) for s in out] == [("brosh", "2099-12-10")]
+    # A meeting with two advisors moves only to a day both are out.
+    two = [_m("brosh", "אילת", "01", aid=["a1", "a2"])]
+    assert smart_suggestions(_months([_m("alon", "אילת", "12", days=["2099-12-10"])], two), ADV) == []
+
+
+def test_a_meeting_already_booked_in_its_month_is_never_offered():
+    from field_day_plan import smart_suggestions
+    jan = [{**_m("brosh", "אילת", "01"), "booked": 1}]
+    assert smart_suggestions(_months([_m("alon", "אילת", "12", days=["2099-12-10"])], jan), ADV) == []

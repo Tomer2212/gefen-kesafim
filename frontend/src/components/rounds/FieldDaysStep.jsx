@@ -82,7 +82,12 @@ function loadGroupBy() {
   return ["city"];
 }
 
-export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMakeRemote, onHoursPerDay }) {
+const DISMISSED_KEY = "fieldDaySuggestionsDismissed";
+function readDismissed() {
+  try { return new Set(JSON.parse(localStorage.getItem(DISMISSED_KEY) || "[]")); } catch { return new Set(); }
+}
+
+export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMakeRemote, onHoursPerDay, onMoveMeeting }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
@@ -113,6 +118,14 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
   const [confirmRemote, setConfirmRemote] = useState(null); // the meeting to make remote
   const [picker, setPicker] = useState(null); // the meeting whose "+" (dates) window is open
   const [hoursEdit, setHoursEdit] = useState(null); // {group, day, label} — a row date's hours window
+  const [travelEdit, setTravelEdit] = useState(null); // {aid, fd} — a field day's "זמן נסיעה בין פגישות"
+  // "הצעות לחיסכון בנסיעות" put aside with "לא עכשיו" (this browser only): "key|day".
+  const [dismissed, setDismissed] = useState(readDismissed);
+  function dismiss(s) {
+    const next = new Set(dismissed).add(`${s.key}|${s.day}`);
+    setDismissed(next);
+    try { localStorage.setItem(DISMISSED_KEY, JSON.stringify([...next].slice(-300))); } catch { /* private window */ }
+  }
   // The ⋯ menu floats above the page (portal, fixed): inside the table's scroll box it made the
   // box scroll and cut the frozen headers. Like any floating menu it closes on scroll.
   useEffect(() => {
@@ -143,7 +156,7 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
     let stale = false;
     setError("");
     onStatus?.({ ok: false, loading: true });
-    axios.post("/rounds/field-days-preview", { ...body, school_ids: Object.keys(meetings), meetings })
+    axios.post("/rounds/field-days-preview", { ...body, school_ids: Object.keys(meetings), meetings, hours_per_day: Number(hoursPerDay) || 6 })
       .then(r => {
         if (stale) return;
         setData(r.data);
@@ -155,7 +168,7 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
       .catch(() => { if (!stale) { setError("טעינת ימי השטח נכשלה."); onStatus?.({ ok: false, loading: false }); } });
     return () => { stale = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meetingsKey, bodyKey, reload]);
+  }, [meetingsKey, bodyKey, reload, hoursPerDay]);
 
   useEffect(() => {
     try { localStorage.setItem(GROUP_STORAGE_KEY, JSON.stringify(groupBy)); } catch { /* ignore */ }
@@ -438,6 +451,30 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
           <span className="text-slate-700">שעות פגישה</span>
         </span>
       </div>
+      {current && onMoveMeeting && (() => {
+        const ideas = (data?.suggestions || []).filter(s => s.to_month === current.month && !dismissed.has(`${s.key}|${s.day}`));
+        if (!ideas.length) return null;
+        return (
+          <section aria-labelledby="fd-ideas" className="rounded-xl border border-emerald-300 bg-emerald-50/60 p-3 flex flex-col gap-2">
+            <h3 id="fd-ideas" className="font-bold text-emerald-900">הצעות לחיסכון בנסיעות</h3>
+            <p className="text-sm text-emerald-900">יש פגישות פיזיות בחודש מאוחר יותר, בעיר שהיועץ כבר נוסע אליה החודש. הקדמה שלהן ליום השטח חוסכת נסיעה נוספת. (ההשוואה לפי שם העיר בלבד.)</p>
+            <ul className="flex flex-col gap-1.5">
+              {ideas.map(s => (
+                <li key={`${s.key}|${s.day}`} className="flex flex-wrap items-center justify-between gap-2 bg-white rounded-lg border border-emerald-200 px-2 py-1.5 text-sm">
+                  <span>
+                    <b>{s.school_name}</b> ({s.city}) · פגישת {PLAN_PART_LABELS[s.part]} של {MONTH_NAMES[s.from_month]} → ליום השטח של {advisorName(s.advisor_id)} ב{s.city} ב־{dayLabel(s.day)}. חוסך נסיעה ל{s.city} ב{MONTH_NAMES[s.from_month]}.
+                  </span>
+                  <span className="flex gap-2">
+                    <button type="button" onClick={() => onMoveMeeting(s.school_id, s.part, s.from_month, s.to_month, s.day)}
+                      className="px-2.5 py-1 rounded-md bg-emerald-700 text-white">להקדים</button>
+                    <button type="button" onClick={() => dismiss(s)} className="px-2.5 py-1 rounded-md border border-slate-400 bg-white">לא עכשיו</button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        );
+      })()}
       {current && (
         <div role="tabpanel" ref={splitBoxRef} className={narrow ? "flex flex-col gap-4" : "grid items-start"}
           style={narrow ? undefined : { gridTemplateColumns: `minmax(0, ${split}fr) 0.75rem minmax(0, ${100 - split}fr)` }}>
@@ -641,10 +678,16 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
                                 <span className="inline-flex flex-wrap items-center justify-end gap-1">
                                 {uniqSorted(g.items.flatMap(offerOf)).map(day => {
                                   const rowHours = Object.assign({}, ...g.items.map(rowHoursOf))[day] || null;
+                                  const fd = (data?.advisors?.[aid]?.days || []).find(d => d.day === day);
                                   // Plain text; ✕ and "הגדר טווח שעות" show on hover / keyboard focus.
                                   return (
                                     <span key={day} className="group/day relative inline-flex flex-col items-center px-1.5 py-0.5 whitespace-nowrap text-slate-800">
                                       <span className="font-medium">{dayLabel(day)}</span>
+                                      {fd?.travel_minutes > 0 && (
+                                        <button type="button" onClick={() => setTravelEdit({ aid, fd })}
+                                          aria-label={`זמן נסיעה בין פגישות ב${dayLabel(day)}: ${fd.travel_minutes} דקות — שינוי`}
+                                          className="text-xs px-1.5 rounded border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100">🚗 {fd.travel_minutes} דק'</button>
+                                      )}
                                       {rowHours && (
                                         <button type="button" onClick={() => setHoursEdit({ group: g, day, label })}
                                           aria-label={`טווח השעות של ${dayLabel(day)} ב${label}: ${hoursText(rowHours)} — שינוי`}
@@ -654,11 +697,20 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
                                       <button type="button" onClick={() => removeGroupDay(aid, g, day)}
                                         aria-label={`הסרת ${dayLabel(day)} מהפגישות של ${advisorName(aid)} ב${label}`}
                                         className="absolute -top-1.5 -left-1.5 w-4 h-4 rounded-full bg-white border border-slate-400 text-slate-700 hover:text-red-600 hover:border-red-500 text-[10px] leading-none flex items-center justify-center opacity-0 group-hover/day:opacity-100 focus:opacity-100">✕</button>
-                                      <button type="button" onClick={() => setHoursEdit({ group: g, day, label })}
-                                        aria-label={`הגדר טווח שעות ל${dayLabel(day)} ב${label}`}
-                                        className="absolute top-full z-10 text-xs px-1.5 py-0.5 rounded border border-slate-400 bg-white text-slate-800 shadow-sm whitespace-nowrap opacity-0 pointer-events-none group-hover/day:opacity-100 group-hover/day:pointer-events-auto focus:opacity-100 focus:pointer-events-auto">
-                                        הגדר טווח שעות
-                                      </button>
+                                      <span className="absolute top-full z-10 flex flex-col gap-0.5 opacity-0 pointer-events-none group-hover/day:opacity-100 group-hover/day:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto">
+                                        <button type="button" onClick={() => setHoursEdit({ group: g, day, label })}
+                                          aria-label={`הגדר טווח שעות ל${dayLabel(day)} ב${label}`}
+                                          className="text-xs px-1.5 py-0.5 rounded border border-slate-400 bg-white text-slate-800 shadow-sm whitespace-nowrap">
+                                          הגדר טווח שעות
+                                        </button>
+                                        {fd && !(fd.travel_minutes > 0) && (
+                                          <button type="button" onClick={() => setTravelEdit({ aid, fd })}
+                                            aria-label={`זמן נסיעה בין פגישות של ${advisorName(aid)} ב${dayLabel(day)}`}
+                                            className="text-xs px-1.5 py-0.5 rounded border border-slate-400 bg-white text-slate-800 shadow-sm whitespace-nowrap">
+                                            זמן נסיעה
+                                          </button>
+                                        )}
+                                      </span>
                                     </span>
                                   );
                                 })}
@@ -764,6 +816,15 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
           longest={Math.max(...hoursEdit.group.items.map(m => m.length || 60))}
           onCancel={() => setHoursEdit(null)} onSave={pair => setRowHours(hoursEdit.group, hoursEdit.day, pair)} />
       )}
+      {travelEdit && (
+        <TravelDialog title={`${dayLabel(travelEdit.fd.day)} · ${advisorName(travelEdit.aid)}`} name={advisorName(travelEdit.aid)}
+          value={travelEdit.fd.travel_minutes || 0} onCancel={() => setTravelEdit(null)}
+          onSave={async minutes => {
+            await axios.patch(`/rounds/field-days/${travelEdit.fd.id}/travel`, { minutes });
+            setTravelEdit(null);
+            setReload(n => n + 1);
+          }} />
+      )}
       {picker && (
         <MeetingDaysPicker meeting={picker} options={optionsOf(picker)} rowHours={rowHoursOf(picker)} ownHours={ownHoursOf(picker)}
           onCancel={() => setPicker(null)} onSave={(days, hrs) => saveMeetingDays(picker, days, hrs)} />
@@ -818,6 +879,46 @@ function TimeSelect({ id, value, onChange, options, label }) {
         {options.map(t => <option key={t} value={t}>{t}</option>)}
       </select>
     </span>
+  );
+}
+
+// "זמן נסיעה" of a field day (advisor + day, every row): the advisor's meetings that day keep this
+// much free between them when schools book in person — links already sent follow it at once.
+const TRAVEL_OPTIONS = [0, 15, 30, 45, 60, 90];
+function TravelDialog({ title, name, value, onCancel, onSave }) {
+  const { ref, handleKeyDown } = useFocusTrap(onCancel);
+  const [minutes, setMinutes] = useState(value);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState("");
+  async function save() {
+    setSaving(true);
+    setErr("");
+    try {
+      await onSave(minutes);
+    } catch {
+      setErr("השמירה נכשלה. נסו שוב.");
+      setSaving(false);
+    }
+  }
+  return (
+    <div className="fixed inset-0 z-[90] bg-black/40 flex items-center justify-center p-4">
+      <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="fd-travel-title" onKeyDown={handleKeyDown}
+        className="bg-white rounded-xl shadow-xl max-w-sm w-full p-5 flex flex-col gap-3">
+        <h2 id="fd-travel-title" className="text-lg font-bold text-slate-900">זמן נסיעה · {title}</h2>
+        <p className="text-slate-700">ביום הזה יישאר בין שתי פגישות של {name} זמן לנסיעה בין בתי הספר. לדוגמה 30 דקות: אם פגישה נגמרת ב־10:00, הבאה תוכל להתחיל רק מ־10:30. חל על כל בתי הספר של {name} ביום הזה, גם על קישורים שכבר נשלחו.</p>
+        <label htmlFor="fd-travel" className="flex flex-col gap-1 text-slate-800">
+          זמן נסיעה בין פגישות
+          <select id="fd-travel" value={minutes} onChange={e => setMinutes(Number(e.target.value))} className="border border-slate-300 rounded-lg px-2 py-1.5 bg-white">
+            {TRAVEL_OPTIONS.map(m => <option key={m} value={m}>{m ? `${m} דקות` : "בלי זמן נסיעה"}</option>)}
+          </select>
+        </label>
+        {err && <p role="alert" className="text-red-700">{err}</p>}
+        <div className="flex gap-2 justify-end">
+          <button type="button" onClick={onCancel} className="px-4 py-1.5 rounded-lg border border-slate-400 bg-white">ביטול</button>
+          <button type="button" disabled={saving} onClick={save} className="px-4 py-1.5 rounded-lg bg-blue-600 text-white disabled:opacity-40">{saving ? "שומר..." : "אישור"}</button>
+        </div>
+      </div>
+    </div>
   );
 }
 

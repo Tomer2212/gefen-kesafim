@@ -162,3 +162,11 @@ def test_nearly_full_from_the_start_then_short_is_explained_from_the_nearly_full
     worse = details({**BASE_DAYS, "2026-12-07": 300}, [ev("2026-12-07", "09:00", "12:00")])
     _b, whys = rcd.apply_why(baseline, result("short", worse), "2026-12-04T05:00:00+00:00")
     assert not whys["a1|12|remote"]["first"] and whys["a1|12|remote"]["items"][0]["kind"] == "calendar"
+
+
+def test_more_travel_time_is_told_apart_from_more_meetings():
+    b = {"today": "2026-12-06", "days": {"2026-12-14": 360}, "round_min": 180, "travel_min": 0, "booked": []}
+    n = {**b, "travel_min": 60}
+    out = why.explain(base(b), n, kind="physical")
+    assert kinds(out) == ["travel"] and out["items"][0]["minutes"] == -60 and out["demand_delta_min"] == 60
+    assert why.main_reason(out) == "נוסף זמן נסיעה בין פגישות"

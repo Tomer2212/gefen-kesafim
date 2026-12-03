@@ -278,7 +278,8 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   // a "reset" change (nothing else changes; its open links go back to the card's advisor / length).
   async function resetRoundPart(school, part, entry) {
     const body = {
-      advisor_id: Object.values(entry.advisor_swap || {})[0] || school.advisor_ids?.[0],
+      // The card's advisor (the swap's "from") — still there even if the round's one left the org.
+      advisor_id: Object.keys(entry.advisor_swap || {})[0] || school.advisor_ids?.[0],
       month: Object.keys(entry.lengths || {})[0] || Object.keys(entry.months || {})[0] || "",
       changes: [{ kind: "reset", school_id: school.school_id, part }],
     };
@@ -975,6 +976,11 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                     <a href={`/school/${s.school_id}`} target="_blank" rel="noreferrer" className="text-slate-800 hover:underline">{s.school_name}</a>
                     {s.physical && <span className="mr-1.5 text-[10px] bg-violet-50 text-violet-700 rounded-full px-1.5 py-0.5">פיזי</span>}
                     <span className="block text-[11px] text-slate-400">{[s.authority, s.city].filter(Boolean).join(" · ")}</span>
+                    {Object.entries((rnd.part_additions || {})[s.school_id] || {}).map(([part, e]) => (
+                      <span key={`add-${part}`} className="block text-[11px] text-blue-800 mt-0.5">
+                        {PLAN_PART_LABELS[part] || part}: נוסף לסבב (לא בכרטיס) — {(e.advisor_ids || []).map(id => names[id] || "יועץ").join(", ")}
+                      </span>
+                    ))}
                     {Object.entries((rnd.school_plan || {})[s.school_id] || {}).filter(([, e]) => e && (e.advisor_swap || e.lengths)).map(([part, e]) => (
                       <span key={part} className="block text-[11px] text-blue-800 mt-0.5">
                         {PLAN_PART_LABELS[part] || part}:

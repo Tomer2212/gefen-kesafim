@@ -195,6 +195,32 @@ def _off_hours_by_advisor(db, org_id: str | None, advisor_ids: list[str], start_
     return {aid: work_hours.off_hours_blocks(work_hours.advisor_week(wh, aid), start_iso, end_iso) for aid in advisor_ids}
 
 
+def _travel_by_advisor_day(db, advisor_ids: list[str], start_iso: str, end_iso: str) -> dict[tuple[str, str], int]:
+    """{(advisor, day): minutes} — the travel time between meetings set for a field day ("ימי שטח",
+    advisor_field_days.travel_minutes). Non-fatal: on failure no gap, as before it existed."""
+    if not advisor_ids:
+        return {}
+    try:
+        rows = (
+            db.table("advisor_field_days").select("advisor_id, day, travel_minutes")
+            .in_("advisor_id", advisor_ids).gte("day", start_iso[:10]).lte("day", end_iso[:10])
+            .gt("travel_minutes", 0).execute().data or []
+        )
+    except Exception as exc:
+        logger.warning("field-day travel lookup failed (non-fatal, no gap): %s", exc)
+        return {}
+    return {(r["advisor_id"], r["day"][:10]): int(r["travel_minutes"]) for r in rows if r.get("travel_minutes")}
+
+
+def _padded(meeting: dict, minutes: int) -> dict:
+    """A meeting as a busy block, widened by the travel time on both sides (inside its day)."""
+    def at(hhmm: str, delta: int) -> str:
+        m = max(0, min(24 * 60 - 1, int(hhmm[:2]) * 60 + int(hhmm[3:5]) + delta))
+        return f"{m // 60:02d}:{m % 60:02d}"
+    day = meeting["meeting_date"]
+    return {"start": f"{day}T{at(meeting['start_time'], -minutes)}:00", "end": f"{day}T{at(meeting['end_time'], minutes)}:00"}
+
+
 def _local_meeting_busy_blocks(db, advisor_ids: list[str], start_iso: str, end_iso: str, remote: bool = True,
                                org_id: str | None = None) -> list[dict]:
     """Round 9 — the local counterpart to graph_client.get_freebusy: meetings already written to
@@ -217,11 +243,16 @@ def _local_meeting_busy_blocks(db, advisor_ids: list[str], start_iso: str, end_i
         .execute().data or []
     )
     advisor_set = set(advisor_ids)
+    # An in-person request on a field day: the advisors' other meetings that day keep the day's
+    # travel time free around them ("זמן נסיעה" — the largest of the meeting's advisors).
+    travel = {} if remote else _travel_by_advisor_day(db, advisor_ids, start_iso, end_iso)
     blocks = []
     for m in rows:
         if advisor_set.isdisjoint(m.get("advisor_ids") or []):
             continue
-        blocks.append({"start": f"{m['meeting_date']}T{m['start_time']}:00", "end": f"{m['meeting_date']}T{m['end_time']}:00"})
+        gap = max([travel.get((a, m["meeting_date"]), 0) for a in m.get("advisor_ids") or [] if a in advisor_set] or [0])
+        blocks.append(_padded(m, gap) if gap and m.get("start_time") and m.get("end_time")
+                      else {"start": f"{m['meeting_date']}T{m['start_time']}:00", "end": f"{m['meeting_date']}T{m['end_time']}:00"})
     if remote:
         for field_blocks in _field_day_blocks(db, advisor_ids, start_iso, end_iso).values():
             blocks.extend(field_blocks)
@@ -268,11 +299,13 @@ def _local_meeting_busy_by_advisor(db, advisor_ids: list[str], start_iso: str, e
         .gte("meeting_date", start_iso[:10]).lte("meeting_date", end_iso[:10])
         .execute().data or []
     )
+    travel = {} if remote else _travel_by_advisor_day(db, advisor_ids, start_iso, end_iso)  # see _local_meeting_busy_blocks
     for m in rows:
         block = {"start": f"{m['meeting_date']}T{m['start_time']}:00", "end": f"{m['meeting_date']}T{m['end_time']}:00"}
         for aid in m.get("advisor_ids") or []:
             if aid in out:
-                out[aid].append(block)
+                gap = travel.get((aid, m["meeting_date"]), 0)
+                out[aid].append(_padded(m, gap) if gap and m.get("start_time") and m.get("end_time") else block)
     if remote:
         for aid, blocks in _field_day_blocks(db, advisor_ids, start_iso, end_iso).items():
             out[aid].extend(blocks)

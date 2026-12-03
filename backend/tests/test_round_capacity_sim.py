@@ -71,7 +71,7 @@ def test_access_rule_for_many_schools():
 
 # --- capacity_for(sim=...) ---
 
-def _run(monkeypatch, sims, freebusy=None, meetings=None, end="2027-03-31", ours=None):
+def _run(monkeypatch, sims, freebusy=None, meetings=None, end="2027-03-31", ours=None, field_days=()):
     import booking_requests
     import graph_client
     import task_logic
@@ -80,7 +80,7 @@ def _run(monkeypatch, sims, freebusy=None, meetings=None, end="2027-03-31", ours
     from tests.fake_supabase import FakeDb
 
     db = FakeDb({"profiles": [{"id": "a1", "org_id": "o", "full_name": "יוסי"}, {"id": "a2", "org_id": "o", "full_name": "דנה"}],
-                 "blocked_dates": [], "advisor_field_days": []})
+                 "blocked_dates": [], "advisor_field_days": [{"org_id": "o", **f} for f in field_days]})
     import copy
     initial = copy.deepcopy(db.tables)
     reads = []
@@ -161,3 +161,11 @@ def test_a_multi_day_event_can_be_ignored_and_our_meetings_are_not_listed(monkey
     events = before[("a1", "remote")]["events"]
     assert [e["title"] for e in events] == ["חופשה"] and events[0]["to"] == "23:59"  # our meeting isn't offered
     assert after[("a1", "remote")]["supply_min"] > before[("a1", "remote")]["supply_min"]
+
+
+def test_travel_between_in_person_meetings_counts_as_time_asked(monkeypatch):
+    # 3 in-person meetings of 60 min on one field day with 30 min travel → 2 gaps → +60 min.
+    rows, _r, _u = _run(monkeypatch, [({"contrib": True}, {"s1": {"gefen": {"months": {"03": 3}, "physical": ["03"]}}})],
+                        field_days=[{"id": "f1", "advisor_id": "a1", "day": "2027-03-10", "travel_minutes": 30}])
+    phys = rows[0][("a1", "physical")]
+    assert phys["demand_min"] == 240 and phys["travel_min"] == 60

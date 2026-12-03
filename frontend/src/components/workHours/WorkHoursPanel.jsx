@@ -82,7 +82,9 @@ export function WeekSummary({ week }) {
 
 // onDirty(bool): there are unsaved changes; guardRef: joins the page's leave question
 // ({hasUnsaved, save, discard} — AdminPage's settingsGuardRef shape).
-export default function WorkHoursPanel({ idPrefix = "wh", onSaved, onLoaded, note, onDirty, guardRef }) {
+// alwaysOpen: shown as the editor right away (no "עריכה" button) — the round setup wants every
+// detail in front of the user; "ביטול" goes back to the saved hours.
+export default function WorkHoursPanel({ idPrefix = "wh", onSaved, onLoaded, note, onDirty, guardRef, alwaysOpen = false }) {
   const [data, setData] = useState(null); // {work_hours, days, users, can_edit}
   const [draft, setDraft] = useState(null); // null = reading
   const [adding, setAdding] = useState("");
@@ -97,6 +99,9 @@ export default function WorkHoursPanel({ idPrefix = "wh", onSaved, onLoaded, not
   }, []);
 
   const current = data ? { days: data.days, advisors: data.work_hours?.advisors || {} } : null;
+  useEffect(() => {
+    if (alwaysOpen && data?.can_edit && !draft) setDraft({ days: { ...(current.days || DEFAULT_DAYS) }, advisors: { ...current.advisors } });
+  }, [alwaysOpen, data, draft]); // eslint-disable-line react-hooks/exhaustive-deps
   const dirty = !!draft && JSON.stringify(draft) !== JSON.stringify(current);
   useEffect(() => { onDirty?.(dirty); }, [dirty]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {

@@ -33,7 +33,7 @@ function lines(advisor, month) {
   }
   const physical = rows.find(r => r.kind === "physical");
   if (physical) {
-    out.push({ kind: "physical", label: "פגישות פיזיות", round: physical.demand_min, self: 0, other: 0,
+    out.push({ kind: "physical", label: "פגישות פיזיות", round: physical.demand_min, self: 0, other: 0, travel: physical.travel_min || 0,
       supply: physical.supply_min, status: physical.status, fieldDays: physical.field_days, why: physical.why });
   }
   return out.map(l => ({ ...l, demand: l.round + l.self + l.other }));
@@ -180,6 +180,7 @@ export default function CapacityStep({ body, meetings, schoolIds, hoursPerDay, a
                     <th scope="row" className="text-right font-medium px-2 py-2 align-top">{l.label}</th>
                     <td className="px-2 py-2 align-top">
                       <b>{hoursText(l.demand)}</b>
+                      {l.travel > 0 && <span className="block text-xs text-slate-600">כולל {hoursText(l.travel)} נסיעה בין פגישות</span>}
                       {(l.self > 0 || l.other > 0) && (
                         <span className="block text-xs text-slate-600">
                           {hoursText(l.round)} בסבב{l.self > 0 && ` · ${hoursText(l.self)} שהיועץ קובע לעצמו`}{l.other > 0 && ` · ${hoursText(l.other)} בקשות פתוחות אחרות`}

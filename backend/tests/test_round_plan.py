@@ -586,3 +586,104 @@ def test_a_link_that_already_offers_the_new_days_is_not_dropped():
     # The link still offering the removed day → it goes.
     rng["segments"].append({"start_date": "2026-12-21", "end_date": "2026-12-21"})
     assert [x["why"] for c in round_requests.stale_requests(before, after, data) for x in c["ranges"]] == ["days"]
+
+
+# --- 5ג: how many of a month's meetings are in person ------------------------------------------
+
+def _counted_round(k=1, n=3, month="12"):
+    rnd = _per_meeting_round({"gefen": [month]}, {"gefen": {month: n}})
+    if k is not None:
+        rnd["school_plan"]["s1"]["gefen"]["physical_counts"] = {month: k}
+    return rnd
+
+
+def _plan_cond():
+    return {"type": "meeting", "meeting_service_type": "gefen", "round_plan": True, "count_any_meeting_type": True, "meeting_type": "remote",
+            "participant_roles": ["principal"], "advisor_mode": "default", "duration_mode": "manual", "duration_minutes": 60,
+            "date_segments": [{"date_from": START, "date_to": END}]}
+
+
+def test_physical_count_rule():
+    assert meeting_rounds.physical_count(_counted_round(1, 3), "s1", ["gefen"], "12") == 1
+    assert meeting_rounds.physical_count(_counted_round(5, 3), "s1", ["gefen"], "12") == 3  # never above the month's meetings
+    assert meeting_rounds.physical_count(_counted_round(None, 3), "s1", ["gefen"], "12") is None  # 🏫 without a count = all
+    assert meeting_rounds.physical_count(_counted_round(1, 3), "s1", ["gefen"], "01") == 0
+    assert meeting_rounds.physical_split(_counted_round(2, 3), "s1", ["gefen"], "12", 3, booked_physical=1) == 1
+    assert meeting_rounds.physical_split(_counted_round(None, 3), "s1", ["gefen"], "12", 2) == 2
+
+
+def test_one_of_three_december_meetings_is_sent_in_person():
+    from routers.tasks_router import _round_plan_requests
+    sch = {**school(), "principal_name": "מנהלת", "principal_email": "p@example.com", "principal_phone": "050"}
+    reqs = _round_plan_requests(_counted_round(1, 3), [_plan_cond()], sch, [], {"service_type": "gefen"}, D(START))
+    assert [r["meeting_type"] for r in reqs] == ["physical", "remote", "remote"]
+    # A round from before the count (🏫 = every meeting of the month) is unchanged.
+    reqs = _round_plan_requests(_counted_round(None, 3), [_plan_cond()], sch, [], {"service_type": "gefen"}, D(START))
+    assert [r["meeting_type"] for r in reqs] == ["physical"] * 3
+
+
+def test_an_in_person_meeting_already_booked_leaves_remote_requests():
+    from routers.tasks_router import _round_plan_requests
+    sch = {**school(), "principal_name": "מנהלת", "principal_email": "p@example.com", "principal_phone": "050"}
+    held = {**meeting("2026-12-10", status="scheduled"), "meeting_type": "physical"}
+    reqs = _round_plan_requests(_counted_round(1, 3), [_plan_cond()], sch, [held], {"service_type": "gefen"}, D(START))
+    assert [r["meeting_type"] for r in reqs] == ["remote", "remote"]
+
+
+def test_the_rounds_own_advisor_and_length_survive_a_round_marking_each_meeting():
+    from routers.tasks_router import _round_plan_requests
+    sch = {**school(), "principal_name": "מנהלת", "principal_email": "p@example.com", "principal_phone": "050"}
+    rnd = _counted_round(1, 1)
+    rnd["school_plan"]["s1"]["gefen"].update({"advisor_swap": {"g": "x"}, "lengths": {"12": 45}})
+    req = _round_plan_requests(rnd, [_plan_cond()], sch, [], {"service_type": "gefen"}, D(START))[0]
+    assert req["advisor_swap"] == {"g": "x"} and req["duration_minutes"] == 45 and req["meeting_type"] == "physical"
+
+
+def _links_data(rnd, ranges):
+    rnd["school_ids"] = ["s1"]
+    return {"tasks": [{"id": "t", "status": "active", "success_criteria": {}}],
+            "links": [{"id": "k", "task_id": "t", "school_id": "s1", "date_ranges": ranges, "booked_ranges": []}],
+            "schools": {"s1": school()}, "meetings": {"s1": []}, "year": {"s1": {"service_type": "gefen"}},
+            "requests": {}, "tokens": {}, "token_ids": {"k"}, "now": "2026-11-01T00:00:00+00:00", "round": rnd}
+
+
+def _rng(key, kind, start):
+    return {"key": key, "service_type": "gefen", "meeting_type": kind, "round_month": "12", "advisor_ids": ["g"],
+            "round_plan_request": True, "start_date": start, "end_date": "2026-12-31", "label": key}
+
+
+def test_changing_the_count_drops_only_the_extra_request():
+    import round_requests
+    before, after = _counted_round(1, 3), _counted_round(2, 3)
+    after["school_ids"] = ["s1"]
+    ranges = [_rng("a", "physical", "2026-12-01"), _rng("b", "remote", "2026-12-01"), _rng("c", "remote", "2026-12-02")]
+    data = _links_data(before, ranges)
+    dropped = [(x["key"], x["why"]) for c in round_requests.stale_requests(before, after, data) for x in c["ranges"]]
+    assert dropped == [("c", "location")]  # one remote too many — the latest
+    assert not round_requests.stale_requests(before, before, data)
+    # Back to fewer in person: the extra physical one goes.
+    dropped = [x["key"] for c in round_requests.stale_requests(after, before, _links_data(after, [
+        _rng("a", "physical", "2026-12-01"), _rng("b", "physical", "2026-12-02"), _rng("c", "remote", "2026-12-01")])) for x in c["ranges"]]
+    assert dropped == ["b"]
+
+
+def test_board_and_capacity_count_only_the_in_person_ones():
+    import round_capacity_sim
+    entry = {"months": {"12": 3, "01": 1}, "physical": ["12"], "physical_counts": {"12": 2}}
+    assert meeting_rounds.part_physical_count(entry, "12") == 2
+    entry["months"] = {"12": 1, "01": 3}  # "מה אם" moved meetings out of December
+    round_capacity_sim._tidy(entry)
+    assert entry["physical_counts"] == {"12": 1}
+
+
+def test_a_school_joining_a_counted_round_gets_one_in_person_meeting_per_card_month(monkeypatch):
+    from routers import rounds_router
+    card = {"gefen": {"12": 3}, "physical": {"gefen": ["12"]}}
+    sch = school()
+    monkeypatch.setattr(rounds_router, "_plan_inputs", lambda *a: ([sch], {"s1": []}, {"s1": {"service_type": "gefen", "meeting_plan": card}}, {}))
+    monkeypatch.setattr(rounds_router, "_check_meetings", lambda *a: {})
+    monkeypatch.setattr(rounds_router, "_school_parts", lambda *a: ["gefen"])
+    monkeypatch.setattr(rounds_router, "get_admin_client", lambda: None)
+    rnd = make_round({})
+    plan, _missing = rounds_router._build_school_plan("o", rnd, ["s1"], None, None, False, default_physical=True)
+    assert plan["s1"]["gefen"]["physical"] == ["12"] and plan["s1"]["gefen"]["physical_counts"] == {"12": 1}

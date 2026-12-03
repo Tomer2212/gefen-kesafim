@@ -77,6 +77,29 @@ export function partPhysical(row, part, answers) {
   return marked.filter(m => !months || Number(months[m]) > 0);
 }
 
+// How many of each 🏫 month's meetings are in person ({"MM": k}, never above the month's meetings):
+// the count set for it; without one — all of them in a round saved before the count existed, else 1.
+export function partPhysicalCounts(row, part, answers) {
+  const p = row.parts[part];
+  const a = answers[row.school_id]?.[part] || {};
+  const months = partMonths(row, part, answers);
+  const counts = (a.physical !== undefined ? a.physical_counts : p.physical_counts) || {};
+  const legacyAll = a.physical !== undefined ? a.physical_counts === undefined : Array.isArray(p.physical);
+  const out = {};
+  for (const m of partPhysical(row, part, answers)) {
+    const n = months ? Number(months[m]) || 0 : 1;
+    const k = counts[m] != null ? Number(counts[m]) : legacyAll ? n : 1;
+    out[m] = Math.max(1, Math.min(k, n));
+  }
+  return out;
+}
+
+// The answer for new 🏫 marks — every marked month keeps an explicit count (`counts` wins).
+export function physicalPatch(row, part, answers, physical, counts = {}) {
+  const current = partPhysicalCounts(row, part, answers);
+  return { physical, physical_counts: Object.fromEntries(physical.map(m => [m, counts[m] ?? current[m] ?? 1])) };
+}
+
 // The field days each in-person month of a part may be booked on ({"MM": [dates]}, the "ימי שטח"
 // board): what the manager assigned, else what the round saved.
 export function partFieldDays(row, part, answers) {
@@ -106,7 +129,8 @@ export function physicalMeetings(rows, answers, excludedIds) {
     for (const part of Object.keys(row.parts)) {
       const physical = partPhysical(row, part, answers);
       if (!physical.length) continue;
-      out[row.school_id] = { ...(out[row.school_id] || {}), [part]: { months: partMonths(row, part, answers) || {}, physical, field_days: partFieldDays(row, part, answers), field_day_offer: partFieldDayOffer(row, part, answers),
+      out[row.school_id] = { ...(out[row.school_id] || {}), [part]: { months: partMonths(row, part, answers) || {}, physical,
+        physical_counts: partPhysicalCounts(row, part, answers), field_days: partFieldDays(row, part, answers), field_day_offer: partFieldDayOffer(row, part, answers),
         field_day_offer_hours: partFieldDayOfferHours(row, part, answers), field_day_hours: partFieldDayHours(row, part, answers) } };
     }
   }
@@ -125,6 +149,7 @@ export function planPayload(rows, answers, excludedIds) {
       if (months) parts[part].months = Object.fromEntries(Object.entries(months).filter(([, n]) => Number(n) > 0).map(([m, n]) => [m, Number(n)]));
       // Always sent: the round then marks each meeting as in person / remote (meeting_rounds.marked_physical).
       parts[part].physical = partPhysical(row, part, answers);
+      parts[part].physical_counts = partPhysicalCounts(row, part, answers);
       parts[part].field_days = Object.fromEntries(Object.entries(partFieldDays(row, part, answers)).filter(([m]) => parts[part].physical.includes(m)));
       parts[part].field_day_offer = Object.fromEntries(Object.entries(partFieldDayOffer(row, part, answers)).filter(([m]) => parts[part].physical.includes(m)));
       parts[part].field_day_offer_hours = Object.fromEntries(Object.entries(partFieldDayOfferHours(row, part, answers)).filter(([m]) => parts[part].physical.includes(m)));
@@ -229,8 +254,60 @@ function SmallDialog({ id, title, subtitle, onClose, children }) {
   );
 }
 
+const ADD_LENGTHS = Array.from({ length: 16 }, (_, i) => (i + 1) * 15);
+
+// "הוסף בכל זאת": a meeting type the school's card doesn't have, for this round only — its advisor
+// (the card's advisors of that type by default, else anyone of the org) and length.
+function AddPartDialog({ row, part, users, onAdd, onClose }) {
+  const defaults = row.card_defaults?.[part] || {};
+  const [advisor, setAdvisor] = useState(defaults.advisor_ids?.[0] || "");
+  const [length, setLength] = useState(defaults.length || 60);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState("");
+  const people = [...users].sort((a, b) => (a.full_name || "").localeCompare(b.full_name || "", "he"));
+  async function add() {
+    setSaving(true);
+    setErr("");
+    try {
+      await onAdd({ advisor_ids: [advisor], length });
+      onClose();
+    } catch {
+      setErr("ההוספה נכשלה. נסו שוב.");
+      setSaving(false);
+    }
+  }
+  return (
+    <SmallDialog id="add-part-title" title={`הוספת פגישת ${PLAN_PART_LABELS[part]} ל${row.school_name}`} subtitle="בסבב הזה בלבד" onClose={onClose}>
+      <div className="flex flex-col gap-3">
+        <p className="text-slate-700">בכרטיס של בית הספר אין פגישות {PLAN_PART_LABELS[part]}. כאן מוסיפים אותן רק לסבב הזה — סוג השירות בכרטיס לא משתנה. ההוספה חלה על כל חודשי הסבב: אחריה כתבו בטבלה כמה פגישות בכל חודש (חודש בלי פגישות — 0).</p>
+        <label htmlFor="add-part-advisor" className="flex flex-col gap-1 text-slate-800">
+          מי היועץ בפגישות האלה?
+          <select id="add-part-advisor" value={advisor} onChange={e => setAdvisor(e.target.value)} className="border border-slate-300 rounded-lg px-2 py-1.5 bg-white">
+            <option value="">בחרו יועץ</option>
+            {people.map(u => <option key={u.id} value={u.id}>{u.full_name || u.email}{defaults.advisor_ids?.includes(u.id) ? " (בכרטיס)" : ""}</option>)}
+          </select>
+        </label>
+        <label htmlFor="add-part-length" className="flex flex-col gap-1 text-slate-800">
+          אורך פגישה
+          <select id="add-part-length" value={length} onChange={e => setLength(Number(e.target.value))} className="border border-slate-300 rounded-lg px-2 py-1.5 bg-white">
+            {ADD_LENGTHS.map(m => <option key={m} value={m}>{m} דקות</option>)}
+          </select>
+        </label>
+        {err && <p role="alert" className="text-red-700">{err}</p>}
+        <span className="flex gap-2">
+          <button type="button" disabled={!advisor || saving} onClick={add} className="px-3 py-1.5 rounded-lg bg-blue-600 text-white disabled:opacity-50">
+            {saving ? "מוסיף..." : "הוסף לסבב"}
+          </button>
+          <button type="button" onClick={onClose} className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white">ביטול</button>
+        </span>
+      </div>
+    </SmallDialog>
+  );
+}
+
 export default function RoundPlanStep({ rows, loading, error, answers, setAnswers, excludedIds, setExcludedIds, overlaps, attempted, onDecide, decideError, onRetry,
-  academicYear, startDate, months = [], onSchoolChanged, flags = {}, setFlags, onTodoCount }) {
+  academicYear, startDate, months = [], onSchoolChanged, flags = {}, setFlags, onTodoCount,
+  canAddParts = false, partAdditions = {}, onPartAddition, orgUsers = [] }) {
   const narrow = useNarrow();
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState("todo"); // narrow screens: which of the two areas is shown
@@ -256,6 +333,20 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
   const [planSaving, setPlanSaving] = useState(false);
   const [planError, setPlanError] = useState("");
   const [rowError, setRowError] = useState("");
+  const [addPartFor, setAddPartFor] = useState(null); // {row, part, month} — the "הוסף בכל זאת" window
+  // After "הוסף בכל זאת": the month's cell it was clicked in, to type the number there. Waits for the
+  // window to close (its focus trap gives the focus back first) and for the reloaded row.
+  const [focusCell, setFocusCell] = useState(null);
+  useEffect(() => {
+    if (!focusCell) return;
+    const t = setTimeout(() => {
+      const el = document.getElementById(focusCell);
+      if (el) { el.focus(); el.scrollIntoView?.({ block: "nearest", inline: "nearest" }); }
+      setFocusCell(null);
+    }, 60);
+    return () => clearTimeout(t);
+  }, [focusCell, rows]);
+  const orderRef = useRef({ key: null, rank: {}, next: 0 }); // the "דורשים התייחסות" order (see below)
 
   const overlapIds = useMemo(() => new Set((overlaps || []).flatMap(o => o.shared_school_ids)), [overlaps]);
   const zoneOf = r => schoolZone(r, answers, excludedIds, flags);
@@ -325,7 +416,15 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
 
   const areas = { ok: [], todo: [], none: [] };
   for (const r of rows) areas[areaOf(r)].push(r);
-  areas.todo.sort((a, b) => ZONE_ORDER.indexOf(zoneOf(a)) - ZONE_ORDER.indexOf(zoneOf(b)));
+  // A row keeps its place while it is being edited: the order (by the kind of problem) is fixed when
+  // a row first enters the area — a number typed in never re-sorts it; a newcomer joins at the end.
+  if (orderRef.current.key !== rowKey) orderRef.current = { key: rowKey, rank: {}, next: 0 };
+  const ranks = orderRef.current.rank;
+  for (const r of areas.todo.filter(r => ranks[r.school_id] === undefined)
+    .sort((a, b) => ZONE_ORDER.indexOf(zoneOf(a)) - ZONE_ORDER.indexOf(zoneOf(b)))) {
+    ranks[r.school_id] = orderRef.current.next++;
+  }
+  areas.todo.sort((a, b) => ranks[a.school_id] - ranks[b.school_id]);
   const todoCount = areas.todo.length;
   // "הבא" waits until "דורשים התייחסות" is empty (RoundSetupScreen).
   // Also counts a school that is ready but not yet confirmed; 0 once the step is closed.
@@ -341,7 +440,13 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
   }
   function togglePhysical(row, part, month) {
     const list = partPhysical(row, part, answers);
-    setPart(row.school_id, part, { physical: list.includes(month) ? list.filter(m => m !== month) : [...list, month] });
+    const physical = list.includes(month) ? list.filter(m => m !== month) : [...list, month];
+    setPart(row.school_id, part, physicalPatch(row, part, answers, physical, { [month]: 1 })); // a new mark = one meeting
+  }
+  // The counter next to 🏫: how many of the month's meetings are in person; 0 removes the mark.
+  function setPhysicalCount(row, part, month, k) {
+    if (k <= 0) return togglePhysical(row, part, month);
+    setPart(row.school_id, part, physicalPatch(row, part, answers, partPhysical(row, part, answers), { [month]: k }));
   }
   function setPart(sid, part, patch) {
     setAnswers(prev => ({ ...prev, [sid]: { ...(prev[sid] || {}), [part]: { ...(prev[sid]?.[part] || {}), ...patch } } }));
@@ -545,6 +650,18 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
             title={`${separate.join(", ")} קובע/ת את פגישות ה${PLAN_PART_LABELS[part]} בעצמו/ה (שלב "יועצים"), לכן הסבב לא מבקש אותן מבית הספר.`}>{text}</td>
         );
       }
+      if (canAddParts && onPartAddition) {
+        // The card doesn't have this type: "אין צורך", or add it to this round only — from any month's
+        // cell (it adds the type to the whole round; that month's cell then gets the focus).
+        return (
+          <td key={key} className={`px-1 py-2 align-top text-center text-xs text-slate-500 ${monthEdge(part)}`}>
+            אין צורך
+            <button type="button" onClick={() => setAddPartFor({ row, part, month })}
+              aria-label={`הוסף בכל זאת פגישות ${PLAN_PART_LABELS[part]} ל${row.school_name} בסבב הזה (מ${MONTH_NAMES[month]})`}
+              className="block mx-auto mt-0.5 text-[11px] text-blue-700 underline whitespace-nowrap">הוסף בכל זאת</button>
+          </td>
+        );
+      }
       return <td key={key} className={`px-1 py-2 text-center text-slate-400 ${monthEdge(part)}`}><span aria-hidden="true">—</span><span className="sr-only">לא נדרש</span></td>;
     }
     const pm = partMonths(row, part, answers);
@@ -574,13 +691,38 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
         </span>
         {Number(value) > 0 && (() => {
           const on = partPhysical(row, part, answers).includes(month);
+          const n = Number(value);
+          const k = on ? partPhysicalCounts(row, part, answers)[month] : 0;
+          const many = on && n > 1;
+          const what = !on ? "פגישה מרחוק" : n === 1 ? "פגישה פיזית" : k === n ? "כל הפגישות פיזיות" : `${k} פיזיות מתוך ${n}`;
+          const step = "w-5 h-5 rounded border border-amber-400 text-xs leading-none text-amber-900 hover:bg-amber-100 disabled:opacity-30 disabled:hover:bg-transparent";
           return (
-            <button type="button" aria-pressed={on} onClick={() => togglePhysical(row, part, month)}
-              aria-label={`${label}: ${on ? "פגישה פיזית" : "פגישה מרחוק"}. לחצו כדי להחליף`}
-              title={on ? "פיזית: היועץ מגיע לבית הספר. לחצו כדי להפוך למרחוק." : "מרחוק. לחצו כדי להפוך לפיזית."}
-              className={`block mx-auto mt-0.5 w-6 h-6 rounded-full border text-xs leading-none ${on ? "bg-amber-100 border-amber-400" : "border-slate-200 grayscale opacity-40 hover:opacity-100"}`}>
-              <span aria-hidden="true">🏫</span>
-            </button>
+            <>
+              <span className="flex items-center justify-center gap-0.5 mt-0.5">
+                {many && (
+                  <button type="button" onClick={() => setPhysicalCount(row, part, month, k - 1)} className={step}
+                    aria-label={`${label}: פחות פגישות פיזיות${k === 1 ? " (יבטל את הסימון הפיזי)" : ""}`}>−</button>
+                )}
+                <button type="button" aria-pressed={on} onClick={() => togglePhysical(row, part, month)}
+                  aria-label={`${label}: ${what}. לחצו כדי להפוך ${on ? "למרחוק" : "לפיזית"}`}
+                  title={on ? "פיזית: היועץ מגיע לבית הספר. לחצו כדי להפוך למרחוק." : "מרחוק. לחצו כדי להפוך לפיזית."}
+                  className={`w-6 h-6 rounded-full border text-xs leading-none ${on ? "bg-amber-100 border-amber-400" : "border-slate-200 grayscale opacity-40 hover:opacity-100"}`}>
+                  <span aria-hidden="true">🏫</span>
+                </button>
+                {many && (
+                  <>
+                    <span className="text-xs font-semibold text-amber-900 min-w-[0.75rem]" aria-hidden="true">{k}</span>
+                    <button type="button" onClick={() => setPhysicalCount(row, part, month, k + 1)} disabled={k >= n} className={step}
+                      aria-label={`${label}: עוד פגישה פיזית`}>+</button>
+                  </>
+                )}
+              </span>
+              {many && (
+                <span className="block text-[11px] text-slate-600 whitespace-nowrap">
+                  {k === n ? "כולן פיזיות" : `${k} פיזית · ${n - k} מרחוק`}
+                </span>
+              )}
+            </>
           );
         })()}
         {changed && <span className="block text-xs text-blue-700 whitespace-nowrap">בכרטיס: {p.card_months?.[month] || 0}</span>}
@@ -662,6 +804,15 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
               className="block text-xs font-semibold text-amber-800 hover:underline">⚠ חריגה מההקצאה</button>
           )}
           {rowNotes(r).map(n => <span key={n} className="block text-xs text-slate-700">{n}</span>)}
+          {Object.keys(partAdditions[r.school_id] || {}).map(part => (
+            <span key={part} className="flex items-center gap-1 text-xs text-blue-800">
+              {PLAN_PART_LABELS[part]}: נוסף לסבב
+              {onPartAddition && (
+                <button type="button" aria-label={`ביטול הוספת ${PLAN_PART_LABELS[part]} ל${r.school_name}`}
+                  onClick={() => onPartAddition(r.school_id, part, null)} className="text-slate-500 hover:text-red-700">✕</button>
+              )}
+            </span>
+          ))}
         </th>
         <td className="px-2 py-2 align-top whitespace-nowrap">{r.symbol || "—"}</td>
         <td className="px-2 py-2 align-top whitespace-nowrap text-slate-800 border-l-slate-300!">{MEETING_SERVICE_TYPE_LABELS[r.card_service_type] || "לא הוגדר"}</td>
@@ -857,7 +1008,7 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
         מטפלים רק בבתי הספר שב"דורשים התייחסות", עד שכולם עוברים ל"תקינים".
       </p>
       <p className="text-slate-700">
-        <span aria-hidden="true">🏫</span> צבעוני = פגישה פיזית (היועץ מגיע לבית הספר); אפור = מרחוק. לחיצה על הבית בתא מחליפה. את ימי השטח קובעים בשלב הבא.
+        <span aria-hidden="true">🏫</span> צבעוני = פגישה פיזית (היועץ מגיע לבית הספר); אפור = מרחוק. לחיצה על הבית בתא מחליפה. כשבחודש יש כמה פגישות, ה־− וה־+ קובעים כמה מהן פיזיות. את ימי השטח קובעים בשלב הבא.
       </p>
 
       {decideError && <p role="alert" className="text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2">{decideError}</p>}
@@ -1061,6 +1212,13 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
             </div>
           </div>
         </SmallDialog>
+      )}
+      {addPartFor && (
+        <AddPartDialog row={addPartFor.row} part={addPartFor.part} users={orgUsers}
+          onAdd={async entry => {
+            await onPartAddition(addPartFor.row.school_id, addPartFor.part, entry);
+            setFocusCell(`plan-${addPartFor.row.school_id}-${addPartFor.part}-${addPartFor.month}`);
+          }} onClose={() => setAddPartFor(null)} />
       )}
       {meetingsFor && (
         <SchoolYearMeetingsModal school={byId.get(meetingsFor.school_id) || meetingsFor} academicYear={academicYear} startDate={startDate}

@@ -639,7 +639,7 @@ def gefen_current_separate(year_row: dict | None) -> bool:
 
 
 def expand_meeting_condition(cond: dict, card_service_type: str | None, gefen_current_same: bool,
-                             separate: bool = False) -> list[dict]:
+                             separate: bool = False, school_id: str | None = None) -> list[dict]:
     """The plain meeting conditions this school is asked for. A condition that isn't
     BY_SERVICE comes back unchanged; a BY_SERVICE one becomes the meeting of the school's card
     service type (גפן+שוטף: one combined meeting when both advisor lists are the same, otherwise
@@ -648,11 +648,26 @@ def expand_meeting_condition(cond: dict, card_service_type: str | None, gefen_cu
     (gefen_current_separate): a גפן+שוטף school is then always asked for both, whoever its advisors
     are and whatever the split; a combined meeting held anyway still counts for each.
     Everything downstream (ranges, pre-check, progress) runs on the result, so it never sees
-    BY_SERVICE. A שוטף meeting has no division choice, as in the wizard."""
+    BY_SERVICE. A שוטף meeting has no division choice, as in the wizard.
+    A round's choices (stamped on its tasks): gefen_current_split_by_school {school_id: combined |
+    separate} — this school's own choice, wins over everything; gefen_current_same_split — the
+    default for a school whose גפן and שוטף advisors are the same people (none = one combined
+    meeting, as before). The card's "נקבעות בנפרד" applies when the school has no own choice."""
     if cond.get("meeting_service_type") != BY_SERVICE:
         return [cond]
     if card_service_type not in MEETING_SERVICE_TYPE_OPTIONS:
         return []
+    if card_service_type == "gefen_current":
+        own = ((cond.get("gefen_current_split_by_school") or {}).get(school_id)) if school_id else None
+        if own == "combined":
+            separate, cond = False, {**cond, "gefen_current_split": "combined"}
+        elif own == "separate":
+            if gefen_current_same:
+                separate = True
+            else:
+                cond = {**cond, "gefen_current_split": "separate"}
+        elif gefen_current_same and cond.get("gefen_current_same_split") == "separate":
+            separate = True
     if card_service_type == "gefen_current" and separate:
         combined = {**cond, "meeting_service_type": "gefen_current"}
         return [_one_part_of_combined(combined, "gefen"), _one_part_of_combined(combined, "current")]
@@ -775,6 +790,34 @@ def apply_part_exclusions(cond: dict, school_id: str | None) -> list[dict]:
     return [base]
 
 
+# "הוסף בכל זאת" — meeting_rounds.part_additions {school_id: {part: {advisor_ids, length}}}: a
+# meeting type the school's card doesn't have, asked of it in this round only (the card never
+# changes). Stamped on the round's tasks' meeting conditions as school_part_additions; added by
+# expand_for_school_reason / tasks_router._school_meeting_conditions right after the card's parts,
+# with its own advisors and length (no card list to take them from).
+def apply_part_additions(expanded: list[dict], cond: dict, school_id: str | None) -> list[dict]:
+    adds = ((cond.get("school_part_additions") or {}).get(school_id) or {}) if school_id else {}
+    out = [{k: v for k, v in c.items() if k != "school_part_additions"} for c in expanded]
+    if not adds:
+        return out
+    have = {p for c in out for p in meeting_parts(c.get("meeting_service_type"))}
+    # Keeps school_part_exclusions: "פגישה לא נדרשת בסבב" applies to an added part too.
+    base = {k: v for k, v in cond.items() if k != "school_part_additions"}
+    for part in ADVISOR_EXCLUSION_TYPES:
+        a = adds.get(part)
+        if part in have or not isinstance(a, dict) or not a.get("advisor_ids"):
+            continue
+        c = {**base, "meeting_service_type": part, "advisor_mode": "manual", "advisor_ids": list(a["advisor_ids"]),
+             "added_by_round": True}
+        if a.get("length"):
+            c.update({"duration_mode": "manual", "duration_minutes": int(a["length"])})
+        if part == "current":  # a שוטף meeting has no division choice
+            c["stage_scope"] = None
+            c["stage_scope_by_school"] = None
+        out.append(c)
+    return out
+
+
 def school_advisor_lists(school: dict) -> dict:
     return {t: school.get(f"advisor_{t}") or [] for t in ("gefen", "current", "district")}
 
@@ -843,8 +886,10 @@ def expand_for_school_reason(cond: dict, school: dict, year_row: dict | None) ->
     way nothing is asked (not a missing card type, which is [] with no reason)."""
     expanded = expand_meeting_condition(
         cond, (year_row or {}).get("service_type"), bool(school.get("advisor_gefen_current_same")),
-        gefen_current_separate(year_row),
+        gefen_current_separate(year_row), school.get("id"),
     )
+    if cond.get("school_part_additions"):
+        expanded = apply_part_additions(expanded, cond, school.get("id"))
     if not expanded:
         return expanded, None
     if cond.get("school_part_exclusions"):
@@ -870,7 +915,7 @@ def _expand_for_school(cond: dict, school: dict, year_row: dict | None) -> list[
 
 def _needs_school_expansion(cond: dict) -> bool:
     return (cond.get("meeting_service_type") == BY_SERVICE or bool(cond.get("advisor_exclusions"))
-            or bool(cond.get("school_part_exclusions")))
+            or bool(cond.get("school_part_exclusions")) or bool(cond.get("school_part_additions")))
 
 
 def stage_scope_is_covered(requested_scope: str, meeting_scopes) -> bool:

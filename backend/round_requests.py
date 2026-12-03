@@ -38,6 +38,7 @@ ROUND_SETTINGS = {
     "manual_add_ids": "school_ids → conflict 'school'",
     "excluded_school_ids": "live (is_out_of_round) + conflict 'school'",
     "advisor_exclusions": "needed_keys + conflict 'parts'",
+    "part_additions": "needed_keys (task_logic.apply_part_additions) + restamped on the tasks + conflict 'parts' when removed",
     "school_plan": "needed_keys + conflict 'requests' (incl. location / field days per meeting)",
     "meeting_rules": "needed_keys (counting) + conflict 'requests'",
     "physical_school_ids": "conflict 'requests' (location)", "physical_visitors": "conflict 'requests' (location)",
@@ -76,9 +77,48 @@ def expected_location(rnd: dict, school_id: str, advisor_ids: list[str], range_r
             return "remote"
     elif school_id not in set(rnd.get("physical_school_ids") or []):
         return "remote"
+    return "physical" if _can_visit(rnd, school_id, advisor_ids) else "remote"
+
+
+def _can_visit(rnd: dict, school_id: str, advisor_ids: list[str] | None) -> bool:
     visiting = meeting_rounds.visiting_advisors(
         advisor_ids or [], set(rnd.get("field_exempt_advisor_ids") or []), (rnd.get("physical_visitors") or {}).get(school_id))
-    return "physical" if visiting or not advisor_ids else "remote"
+    return bool(visiting) or not advisor_ids
+
+
+def _booked_in_person(rnd: dict, meetings: list[dict], parts: list[str], month: str) -> int:
+    """In-person meetings of these parts already booked in that month of the round."""
+    return sum(1 for m in meetings
+               if m.get("meeting_type") == "physical" and m.get("status") in ("scheduled", "completed")
+               and set(task_logic.meeting_parts(m.get("meeting_service_type"))) & set(parts)
+               and rnd["start_date"] <= (m.get("meeting_date") or "")[:10] <= rnd["end_date"]
+               and (m.get("meeting_date") or "")[5:7] == month)
+
+
+def _location_by_count(before: dict, after: dict, sid: str, rows: list[dict], meetings: list[dict]) -> list[dict]:
+    """A month's open requests of one type in a round marking each meeting: how many go in person
+    is the month's 🏫 count (meeting_rounds.physical_split). When it changed, the requests beyond
+    it — of either kind — go (latest first); a month whose count didn't change is left alone."""
+    parts = task_logic.meeting_parts(rows[0].get("service_type"))
+    month = rows[0]["round_month"]
+    booked = _booked_in_person(after, meetings, parts, month)
+
+    def plan(rnd):
+        can = [r for r in rows if _can_visit(rnd, sid, r.get("advisor_ids"))]
+        return {r["key"] for r in can}, meeting_rounds.physical_split(rnd, sid, parts, month, len(can), booked)
+
+    (can_before, k_before), (can_after, k_after) = plan(before), plan(after)
+    if (can_before, k_before) == (can_after, k_after):
+        return []
+    latest_first = sorted(rows, key=lambda r: r.get("start_date") or "", reverse=True)
+    physical = [r for r in latest_first if (r.get("meeting_type") or "remote") == "physical"]
+    remote = [r for r in latest_first if (r.get("meeting_type") or "remote") != "physical"]
+    out = [r for r in physical if r["key"] not in can_after]
+    physical = [r for r in physical if r["key"] in can_after]
+    out += physical[:max(0, len(physical) - k_after)]
+    remote_eligible = [r for r in remote if r["key"] in can_after]
+    out += remote_eligible[:max(0, len(remote_eligible) - (len(can_after) - k_after))]
+    return out
 
 
 def round_scope(rnd: dict, school: dict) -> str | None:
@@ -146,6 +186,7 @@ def stale_requests(before: dict, after: dict, data: dict) -> list[dict]:
                 out.append({"token_id": link["id"], "key": range_row["key"], "label": range_row.get("label") or "", "why": why})
 
         open_ranges = _open(link)
+        by_count = meeting_rounds.marks_per_meeting(before, sid) or meeting_rounds.marks_per_meeting(after, sid)
         for r in open_ranges:
             keys = range_keys(r, school)
             if set(ex.get("parts") or []) & {p for p, _d in keys}:
@@ -160,7 +201,10 @@ def stale_requests(before: dict, after: dict, data: dict) -> list[dict]:
                     and r["stage_scope"] not in task_logic.range_split_scopes(school, scope_after):
                 add(r, "division")
             kind = r.get("meeting_type") or "remote"
-            if kind == expected_location(before, sid, r.get("advisor_ids"), r) != expected_location(after, sid, r.get("advisor_ids"), r):
+            # In a round marking each meeting, in person or remote goes by the month's count —
+            # below (_location_by_count).
+            counted = by_count and r.get("round_month") and r.get("round_plan_request")
+            if not counted and kind == expected_location(before, sid, r.get("advisor_ids"), r) != expected_location(after, sid, r.get("advisor_ids"), r):
                 add(r, "location")
             elif kind == "physical" and r.get("round_month"):
                 # The "ימי שטח" board changed the days (or their hours) this meeting may be booked
@@ -173,6 +217,17 @@ def stale_requests(before: dict, after: dict, data: dict) -> list[dict]:
                     or hours_after != meeting_rounds.assigned_field_day_hours(before, sid, parts, r["round_month"])
                 ) and not _offers_exactly(r, days_after, hours_after, str(data.get("now") or "")[:10]):
                     add(r, "days")
+        if by_count:
+            groups: dict[tuple, list] = {}
+            for r in open_ranges:
+                keys = range_keys(r, school)
+                if r.get("round_month") and r.get("round_plan_request") and not any(x["key"] == r["key"] for x in out) \
+                        and not set(ex.get("parts") or []) & {p for p, _d in keys} \
+                        and (needed_after is None or keys & needed_after):
+                    groups.setdefault((r.get("service_type"), r.get("stage_scope"), r["round_month"]), []).append(r)
+            for rows in groups.values():
+                for r in _location_by_count(before, after, sid, rows, meetings):
+                    add(r, "location")
         for service_type in {r.get("service_type") for r in open_ranges if r.get("round_plan_request")}:
             same = [r for r in open_ranges if r.get("service_type") == service_type and r.get("round_plan_request")
                     and not any(x["key"] == r["key"] for x in out)]
