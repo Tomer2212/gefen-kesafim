@@ -100,6 +100,71 @@ export function needsStageScope(cond) {
     && (cond.participant_roles || []).some(r => ["principal", "secretary", "finance_contact", "meeting_coordinator"].includes(r));
 }
 // Up to 5 hours — a combined "גפן+שוטף" meeting is the sum of two lengths.
+// The booking questions of a "פגישה" card that a round doesn't answer — who attends, extra times,
+// "יומן יעיל". Shared by the full card below and the "צור משימה לסבב" window (TaskCreateWizard).
+// labels: another wording of the questions ({participants, timeRange, minWindow, minWindowNote}).
+export function MeetingBookingQuestions({ cond, onChange, idPrefix, showErrors = false, labelClassName = "text-xs font-medium text-black", labels = {} }) {
+  return (
+    <>
+      <fieldset className="flex flex-col gap-1.5">
+        <legend className={labelClassName}>{labels.participants || "משתתפים מצד בית הספר"}</legend>
+        <div className={`flex flex-wrap gap-2 ${showErrors && (cond.participant_roles || []).length === 0 ? "border border-red-400 rounded-lg p-1.5 -m-1.5" : ""}`}>
+          {PARTICIPANT_ROLE_OPTIONS.map(opt => {
+            const checked = (cond.participant_roles || []).includes(opt.value);
+            return (
+              <label key={opt.value} className="relative group flex items-center gap-1.5 text-sm border border-black rounded-lg px-2.5 py-1.5 cursor-pointer hover:bg-slate-50">
+                <input type="checkbox" checked={checked}
+                  onChange={() => onChange({
+                    participant_roles: checked ? (cond.participant_roles || []).filter(r => r !== opt.value) : [...(cond.participant_roles || []), opt.value],
+                  })}
+                  className="w-3.5 h-3.5 rounded accent-blue-600" />
+                <span>{participantRoleLabel(opt, cond.meeting_service_type)}</span>
+                {opt.tooltip && (
+                  <span className="pointer-events-none absolute -top-7 right-0 opacity-0 group-hover:opacity-100 transition-opacity bg-amber-400 text-amber-950 text-[11px] font-medium px-2 py-1 rounded-md shadow-lg whitespace-nowrap z-10">
+                    {opt.tooltip}
+                  </span>
+                )}
+              </label>
+            );
+          })}
+        </div>
+      </fieldset>
+
+      <fieldset className="flex flex-col gap-1.5">
+        <legend className={labelClassName}>
+          {labels.timeRange || "האם לאפשר לבית הספר אפשרויות נוספות לשעת הפגישה במקום השעה הפנויה המוקדמת ביותר?"} <span className="text-red-600">(שדה חובה)</span>
+        </legend>
+        <div className={`flex gap-2 ${showErrors && (cond.allow_time_range_search === null || cond.allow_time_range_search === undefined) ? "border border-red-400 rounded-lg p-1.5 -m-1.5" : ""}`}>
+          {[{ value: true, label: "כן" }, { value: false, label: "לא" }].map(opt => (
+            <button key={String(opt.value)} type="button"
+              aria-pressed={cond.allow_time_range_search === opt.value}
+              onClick={() => onChange({ allow_time_range_search: opt.value })}
+              className={`text-sm px-4 py-1.5 rounded-lg border transition-colors ${
+                cond.allow_time_range_search === opt.value
+                  ? "bg-blue-600 border-blue-600 text-white font-semibold"
+                  : "border-black text-black hover:bg-slate-50"
+              }`}>
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </fieldset>
+
+      <EfficientCalendarFields
+        idPrefix={idPrefix}
+        minFreeWindow={cond.min_free_window_minutes}
+        startGrid={cond.start_grid_minutes}
+        onMinFreeWindowChange={v => onChange({ min_free_window_minutes: v })}
+        onStartGridChange={v => onChange({ start_grid_minutes: v })}
+        showErrors={showErrors}
+        labelClassName={labelClassName}
+        {...(labels.minWindow ? { minWindowLabel: labels.minWindow } : {})}
+        minWindowNote={labels.minWindowNote || null}
+      />
+    </>
+  );
+}
+
 export const DURATION_OPTIONS = Array.from({ length: (300 - 30) / 15 + 1 }, (_, i) => 30 + i * 15);
 export function formatDuration(minutes) {
   if (minutes < 60) return `${minutes} דק'`;
@@ -716,58 +781,8 @@ export default function ConditionGroupsEditor({
                       </div>
                     </div>
 
-                    <fieldset className="flex flex-col gap-1.5">
-                      <legend className="text-xs font-medium text-black">משתתפים מצד בית הספר</legend>
-                      <div className={`flex flex-wrap gap-2 ${showValidationErrors && (cond.participant_roles || []).length === 0 ? "border border-red-400 rounded-lg p-1.5 -m-1.5" : ""}`}>
-                        {PARTICIPANT_ROLE_OPTIONS.map(opt => {
-                          const checked = (cond.participant_roles || []).includes(opt.value);
-                          return (
-                            <label key={opt.value} className="relative group flex items-center gap-1.5 text-sm border border-black rounded-lg px-2.5 py-1.5 cursor-pointer hover:bg-slate-50">
-                              <input type="checkbox" checked={checked}
-                                onChange={() => updateCondition(gi, ci, {
-                                  participant_roles: checked ? (cond.participant_roles || []).filter(r => r !== opt.value) : [...(cond.participant_roles || []), opt.value],
-                                })}
-                                className="w-3.5 h-3.5 rounded accent-blue-600" />
-                              <span>{participantRoleLabel(opt, cond.meeting_service_type)}</span>
-                              {opt.tooltip && (
-                                <span className="pointer-events-none absolute -top-7 right-0 opacity-0 group-hover:opacity-100 transition-opacity bg-amber-400 text-amber-950 text-[11px] font-medium px-2 py-1 rounded-md shadow-lg whitespace-nowrap z-10">
-                                  {opt.tooltip}
-                                </span>
-                              )}
-                            </label>
-                          );
-                        })}
-                      </div>
-                    </fieldset>
-
-                    <fieldset className="flex flex-col gap-1.5">
-                      <legend className="text-xs font-medium text-black">
-                        האם לאפשר לבית הספר אפשרויות נוספות לשעת הפגישה במקום השעה הפנויה המוקדמת ביותר? <span className="text-red-600">(שדה חובה)</span>
-                      </legend>
-                      <div className={`flex gap-2 ${showValidationErrors && (cond.allow_time_range_search === null || cond.allow_time_range_search === undefined) ? "border border-red-400 rounded-lg p-1.5 -m-1.5" : ""}`}>
-                        {[{ value: true, label: "כן" }, { value: false, label: "לא" }].map(opt => (
-                          <button key={String(opt.value)} type="button"
-                            aria-pressed={cond.allow_time_range_search === opt.value}
-                            onClick={() => updateCondition(gi, ci, { allow_time_range_search: opt.value })}
-                            className={`text-sm px-4 py-1.5 rounded-lg border transition-colors ${
-                              cond.allow_time_range_search === opt.value
-                                ? "bg-blue-600 border-blue-600 text-white font-semibold"
-                                : "border-black text-black hover:bg-slate-50"
-                            }`}>
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </fieldset>
-
-                    <EfficientCalendarFields
-                      idPrefix={`mtg-${gi}-${ci}`}
-                      minFreeWindow={cond.min_free_window_minutes}
-                      startGrid={cond.start_grid_minutes}
-                      onMinFreeWindowChange={v => updateCondition(gi, ci, { min_free_window_minutes: v })}
-                      onStartGridChange={v => updateCondition(gi, ci, { start_grid_minutes: v })}
-                      showErrors={showValidationErrors}
-                    />
+                    <MeetingBookingQuestions cond={cond} idPrefix={`mtg-${gi}-${ci}`} showErrors={showValidationErrors}
+                      onChange={patch => updateCondition(gi, ci, patch)} />
 
                     <fieldset className="flex flex-col gap-1.5">
                       <legend className="text-xs font-medium text-black">

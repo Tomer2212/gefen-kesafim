@@ -26,7 +26,13 @@ export function isEfficientCalendarComplete(minFreeWindow, startGrid) {
   return minFreeWindow !== null && minFreeWindow !== undefined && startGrid !== null && startGrid !== undefined;
 }
 
-export default function EfficientCalendarFields({ idPrefix, minFreeWindow, startGrid, onMinFreeWindowChange, onStartGridChange, showErrors }) {
+// labelClassName: the questions' size; minWindowLabel / minWindowNote: the "צור משימה לסבב" window's
+// own wording of the first question (a line under it explains "אוטומטי").
+export default function EfficientCalendarFields({
+  idPrefix, minFreeWindow, startGrid, onMinFreeWindowChange, onStartGridChange, showErrors,
+  labelClassName = "text-xs font-medium text-black",
+  minWindowLabel = "יומן יעיל: מה הרווח הקצר ביותר שמותר להשאיר בין פגישות ביומן היועץ?", minWindowNote = null,
+}) {
   const [helpOpen, setHelpOpen] = useState(false);
   const windowMissing = showErrors && (minFreeWindow === null || minFreeWindow === undefined);
   const gridMissing = showErrors && (startGrid === null || startGrid === undefined);
@@ -34,14 +40,15 @@ export default function EfficientCalendarFields({ idPrefix, minFreeWindow, start
     <>
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center gap-1.5">
-          <label htmlFor={`${idPrefix}-min-window`} className="text-xs font-medium text-black">
-            יומן יעיל: מה הרווח הקצר ביותר שמותר להשאיר בין פגישות ביומן היועץ? <span className="text-red-600">(שדה חובה)</span>
+          <label htmlFor={`${idPrefix}-min-window`} className={labelClassName}>
+            {minWindowLabel} <span className="text-red-600">(שדה חובה)</span>
           </label>
           <button type="button" onClick={() => setHelpOpen(true)} aria-label='הסבר מלא על "יומן יעיל"'
             className="w-5 h-5 shrink-0 rounded-full border border-slate-400 text-[11px] font-bold text-slate-600 hover:bg-slate-100">
             ?
           </button>
         </div>
+        {minWindowNote && <p className="text-sm text-slate-700">{minWindowNote}</p>}
         <select id={`${idPrefix}-min-window`} aria-describedby={`${idPrefix}-min-window-hint`}
           value={minFreeWindow === null || minFreeWindow === undefined ? "" : String(minFreeWindow)}
           onChange={e => onMinFreeWindowChange(e.target.value === "" ? null : Number(e.target.value))}
@@ -58,7 +65,7 @@ export default function EfficientCalendarFields({ idPrefix, minFreeWindow, start
         </p>
       </div>
       <fieldset className="flex flex-col gap-1.5">
-        <legend className="text-xs font-medium text-black">
+        <legend className={labelClassName}>
           שעת התחלה של הפגישה <span className="text-red-600">(שדה חובה)</span>
         </legend>
         <div className={`flex gap-2 ${gridMissing ? "border border-red-400 rounded-lg p-1.5 -m-1.5" : ""}`}>

@@ -2603,3 +2603,28 @@ def test_field_day_travel_own_org_day_works(org_b_client, admin_db):
         assert org_b_client.patch(f"/rounds/field-days/{own['id']}/travel", json={"minutes": 500}).status_code == 422
     finally:
         admin_db.table("advisor_field_days").delete().eq("id", own["id"]).execute()
+
+
+# "צור משימה לסבב" — POST /tasks/round-requests-preview (a dry run of a round task's send).
+
+def _preview_body(rnd, school_ids):
+    cond = {"type": "meeting", "meeting_service_type": "gefen", "meeting_type": "remote", "advisor_mode": "default",
+            "duration_mode": "default", "participant_roles": ["principal"], "allow_time_range_search": False,
+            "min_free_window_minutes": 0, "start_grid_minutes": 30, "require_additional_meeting": False,
+            "date_segments": [{"date_from": rnd["start_date"], "date_to": rnd["end_date"]}]}
+    return {"round_id": rnd["id"], "academic_year": rnd["academic_year"],
+            "success_criteria": {"groups": [{"conditions": [cond]}]}, "school_ids": school_ids}
+
+
+def test_round_requests_preview_cross_org_rejected(org_a_client, org_b_round):
+    resp = org_a_client.post("/tasks/round-requests-preview", json=_preview_body(org_b_round, [ORG_B_SCHOOL_ID]))
+    assert resp.status_code == 404
+
+
+def test_round_requests_preview_own_org_works_and_drops_strangers(org_b_client, org_b_round, admin_db):
+    tokens_before = admin_db.table("meeting_booking_tokens").select("id", count="exact").eq("school_id", ORG_B_SCHOOL_ID).execute().count
+    resp = org_b_client.post("/tasks/round-requests-preview", json=_preview_body(org_b_round, [ORG_B_SCHOOL_ID, ORG_A_SCHOOL_ID]))
+    assert resp.status_code == 200, resp.text
+    assert [s["school_id"] for s in resp.json()["schools"]] == [ORG_B_SCHOOL_ID]
+    # A dry run: no link is minted.
+    assert admin_db.table("meeting_booking_tokens").select("id", count="exact").eq("school_id", ORG_B_SCHOOL_ID).execute().count == tokens_before

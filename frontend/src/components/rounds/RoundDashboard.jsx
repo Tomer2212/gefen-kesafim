@@ -7,6 +7,7 @@ import TaskCreateWizard from "../tasks/TaskCreateWizard";
 import RoundFieldDays from "./RoundFieldDays";
 import RoundSetupScreen from "./RoundSetupScreen";
 import RoundCapacitySection from "./RoundCapacitySection";
+import RoundQuadrants, { QuadrantTile, useQuadrantLayout } from "./RoundQuadrants";
 import RoundConflictsModal, { EXCEPTION_KIND_LABELS, useRoundSave } from "./RoundConflictsModal";
 import { RoundMembershipList, membershipReasons } from "./RoundMembershipAlerts";
 import PartExclusionsModal, { partExclusionsSavedNotice } from "./PartExclusionsModal";
@@ -25,16 +26,6 @@ import {
 // Data: GET /rounds/{id} (backend/meeting_rounds.compute_round). Tasks are created through the
 // regular TaskCreateWizard, pre-filled for the chosen schools (roundContext).
 const WAITING = new Set(["requested", "opened"]);
-
-function Kpi({ label, value, sub, tone = "text-slate-800" }) {
-  return (
-    <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 min-w-[120px]">
-      <div className="text-xs text-slate-500">{label}</div>
-      <div className={`text-2xl font-bold ${tone}`}>{value}</div>
-      {sub && <div className="text-[11px] text-slate-500">{sub}</div>}
-    </div>
-  );
-}
 
 // Why a physical-task button is disabled, right under it, with a way to fix it.
 function FieldDaysMissingNote({ id, names, onGo }) {
@@ -98,6 +89,8 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   const [showNoAdvisor, setShowNoAdvisor] = useState(false); // "ללא יועץ בכרטיס" row expanded
   const [coordinatorChoices, setCoordinatorChoices] = useState([]); // [{taskId, conflicts}] — reminders held for a גפן/שוטף coordinator choice
   const [partsSchool, setPartsSchool] = useState(null); // "התאמת פגישות" window — a school row
+  // The four panels (בתי ספר / פגישות / יועצים / משימות): sizes and hidden panels kept per browser.
+  const quad = useQuadrantLayout("roundDashboardLayout");
 
   function load() {
     axios.get(`/rounds/${roundId}`)
@@ -127,8 +120,6 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   const taskNames = useMemo(() => Object.fromEntries((data?.tasks || []).map(t => [t.id, t.name])), [data]);
 
   const stale = schools.filter(s => WAITING.has(s.status) && daysSince(s.request?.sent_at) >= STALE_REQUEST_DAYS);
-  const untouched = schools.filter(s => s.status === "untouched");
-  const partial = schools.filter(s => s.status === "partial");
   // Held because their advisor is short of time — sent again from their own line below.
   const capacityWaiting = schools.filter(s => s.held_task_id);
   const problems = schools.filter(s => s.status === "problem" && !s.held_task_id);
@@ -209,12 +200,13 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   // A new task in the round — for these schools (a dashboard selection), or with no schools to
   // start from a filter in the task window. A fresh key per opening, so the window is always
   // built from this draft.
-  function startTask(rows, { physical = false, requireAdditional = false } = {}) {
+  // wholeRound: "צור משימה לסבב" — the task window only lists what each school will be asked.
+  function startTask(rows, { physical = false, requireAdditional = false, wholeRound = false } = {}) {
     if (taskDraft) return;
     // The task window splits these schools against the round: already booked → left out,
     // live request from another task of the round → left out unless chosen (also enforced by
     // the server), the rest get a request.
-    setTaskDraft({ key: Date.now(), schoolIds: rows.map(s => s.school_id), physical, requireAdditional });
+    setTaskDraft({ key: Date.now(), schoolIds: rows.map(s => s.school_id), physical, requireAdditional, wholeRound });
   }
 
   // "הצג": filters the schools table and scrolls to it — it's far below the summary sections, so
@@ -224,11 +216,25 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
     setStatusFilter(filter);
     setPhysicalFilter("");
     setQuery("");
-    requestAnimationFrame(() => document.getElementById("round-schools-title")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    revealAndScroll("schools", "round-schools-title");
+  }
+
+  // Brings a panel into view (un-hidden, or shown instead of another panel shown alone) and then
+  // scrolls to an element inside it — after the panel has rendered.
+  function revealAndScroll(panelKey, elementId, then) {
+    quad.reveal(panelKey);
+    setTimeout(() => {
+      if (then) { then(); return; }
+      const el = elementId && document.getElementById(elementId);
+      (el || document.getElementById(`quadrant-${panelKey}`))?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
   }
 
   // Straight to the "הוספת יום" field of the first advisor missing days (RoundFieldDays' input ids).
   function goToFieldDays(advisorIds = []) {
+    revealAndScroll("advisors", null, () => focusFieldDay(advisorIds));
+  }
+  function focusFieldDay(advisorIds) {
     const input = advisorIds.map(id => document.getElementById(`field-day-${id}`)).find(Boolean);
     if (input) {
       input.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -522,15 +528,12 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   // marked physical whose visiting advisor already booked needs only a remote meeting now.
   // A round marking each meeting needs one task for all: each request is sent in person or remote by its own mark.
   const needsPhysical = s => !perMeeting && (s.location_need ? s.location_need === "physical" : s.physical);
-  const physicalUntouched = untouched.filter(needsPhysical);
-  const remoteUntouched = untouched.filter(s => !needsPhysical(s));
-  const physicalPartial = partial.filter(needsPhysical);
-  const remotePartial = partial.filter(s => !needsPhysical(s));
-  const physicalNoRequest = noRequest.filter(needsPhysical);
-  const remoteNoRequest = noRequest.filter(s => !needsPhysical(s));
+  // "צור משימה לסבב": a school held for its advisor's time already has its task — it's sent from
+  // "שלח להם עכשיו" in "מה עושים עכשיו", never put into a second task.
+  const toRequest = noRequest.filter(s => !s.held_task_id);
+  const physicalNoRequest = toRequest.filter(needsPhysical);
+  const remoteNoRequest = toRequest.filter(s => !needsPhysical(s));
   const excludedNames = (data.excluded_school_ids || []).length;
-  const physicalReady = physicalReadiness(physicalUntouched);
-  const physicalPartialReady = physicalReadiness(physicalPartial);
   const physicalNoRequestReady = physicalReadiness(physicalNoRequest);
   // A round asking 2+ meetings per school: a school that holds some of them asks for another one.
   const askAdditional = rnd.plan_mode !== "plan" && (rnd.requirement?.count_per_school || 1) > 1;
@@ -540,6 +543,8 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   const ACTION_BTN = "text-xs px-3 py-1.5 rounded-lg bg-blue-600 text-white disabled:opacity-50 disabled:cursor-not-allowed";
   const planChanged = schools.filter(s => s.plan?.changed);
   const planMissing = schools.filter(s => s.problem === "missing_plan");
+  const advisorCount = byAdvisor.filter(a => a.id !== "__none__").length;
+  const selfScheduling = Object.entries(rnd.advisor_exclusions || {});
 
   return (
     <div dir="rtl" className="flex flex-col gap-5">
@@ -553,12 +558,6 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
           <p className="text-sm text-slate-500">
             <bdi>{formatDateDMY(rnd.start_date)}</bdi>–<bdi>{formatDateDMY(rnd.end_date)}</bdi> · {requirementLabel(rnd.requirement, rnd.plan_mode)}
           </p>
-          {Object.keys(rnd.advisor_exclusions || {}).length > 0 && (
-            <p className="text-xs text-violet-700">
-              קובעים לעצמם (לא נשלחת בקשה):{" "}
-              {Object.entries(rnd.advisor_exclusions).map(([id, t]) => `${names[id] || "יועץ"} — ${exclusionTypesLabel(t)}`).join(" · ")}
-            </p>
-          )}
         </div>
         <div className="flex flex-wrap gap-2">
           <button type="button" disabled={busy} onClick={() => startTask([])} className="btn-blue text-sm px-4 py-2 disabled:opacity-50 disabled:cursor-not-allowed">+ משימה חדשה בסבב</button>
@@ -593,7 +592,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
           </span>
           <span className="flex flex-wrap gap-2">
             <button type="button" className={ACTION_BTN}
-              onClick={() => document.getElementById("round-capacity")?.scrollIntoView({ behavior: "smooth", block: "start" })}>
+              onClick={() => revealAndScroll("advisors", "round-capacity")}>
               לאפשר בכל זאת
             </button>
             {capacityHeld.some(h => h.partial) && (
@@ -628,7 +627,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
       {capacityShort && (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800">
           <span><b>לחלק מהיועצים חסר זמן לפגישות בסבב.</b> בתי ספר עלולים לא למצוא מועד פנוי.</span>
-          <button type="button" onClick={() => document.getElementById("round-capacity")?.scrollIntoView({ behavior: "smooth" })}
+          <button type="button" onClick={() => revealAndScroll("advisors", "round-capacity")}
             className="text-xs px-3 py-1.5 rounded-lg bg-red-600 text-white hover:bg-red-700">לפרטים</button>
         </div>
       )}
@@ -669,17 +668,6 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
         </p>
       )}
 
-      <div className="flex flex-wrap gap-3">
-        <Kpi label="בתי ספר בסבב" value={totals.schools} sub={excludedNames ? `${excludedNames} הוחרגו` : null} />
-        <Kpi label="פגישות נקבעו" value={`${totals.booked}/${totals.required}`} sub={`${pct}%`} tone="text-emerald-700" />
-        <Kpi label="התקיימו" value={totals.done_meetings} />
-        <Kpi label="ממתינים לקביעה" value={(counts.requested || 0) + (counts.opened || 0)} tone="text-sky-700" />
-        <Kpi label="טרם טופלו" value={counts.untouched || 0} tone={counts.untouched ? "text-slate-800" : "text-emerald-700"} />
-        <Kpi label="בעיות" value={counts.problem || 0} tone={counts.problem ? "text-red-600" : "text-slate-800"} />
-        {counts.advisor_pending > 0 && (
-          <Kpi label="יועץ מלווה טרם הוגדר" value={counts.advisor_pending} tone="text-orange-700" />
-        )}
-      </div>
 
       {counts.advisor_pending > 0 && (
         <p className="text-sm rounded-lg bg-orange-50 text-orange-800 px-3 py-2">
@@ -687,413 +675,460 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
         </p>
       )}
 
-      {byKind.length > 0 && (
-        <section aria-labelledby="round-kinds-title" className="flex flex-col gap-2">
-          <h3 id="round-kinds-title" className="font-bold text-slate-800 text-sm">אילו פגישות צריך לקבוע</h3>
-          <ul className="flex flex-wrap gap-2">
-            {byKind.map(k => (
-              <li key={k.kind} className={`border rounded-xl px-3 py-2 text-sm ${k.kind === "missing" ? "border-red-200 bg-red-50/50" : "border-slate-200 bg-white"}`}>
-                <b>{k.schools}</b> בתי ספר {k.kind === "missing" ? "" : "עם "}{meetingKindLabel(k.kind, rnd.requirement)}
-                {k.kind !== "missing" && (
-                  <span className="block text-xs text-slate-500">נקבעו {k.booked} מתוך {k.required} פגישות</span>
-                )}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      <div>
-        <div className="flex h-3 rounded-full overflow-hidden bg-slate-100" role="img"
-          aria-label={ROUND_STATUS_ORDER.map(st => `${ROUND_STATUS_META[st].label}: ${counts[st] || 0}`).join(", ")}>
-          {ROUND_STATUS_ORDER.map(st => counts[st] ? (
-            <div key={st} className={ROUND_STATUS_META[st].bar} style={{ width: `${(counts[st] / Math.max(totals.schools, 1)) * 100}%` }} />
-          ) : null)}
-        </div>
-        <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2 text-xs">
-          {ROUND_STATUS_ORDER.map(st => (
-            <button key={st} type="button" onClick={() => setStatusFilter(statusFilter === st ? "" : st)}
-              className={`flex items-center gap-1.5 ${statusFilter === st ? "font-bold" : ""}`}>
-              <span aria-hidden="true" className={`inline-block w-2.5 h-2.5 rounded-full ${ROUND_STATUS_META[st].bar}`} />
-              {ROUND_STATUS_META[st].label}: {counts[st] || 0}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {(untouched.length > 0 || partial.length > 0 || stale.length > 0 || problems.length > 0 || capacityWaiting.length > 0 || noRequest.length > 0) && (
-        <section aria-labelledby="round-actions-title" className="bg-amber-50/60 border border-amber-200 rounded-xl p-4 flex flex-col gap-2 text-sm">
-          <h3 id="round-actions-title" className="font-bold text-slate-800">מה עושים עכשיו</h3>
-          {noRequest.length > 0 && (
-            <div className="flex flex-col gap-1 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-red-800"><b>{noRequest.length}</b> בתי ספר שעדיין חסרה להם פגישה — ולא נשלחה להם עליה בקשה.</span>
-                <span className="flex gap-2 flex-wrap">
-                  <button type="button" onClick={() => showInTable("no_request")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
-                  {remoteNoRequest.length > 0 && (
-                    <button type="button" disabled={busy} onClick={() => startTask(remoteNoRequest, { requireAdditional: askAdditional })} className={ACTION_BTN}>
-                      צור משימה עבורם ({remoteNoRequest.length})
+      <RoundQuadrants control={quad} panels={[
+        {
+          key: "schools", title: "בתי ספר",
+          tiles: (<>
+            <QuadrantTile label="בתי ספר בסבב" value={totals.schools} sub={excludedNames ? `${excludedNames} הוחרגו` : null} />
+            <QuadrantTile label="טרם טופלו" value={counts.untouched || 0} tone={counts.untouched ? "text-slate-800" : "text-emerald-700"} />
+            <QuadrantTile label="ממתינים לקביעה" value={(counts.requested || 0) + (counts.opened || 0)} tone="text-sky-700" />
+            <QuadrantTile label="בעיות" value={counts.problem || 0} tone={counts.problem ? "text-red-600" : "text-slate-800"} />
+            {counts.advisor_pending > 0 && <QuadrantTile label="יועץ מלווה טרם הוגדר" value={counts.advisor_pending} tone="text-orange-700" />}
+          </>),
+          body: (
+            <div className="flex flex-col gap-4">
+              <div>
+                <div className="flex h-3 rounded-full overflow-hidden bg-slate-100" role="img"
+                  aria-label={ROUND_STATUS_ORDER.map(st => `${ROUND_STATUS_META[st].label}: ${counts[st] || 0}`).join(", ")}>
+                  {ROUND_STATUS_ORDER.map(st => counts[st] ? (
+                    <div key={st} className={ROUND_STATUS_META[st].bar} style={{ width: `${(counts[st] / Math.max(totals.schools, 1)) * 100}%` }} />
+                  ) : null)}
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2 text-xs">
+                  {ROUND_STATUS_ORDER.map(st => (
+                    <button key={st} type="button" onClick={() => setStatusFilter(statusFilter === st ? "" : st)}
+                      className={`flex items-center gap-1.5 ${statusFilter === st ? "font-bold" : ""}`}>
+                      <span aria-hidden="true" className={`inline-block w-2.5 h-2.5 rounded-full ${ROUND_STATUS_META[st].bar}`} />
+                      {ROUND_STATUS_META[st].label}: {counts[st] || 0}
                     </button>
-                  )}
-                  {physicalNoRequest.length > 0 && (
-                    <button type="button" disabled={busy || physicalNoRequestReady.loading || !!physicalNoRequestReady.missing}
-                      aria-describedby={physicalNoRequestReady.missing ? "round-norequest-physical-missing" : undefined}
-                      onClick={() => startTask(physicalNoRequest, { physical: true, requireAdditional: askAdditional })} className={ACTION_BTN}>
-                      {physicalNoRequestReady.loading ? "בודק ימי שטח…" : `צור משימה פיזית (${physicalNoRequest.length})`}
-                    </button>
-                  )}
-                </span>
+                  ))}
+                </div>
               </div>
-              {physicalNoRequestReady.missing && (
-                <FieldDaysMissingNote id="round-norequest-physical-missing" names={physicalNoRequestReady.missing} onGo={() => goToFieldDays(physicalNoRequestReady.missingIds)} />
-              )}
-            </div>
-          )}
-          {remoteUntouched.length > 0 && (
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span><b>{remoteUntouched.length}</b> בתי ספר עוד לא קיבלו שום בקשה.</span>
-              <button type="button" disabled={busy} onClick={() => startTask(remoteUntouched)} className={ACTION_BTN}>צור משימה עבורם</button>
-            </div>
-          )}
-          {physicalUntouched.length > 0 && (
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span><b>{physicalUntouched.length}</b> בתי ספר עם פגישה פיזית עוד לא קיבלו בקשה.</span>
-                <button type="button" disabled={busy || physicalReady.loading || !!physicalReady.missing}
-                  aria-describedby={physicalReady.missing ? "round-physical-missing" : undefined}
-                  onClick={() => startTask(physicalUntouched, { physical: true })} className={ACTION_BTN}>
-                  {physicalReady.loading ? "בודק ימי שטח…" : "צור משימה פיזית עבורם"}
-                </button>
-              </div>
-              {physicalReady.missing && (
-                <FieldDaysMissingNote id="round-physical-missing" names={physicalReady.missing} onGo={() => goToFieldDays(physicalReady.missingIds)} />
-              )}
-            </div>
-          )}
-          {partial.length > 0 && (
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span><b>{partial.length}</b> בתי ספר קבעו רק חלק מהפגישות הנדרשות.</span>
-                <span className="flex gap-2 flex-wrap">
-                  {remotePartial.length > 0 && (
-                    <button type="button" disabled={busy} onClick={() => startTask(remotePartial, { requireAdditional: askAdditional })} className={ACTION_BTN}>
-                      צור משימה לפגישות שחסרות{physicalPartial.length > 0 ? ` (${remotePartial.length})` : ""}
-                    </button>
-                  )}
-                  {physicalPartial.length > 0 && (
-                    <button type="button" disabled={busy || physicalPartialReady.loading || !!physicalPartialReady.missing}
-                      aria-describedby={physicalPartialReady.missing ? "round-partial-physical-missing" : undefined}
-                      onClick={() => startTask(physicalPartial, { physical: true, requireAdditional: askAdditional })} className={ACTION_BTN}>
-                      {physicalPartialReady.loading ? "בודק ימי שטח…" : `צור משימה פיזית לפגישות שחסרות (${physicalPartial.length})`}
-                    </button>
-                  )}
-                </span>
-              </div>
-              {physicalPartialReady.missing && (
-                <FieldDaysMissingNote id="round-partial-physical-missing" names={physicalPartialReady.missing} onGo={() => goToFieldDays(physicalPartialReady.missingIds)} />
-              )}
-            </div>
-          )}
-          {stale.length > 0 && (
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span><b>{stale.length}</b> בתי ספר קיבלו בקשה לפני {STALE_REQUEST_DAYS} ימים ויותר ועדיין לא קבעו.</span>
-              <span className="flex gap-2">
-                <button type="button" onClick={() => showInTable("stale")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
-                <button type="button" disabled={busy} onClick={() => sendReminders(stale)} className={ACTION_BTN}>שלח להם תזכורת</button>
-              </span>
-            </div>
-          )}
-          {capacityWaiting.length > 0 && (
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span>
-                <b>{capacityWaiting.length}</b> בתי ספר עוד לא קיבלו בקשה, כי ליועץ שלהם חסר זמן ביומן. אחרי שמפנים זמן או מאשרים ב"שעות ליועצים", אפשר לשלוח.
-              </span>
-              <span className="flex gap-2">
-                <button type="button" onClick={() => showInTable("problem")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
-                <button type="button" disabled={busy} onClick={() => sendReminders(capacityWaiting)} className={ACTION_BTN}>שלח להם עכשיו</button>
-              </span>
-            </div>
-          )}
-          {problems.length > 0 && (
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span><b>{problems.length}</b> בתי ספר עם בעיה (חסר איש קשר, סוג שירות, או שליחה שנכשלה).</span>
-              <button type="button" onClick={() => showInTable("problem")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
-            </div>
-          )}
-        </section>
-      )}
-
-      <section aria-labelledby="round-advisors-title">
-        <h3 id="round-advisors-title" className="font-bold text-slate-800 text-sm mb-2">לפי יועץ</h3>
-        <div className="border border-slate-200 rounded-xl overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-slate-50 text-slate-600">
-              <tr>
-                <th scope="col" className="text-right px-3 py-2">יועץ</th>
-                <th scope="col" className="text-right px-3 py-2">בתי ספר</th>
-                <th scope="col" className="text-right px-3 py-2">נקבעו / נדרשו</th>
-                <th scope="col" className="text-right px-3 py-2">נותרו</th>
-                <th scope="col" className="text-right px-3 py-2">טרם טופלו</th>
-                <th scope="col" className="text-right px-3 py-2 w-40">התקדמות</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {byAdvisor.map(a => (
-                <Fragment key={a.id}>
-                <tr>
-                  <td className="px-3 py-2">{a.id === "__none__" ? (
-                    <button type="button" onClick={() => setShowNoAdvisor(v => !v)} aria-expanded={showNoAdvisor}
-                      aria-controls="round-no-advisor-details" className="text-red-600 underline decoration-dotted text-right">
-                      ללא יועץ בכרטיס <span aria-hidden="true">{showNoAdvisor ? "▲" : "▼"}</span>
-                    </button>
-                  ) : names[a.id] || "—"}</td>
-                  <td className="px-3 py-2">{a.schools}</td>
-                  <td className="px-3 py-2">{a.booked}/{a.required}</td>
-                  <td className="px-3 py-2 font-semibold">{a.required - a.booked}</td>
-                  <td className="px-3 py-2">{a.untouched}</td>
-                  <td className="px-3 py-2">
-                    <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
-                      <div className="h-full bg-emerald-500" style={{ width: `${a.required ? (a.booked / a.required) * 100 : 0}%` }} />
+              <section aria-labelledby="round-schools-title" className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h4 id="round-schools-title" className="font-bold text-slate-800 text-sm">בתי הספר ({shown.length})</h4>
+                  <div className="flex flex-wrap gap-2 items-center">
+                    <label htmlFor="round-search" className="sr-only">חיפוש בית ספר</label>
+                    <input id="round-search" value={query} onChange={e => setQuery(e.target.value)} placeholder="חיפוש..." className="text-sm border border-slate-300 rounded-lg px-3 py-1.5" />
+                    <label htmlFor="round-status-filter" className="sr-only">סינון לפי מצב</label>
+                    <select id="round-status-filter" value={statusFilter} onChange={e => setStatusFilter(e.target.value)} className="text-sm border border-slate-300 rounded-lg px-2 py-1.5">
+                      <option value="">כל המצבים</option>
+                      {ROUND_STATUS_ORDER.map(st => <option key={st} value={st}>{ROUND_STATUS_META[st].label}</option>)}
+                      <option value="stale">ממתינים {STALE_REQUEST_DAYS}+ ימים</option>
+                      <option value="no_request">חסרה פגישה ולא נשלחה בקשה</option>
+                    </select>
+                    {(rnd.physical_school_ids || []).length > 0 && (
+                      <>
+                        <label htmlFor="round-physical-filter" className="sr-only">סינון לפי מיקום</label>
+                        <select id="round-physical-filter" value={physicalFilter} onChange={e => setPhysicalFilter(e.target.value)} className="text-sm border border-slate-300 rounded-lg px-2 py-1.5">
+                          <option value="">פיזי ומרחוק</option>
+                          <option value="physical">פיזי בלבד</option>
+                          <option value="remote">מרחוק בלבד</option>
+                        </select>
+                      </>
+                    )}
+                  </div>
+                </div>
+                {selected.size > 0 && (
+                  <div className="flex flex-col gap-1 bg-blue-50 rounded-lg px-3 py-2 text-sm">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span>{selected.size} נבחרו</span>
+                      <button type="button" disabled={busy || selectedReady.loading || !!selectedReady.missing}
+                        aria-describedby={selectedReady.missing ? "round-selected-missing" : selectedMixed ? "round-selected-mixed" : undefined}
+                        onClick={() => startTask(selectedRows, { physical: selectedAllPhysical })} className={ACTION_BTN}>
+                        {selectedReady.loading ? "בודק ימי שטח…" : "צור משימה לנבחרים"}
+                      </button>
+                      <button type="button" disabled={busy} onClick={excludeSelected} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300 disabled:opacity-50 disabled:cursor-not-allowed">החרג מהסבב</button>
+                      <button type="button" onClick={() => setSelected(new Set())} className="text-xs text-slate-500 hover:underline">ניקוי בחירה</button>
                     </div>
-                  </td>
-                </tr>
-                {a.id === "__none__" && showNoAdvisor && (
-                  <tr id="round-no-advisor-details">
-                    <td colSpan={6} className="px-3 py-3 bg-red-50/50">
-                      <ul className="flex flex-col gap-2 text-xs text-slate-700">
-                        {a.items.map(({ school: s, types }) => (
-                          <li key={s.school_id}>
-                            <a href={`/school/${s.school_id}`} target="_blank" rel="noreferrer" className="font-semibold text-slate-800 hover:underline">{s.school_name}</a>
-                            {" — "}
-                            {types.length
-                              ? <>בכרטיס בית הספר אין {[...new Set(types.flatMap(t => NO_ADVISOR_LISTS[t] || []))].map(l => `יועץ מלווה [${l}]`).join(" ו")} לשנה זו.
-                                  {" "}מה עושים: פותחים את כרטיס בית הספר ← "פרטי בית הספר" ← "ליווי", ומוסיפים יועץ.</>
-                              : <>בכרטיס בית הספר אין סוג שירות לשנה זו, ולכן לא ידוע איזו פגישה הוא צריך ועם מי. מה עושים: פותחים את כרטיס בית הספר ← "פרטי בית הספר" ← "ליווי", ובוחרים סוג שירות ויועץ מלווה.</>}
-                            {s.request && (
-                              <span className="block text-slate-500 mt-0.5">
-                                לבית הספר כבר נשלחה בקשה לפגישה — מי שיופיע בה הוא היועץ שהיה בכרטיס בזמן השליחה. אם היועץ הוחלף, יש לבדוק מול בית הספר.
+                    {selectedReady.missing && (
+                      <FieldDaysMissingNote id="round-selected-missing" names={selectedReady.missing} onGo={() => goToFieldDays(selectedReady.missingIds)} />
+                    )}
+                    {selectedMixed && (
+                      <p id="round-selected-mixed" className="text-xs text-slate-600">
+                        בבחירה יש בתי ספר שחסרה להם פגישה פיזית ובתי ספר שחסרה להם רק פגישה מרחוק — המשימה תהיה מרחוק, ובתי הספר שצריכים פגישה פיזית יסומנו בחלון המשימה וידולגו כברירת מחדל.
+                        ליצירת משימה פיזית בחרו רק בתי ספר פיזיים (סינון "פיזי בלבד").
+                      </p>
+                    )}
+                  </div>
+                )}
+                <div className="border border-slate-400 rounded-xl bg-white shadow-sm">
+                  <table className="w-full text-sm">
+                    <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 [&_th]:border-b [&_th]:border-slate-400">
+                      <tr>
+                        <th scope="col" className="px-3 py-2 w-8">
+                          <input type="checkbox" aria-label="בחירת כל המוצגים" checked={allShownSelected} className="accent-blue-600"
+                            onChange={() => setSelected(prev => {
+                              const next = new Set(prev);
+                              for (const s of shown) allShownSelected ? next.delete(s.school_id) : next.add(s.school_id);
+                              return next;
+                            })} />
+                        </th>
+                        <th scope="col" className="text-right px-3 py-2">בית ספר</th>
+                        <th scope="col" className="text-right px-3 py-2">מצב</th>
+                        <th scope="col" className="text-right px-3 py-2">פגישה נדרשת</th>
+                        <th scope="col" className="text-right px-3 py-2">פגישות</th>
+                        <th scope="col" className="text-right px-3 py-2">יועץ</th>
+                        <th scope="col" className="text-right px-3 py-2">בקשה</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {shown.map(s => (
+                        <tr key={s.school_id} className={selected.has(s.school_id) ? "bg-blue-50/40" : ""}>
+                          <td className="px-3 py-2">
+                            <input type="checkbox" aria-label={`בחירת ${s.school_name}`} checked={selected.has(s.school_id)} className="accent-blue-600"
+                              onChange={() => setSelected(prev => { const n = new Set(prev); n.has(s.school_id) ? n.delete(s.school_id) : n.add(s.school_id); return n; })} />
+                          </td>
+                          <td className="px-3 py-2">
+                            <a href={`/school/${s.school_id}`} target="_blank" rel="noreferrer" className="text-slate-800 hover:underline">{s.school_name}</a>
+                            {s.physical && <span className="mr-1.5 text-[10px] bg-violet-50 text-violet-700 rounded-full px-1.5 py-0.5">פיזי</span>}
+                            <span className="block text-[11px] text-slate-400">{[s.authority, s.city].filter(Boolean).join(" · ")}</span>
+                            {Object.entries((rnd.part_additions || {})[s.school_id] || {}).map(([part, e]) => (
+                              <span key={`add-${part}`} className="block text-[11px] text-blue-800 mt-0.5">
+                                {PLAN_PART_LABELS[part] || part}: נוסף לסבב (לא בכרטיס) — {(e.advisor_ids || []).map(id => names[id] || "יועץ").join(", ")}
+                              </span>
+                            ))}
+                            {Object.entries((rnd.school_plan || {})[s.school_id] || {}).filter(([, e]) => e && (e.advisor_swap || e.lengths)).map(([part, e]) => (
+                              <span key={part} className="block text-[11px] text-blue-800 mt-0.5">
+                                {PLAN_PART_LABELS[part] || part}:
+                                {e.advisor_swap && ` יועץ לסבב — ${Object.values(e.advisor_swap).map(id => names[id] || "יועץ אחר").join(", ")}`}
+                                {e.lengths && ` · אורך לסבב — ${Object.entries(e.lengths).map(([m, n]) => `${MONTH_NAMES[m] || m} ${n} דק'`).join(", ")}`}
+                                {" "}
+                                <button type="button" disabled={busy} onClick={() => resetRoundPart(s, part, e)} className="underline text-blue-700 disabled:opacity-50">לחזור לכרטיס</button>
+                              </span>
+                            ))}
+                          </td>
+                          <td className="px-3 py-2">
+                            <span className={`text-xs rounded-full px-2 py-0.5 ${ROUND_STATUS_META[s.status].chip}`}>{ROUND_STATUS_META[s.status].label}</span>
+                            {s.problem && <span className="block text-[11px] text-red-600 mt-0.5">{ROUND_PROBLEM_LABELS[s.problem] || s.problem}</span>}
+                          </td>
+                          <td className="px-3 py-2 text-xs">
+                            {s.required_types.map(t => MEETING_SERVICE_TYPE_LABELS[t]).join(" · ") || "—"}
+                            {s.excluded_parts?.length > 0 && (
+                              <span className="block text-[11px] text-slate-500">
+                                <span className="bg-slate-100 text-slate-700 rounded-full px-1.5 py-0.5 ml-1">התאמה אישית</span>
+                                לא נדרשת: {s.excluded_parts.map(p => PLAN_PART_LABELS[p] || p).join(", ")}
                               </span>
                             )}
-                          </li>
-                        ))}
-                      </ul>
-                    </td>
-                  </tr>
+                            {s.part_options?.length > 0 && (
+                              <button type="button" onClick={() => setPartsSchool(s)} className="block text-[11px] text-blue-700 hover:underline mt-0.5">
+                                התאמת פגישות
+                              </button>
+                            )}
+                            {(s.required_count > 1 || s.plan) && <span className="text-slate-500"> ({s.booked_count}/{s.required_count})</span>}
+                            {s.plan && Object.entries(s.plan.parts).map(([part, p]) => (
+                              <span key={part} className="block text-[11px] text-slate-500">
+                                {PLAN_PART_LABELS[part]}: {p.missing ? <span className="text-red-600">חסר מספר</span> : <>
+                                  {p.required} בסבב
+                                  {p.carried > 0 && (p.offer
+                                    ? <span className="text-amber-700"> · כולל {p.carried} שלא התקיימו</span>
+                                    : <span className="text-slate-500"> · {p.carried} חסרות מלפני הסבב, לא נכללו</span>)}
+                                </>}
+                                {p.changed && (
+                                  <button type="button" disabled={busy} onClick={() => refreshPlan([s.school_id])}
+                                    className="mr-1 text-blue-700 hover:underline disabled:opacity-50">הכרטיס השתנה — עדכן</button>
+                                )}
+                              </span>
+                            ))}
+                          </td>
+                          <td className="px-3 py-2 text-xs">
+                            {s.meetings.length ? s.meetings.map(m => (
+                              <span key={m.id} className="block whitespace-nowrap">
+                                <bdi>{formatDateDMY(m.date)}</bdi> · {MEETING_SERVICE_TYPE_LABELS[m.service_type] || ""}{m.status === "completed" ? " ✓" : ""}
+                                <span className="text-slate-400"> ({m.via_link ? "לינק" : "צוות"})</span>
+                              </span>
+                            )) : "—"}
+                            {(s.uncounted_meetings || []).map(m => (
+                              <span key={m.id} className="block text-slate-500">
+                                <bdi>{formatDateDMY(m.date)}</bdi>: {m.decided ? "החלטתם לא לספור" : "פגישה קצרה, לא נספרה"}{m.actual > 0 ? ` (${m.actual} דק׳)` : m.planned ? ` (${m.planned} דק׳)` : ""}{" "}
+                                <button type="button" disabled={busy} onClick={() => decideMeeting(m.id, true)} className="text-blue-700 hover:underline disabled:opacity-50">לספור בכל זאת</button>
+                              </span>
+                            ))}
+                          </td>
+                          <td className="px-3 py-2 text-xs">{s.advisor_ids.map(id => names[id]).filter(Boolean).join(", ") || <span className="text-red-600">אין</span>}</td>
+                          <td className="px-3 py-2 text-xs">
+                            {s.request ? (
+                              <>
+                                <button type="button" className="text-blue-700 hover:underline" onClick={() => openTask(s.request.task_id)}>{taskNames[s.request.task_id] || "משימה"}</button>
+                                {s.request.sent_at && <span className="block text-slate-500">נשלחה לפני {daysSince(s.request.sent_at)} ימים</span>}
+                              </>
+                            ) : "—"}
+                          </td>
+                        </tr>
+                      ))}
+                      {shown.length === 0 && (
+                        <tr><td colSpan={7} className="px-3 py-6 text-center text-slate-400">אין בתי ספר להצגה</td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                {excludedNames > 0 && (
+                  <p className="text-xs text-slate-500">
+                    {excludedNames} בתי ספר הוחרגו מהסבב.{" "}
+                    <button type="button" className="text-blue-600 hover:underline" disabled={busy} onClick={() => patchRound({ excluded_school_ids: [] })}>החזר את כולם לסבב</button>
+                  </p>
                 )}
-                </Fragment>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {(rnd.physical_school_ids || []).length > 0 && (
-        <RoundFieldDays roundId={roundId} exemptIds={rnd.field_exempt_advisor_ids || []} onExemptChange={load} refreshKey={rnd.updated_at}
-          onData={setFieldDays} onError={() => setFieldDays(prev => prev || { failed: true })} />
-      )}
-
-      {rnd.plan_mode === "plan" && (
-        <RoundCapacitySection roundId={roundId} onShort={setCapacityShort}
-          onChanged={r => { setNotice(`השינויים בוצעו בסבב.${r.links_updated ? ` ${r.links_updated} בקשות שכבר נשלחו עודכנו.` : ""}${r.dropped ? ` מ־${r.dropped} בתי ספר הוסר הקישור — שלחו להם תזכורת.` : ""}`); load(); onChanged?.(); }} />
-      )}
-
-      <section aria-labelledby="round-schools-title" className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <h3 id="round-schools-title" className="font-bold text-slate-800 text-sm">בתי הספר ({shown.length})</h3>
-          <div className="flex flex-wrap gap-2 items-center">
-            <label htmlFor="round-search" className="sr-only">חיפוש בית ספר</label>
-            <input id="round-search" value={query} onChange={e => setQuery(e.target.value)} placeholder="חיפוש..." className="text-sm border border-slate-300 rounded-lg px-3 py-1.5" />
-            <label htmlFor="round-status-filter" className="sr-only">סינון לפי מצב</label>
-            <select id="round-status-filter" value={statusFilter} onChange={e => setStatusFilter(e.target.value)} className="text-sm border border-slate-300 rounded-lg px-2 py-1.5">
-              <option value="">כל המצבים</option>
-              {ROUND_STATUS_ORDER.map(st => <option key={st} value={st}>{ROUND_STATUS_META[st].label}</option>)}
-              <option value="stale">ממתינים {STALE_REQUEST_DAYS}+ ימים</option>
-              <option value="no_request">חסרה פגישה ולא נשלחה בקשה</option>
-            </select>
-            {(rnd.physical_school_ids || []).length > 0 && (
-              <>
-                <label htmlFor="round-physical-filter" className="sr-only">סינון לפי מיקום</label>
-                <select id="round-physical-filter" value={physicalFilter} onChange={e => setPhysicalFilter(e.target.value)} className="text-sm border border-slate-300 rounded-lg px-2 py-1.5">
-                  <option value="">פיזי ומרחוק</option>
-                  <option value="physical">פיזי בלבד</option>
-                  <option value="remote">מרחוק בלבד</option>
-                </select>
-              </>
-            )}
-          </div>
-        </div>
-        {selected.size > 0 && (
-          <div className="flex flex-col gap-1 bg-blue-50 rounded-lg px-3 py-2 text-sm">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span>{selected.size} נבחרו</span>
-              <button type="button" disabled={busy || selectedReady.loading || !!selectedReady.missing}
-                aria-describedby={selectedReady.missing ? "round-selected-missing" : selectedMixed ? "round-selected-mixed" : undefined}
-                onClick={() => startTask(selectedRows, { physical: selectedAllPhysical })} className={ACTION_BTN}>
-                {selectedReady.loading ? "בודק ימי שטח…" : "צור משימה לנבחרים"}
-              </button>
-              <button type="button" disabled={busy} onClick={excludeSelected} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300 disabled:opacity-50 disabled:cursor-not-allowed">החרג מהסבב</button>
-              <button type="button" onClick={() => setSelected(new Set())} className="text-xs text-slate-500 hover:underline">ניקוי בחירה</button>
+              </section>
             </div>
-            {selectedReady.missing && (
-              <FieldDaysMissingNote id="round-selected-missing" names={selectedReady.missing} onGo={() => goToFieldDays(selectedReady.missingIds)} />
-            )}
-            {selectedMixed && (
-              <p id="round-selected-mixed" className="text-xs text-slate-600">
-                בבחירה יש בתי ספר שחסרה להם פגישה פיזית ובתי ספר שחסרה להם רק פגישה מרחוק — המשימה תהיה מרחוק, ובתי הספר שצריכים פגישה פיזית יסומנו בחלון המשימה וידולגו כברירת מחדל.
-                ליצירת משימה פיזית בחרו רק בתי ספר פיזיים (סינון "פיזי בלבד").
-              </p>
-            )}
-          </div>
-        )}
-        <div className="border border-slate-200 rounded-xl overflow-x-auto max-h-[60vh] overflow-y-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-slate-50 text-slate-600 sticky top-0">
-              <tr>
-                <th scope="col" className="px-3 py-2 w-8">
-                  <input type="checkbox" aria-label="בחירת כל המוצגים" checked={allShownSelected} className="accent-blue-600"
-                    onChange={() => setSelected(prev => {
-                      const next = new Set(prev);
-                      for (const s of shown) allShownSelected ? next.delete(s.school_id) : next.add(s.school_id);
-                      return next;
-                    })} />
-                </th>
-                <th scope="col" className="text-right px-3 py-2">בית ספר</th>
-                <th scope="col" className="text-right px-3 py-2">מצב</th>
-                <th scope="col" className="text-right px-3 py-2">פגישה נדרשת</th>
-                <th scope="col" className="text-right px-3 py-2">פגישות</th>
-                <th scope="col" className="text-right px-3 py-2">יועץ</th>
-                <th scope="col" className="text-right px-3 py-2">בקשה</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {shown.map(s => (
-                <tr key={s.school_id} className={selected.has(s.school_id) ? "bg-blue-50/40" : ""}>
-                  <td className="px-3 py-2">
-                    <input type="checkbox" aria-label={`בחירת ${s.school_name}`} checked={selected.has(s.school_id)} className="accent-blue-600"
-                      onChange={() => setSelected(prev => { const n = new Set(prev); n.has(s.school_id) ? n.delete(s.school_id) : n.add(s.school_id); return n; })} />
-                  </td>
-                  <td className="px-3 py-2">
-                    <a href={`/school/${s.school_id}`} target="_blank" rel="noreferrer" className="text-slate-800 hover:underline">{s.school_name}</a>
-                    {s.physical && <span className="mr-1.5 text-[10px] bg-violet-50 text-violet-700 rounded-full px-1.5 py-0.5">פיזי</span>}
-                    <span className="block text-[11px] text-slate-400">{[s.authority, s.city].filter(Boolean).join(" · ")}</span>
-                    {Object.entries((rnd.part_additions || {})[s.school_id] || {}).map(([part, e]) => (
-                      <span key={`add-${part}`} className="block text-[11px] text-blue-800 mt-0.5">
-                        {PLAN_PART_LABELS[part] || part}: נוסף לסבב (לא בכרטיס) — {(e.advisor_ids || []).map(id => names[id] || "יועץ").join(", ")}
-                      </span>
-                    ))}
-                    {Object.entries((rnd.school_plan || {})[s.school_id] || {}).filter(([, e]) => e && (e.advisor_swap || e.lengths)).map(([part, e]) => (
-                      <span key={part} className="block text-[11px] text-blue-800 mt-0.5">
-                        {PLAN_PART_LABELS[part] || part}:
-                        {e.advisor_swap && ` יועץ לסבב — ${Object.values(e.advisor_swap).map(id => names[id] || "יועץ אחר").join(", ")}`}
-                        {e.lengths && ` · אורך לסבב — ${Object.entries(e.lengths).map(([m, n]) => `${MONTH_NAMES[m] || m} ${n} דק'`).join(", ")}`}
-                        {" "}
-                        <button type="button" disabled={busy} onClick={() => resetRoundPart(s, part, e)} className="underline text-blue-700 disabled:opacity-50">לחזור לכרטיס</button>
-                      </span>
-                    ))}
-                  </td>
-                  <td className="px-3 py-2">
-                    <span className={`text-xs rounded-full px-2 py-0.5 ${ROUND_STATUS_META[s.status].chip}`}>{ROUND_STATUS_META[s.status].label}</span>
-                    {s.problem && <span className="block text-[11px] text-red-600 mt-0.5">{ROUND_PROBLEM_LABELS[s.problem] || s.problem}</span>}
-                  </td>
-                  <td className="px-3 py-2 text-xs">
-                    {s.required_types.map(t => MEETING_SERVICE_TYPE_LABELS[t]).join(" · ") || "—"}
-                    {s.excluded_parts?.length > 0 && (
-                      <span className="block text-[11px] text-slate-500">
-                        <span className="bg-slate-100 text-slate-700 rounded-full px-1.5 py-0.5 ml-1">התאמה אישית</span>
-                        לא נדרשת: {s.excluded_parts.map(p => PLAN_PART_LABELS[p] || p).join(", ")}
-                      </span>
-                    )}
-                    {s.part_options?.length > 0 && (
-                      <button type="button" onClick={() => setPartsSchool(s)} className="block text-[11px] text-blue-700 hover:underline mt-0.5">
-                        התאמת פגישות
-                      </button>
-                    )}
-                    {(s.required_count > 1 || s.plan) && <span className="text-slate-500"> ({s.booked_count}/{s.required_count})</span>}
-                    {s.plan && Object.entries(s.plan.parts).map(([part, p]) => (
-                      <span key={part} className="block text-[11px] text-slate-500">
-                        {PLAN_PART_LABELS[part]}: {p.missing ? <span className="text-red-600">חסר מספר</span> : <>
-                          {p.required} בסבב
-                          {p.carried > 0 && (p.offer
-                            ? <span className="text-amber-700"> · כולל {p.carried} שלא התקיימו</span>
-                            : <span className="text-slate-500"> · {p.carried} חסרות מלפני הסבב, לא נכללו</span>)}
-                        </>}
-                        {p.changed && (
-                          <button type="button" disabled={busy} onClick={() => refreshPlan([s.school_id])}
-                            className="mr-1 text-blue-700 hover:underline disabled:opacity-50">הכרטיס השתנה — עדכן</button>
-                        )}
-                      </span>
-                    ))}
-                  </td>
-                  <td className="px-3 py-2 text-xs">
-                    {s.meetings.length ? s.meetings.map(m => (
-                      <span key={m.id} className="block whitespace-nowrap">
-                        <bdi>{formatDateDMY(m.date)}</bdi> · {MEETING_SERVICE_TYPE_LABELS[m.service_type] || ""}{m.status === "completed" ? " ✓" : ""}
-                        <span className="text-slate-400"> ({m.via_link ? "לינק" : "צוות"})</span>
-                      </span>
-                    )) : "—"}
-                    {(s.uncounted_meetings || []).map(m => (
-                      <span key={m.id} className="block text-slate-500">
-                        <bdi>{formatDateDMY(m.date)}</bdi>: {m.decided ? "החלטתם לא לספור" : "פגישה קצרה, לא נספרה"}{m.actual > 0 ? ` (${m.actual} דק׳)` : m.planned ? ` (${m.planned} דק׳)` : ""}{" "}
-                        <button type="button" disabled={busy} onClick={() => decideMeeting(m.id, true)} className="text-blue-700 hover:underline disabled:opacity-50">לספור בכל זאת</button>
-                      </span>
-                    ))}
-                  </td>
-                  <td className="px-3 py-2 text-xs">{s.advisor_ids.map(id => names[id]).filter(Boolean).join(", ") || <span className="text-red-600">אין</span>}</td>
-                  <td className="px-3 py-2 text-xs">
-                    {s.request ? (
-                      <>
-                        <button type="button" className="text-blue-700 hover:underline" onClick={() => openTask(s.request.task_id)}>{taskNames[s.request.task_id] || "משימה"}</button>
-                        {s.request.sent_at && <span className="block text-slate-500">נשלחה לפני {daysSince(s.request.sent_at)} ימים</span>}
-                      </>
-                    ) : "—"}
-                  </td>
-                </tr>
-              ))}
-              {shown.length === 0 && (
-                <tr><td colSpan={7} className="px-3 py-6 text-center text-slate-400">אין בתי ספר להצגה</td></tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-        {excludedNames > 0 && (
-          <p className="text-xs text-slate-500">
-            {excludedNames} בתי ספר הוחרגו מהסבב.{" "}
-            <button type="button" className="text-blue-600 hover:underline" disabled={busy} onClick={() => patchRound({ excluded_school_ids: [] })}>החזר את כולם לסבב</button>
-          </p>
-        )}
-      </section>
-
-      <section aria-labelledby="round-tasks-title">
-        <h3 id="round-tasks-title" className="font-bold text-slate-800 text-sm mb-2">המשימות בסבב ({data.tasks.length})</h3>
-        {tasksWithOtherExclusions.length > 0 && (
-          <div className="mb-2 flex items-center justify-between gap-3 flex-wrap rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-sm text-violet-800">
-            <span>
-              {tasksWithOtherExclusions.length === 1 ? "משימה אחת בסבב לא יודעת" : `${tasksWithOtherExclusions.length} משימות בסבב לא יודעות`} על חלק מהיועצים שהסבב מגדיר כ"קובעים לעצמם",
-              ולכן עלולות לבקש מבתי ספר פגישות שהיועץ אמור לקבוע בעצמו.
-            </span>
-            <button type="button" disabled={busy} onClick={() => setSyncExclusionsOpen(true)} className="text-sm px-3 py-1.5 rounded-lg bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-50">עדכן לפי הסבב</button>
-          </div>
-        )}
-        {data.tasks.length === 0 ? (
-          <p className="text-sm text-slate-500">עוד לא נוצרו משימות. התחילו ב"+ משימה חדשה בסבב".</p>
-        ) : (
-          <ul className="flex flex-col gap-1.5">
-            {data.tasks.map(t => (
-              <li key={t.id}>
-                <button type="button" onClick={() => openTask(t.id)} className="w-full text-right flex items-center justify-between gap-3 border border-slate-200 rounded-lg px-3 py-2 hover:bg-slate-50 text-sm">
-                  <span>
-                    {t.name}
-                    {t.missing_round_exclusions && <span className="mr-2 text-[11px] font-medium bg-violet-100 text-violet-700 rounded-full px-2 py-0.5">חסרים "קובעים לעצמם" של הסבב</span>}
-                  </span>
-                  <span className="text-xs text-slate-500">
-                    {t.cached_total_schools ?? "—"} בתי ספר · {t.cached_actions_completed ?? 0}/{t.cached_actions_needed ?? 0} פגישות · {formatDateDMY((t.created_at || "").slice(0, 10))}
-                  </span>
-                </button>
-              </li>
+          ),
+        },
+        {
+          key: "meetings", title: "פגישות",
+          tiles: (<>
+            <QuadrantTile label="פגישות נקבעו" value={`${totals.booked}/${totals.required}`} sub={`${pct}%`} tone="text-emerald-700" />
+            <QuadrantTile label="התקיימו" value={totals.done_meetings} />
+            {byKind.filter(k => k.kind !== "missing").map(k => (
+              <QuadrantTile key={k.kind} label={meetingKindLabel(k.kind, rnd.requirement)} value={`${k.booked}/${k.required}`} sub={`${k.schools} בתי ספר`} />
             ))}
-          </ul>
-        )}
-      </section>
+          </>),
+          body: (
+            <div className="flex flex-col gap-3">
+              {byKind.length === 0 ? <p className="text-sm text-slate-500">אין פגישות נדרשות בסבב.</p> : (
+                <div className="border border-slate-400 rounded-xl bg-white shadow-sm overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <caption className="sr-only">פגישות לפי סוג</caption>
+                    <thead className="bg-slate-100 text-slate-700 [&_th]:border-b [&_th]:border-slate-400">
+                      <tr>
+                        <th scope="col" className="text-right px-3 py-2">סוג פגישה</th>
+                        <th scope="col" className="text-right px-3 py-2">בתי ספר</th>
+                        <th scope="col" className="text-right px-3 py-2">נדרשו</th>
+                        <th scope="col" className="text-right px-3 py-2">נקבעו</th>
+                        <th scope="col" className="text-right px-3 py-2">חסרות</th>
+                        <th scope="col" className="text-right px-3 py-2 w-32">התקדמות</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {byKind.map(k => (
+                        <tr key={k.kind} className={k.kind === "missing" ? "bg-red-50/50" : ""}>
+                          <td className="px-3 py-2">{meetingKindLabel(k.kind, rnd.requirement)}</td>
+                          <td className="px-3 py-2">{k.schools}</td>
+                          <td className="px-3 py-2">{k.kind === "missing" ? "—" : k.required}</td>
+                          <td className="px-3 py-2">{k.kind === "missing" ? "—" : k.booked}</td>
+                          <td className="px-3 py-2 font-semibold">{k.kind === "missing" ? "—" : Math.max(k.required - k.booked, 0)}</td>
+                          <td className="px-3 py-2">
+                            {k.kind !== "missing" && (
+                              <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                                <div className="h-full bg-emerald-500" style={{ width: `${k.required ? (k.booked / k.required) * 100 : 0}%` }} />
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          ),
+        },
+        {
+          key: "advisors", title: "יועצים",
+          tiles: (<>
+            <QuadrantTile label="יועצים בסבב" value={advisorCount} />
+            <QuadrantTile label="קובעים לעצמם" value={selfScheduling.length} tone="text-violet-700"
+              title={selfScheduling.map(([id, t]) => `${names[id] || "יועץ"} — ${exclusionTypesLabel(t)}`).join("\n") || undefined} />
+            {capacityShort && <QuadrantTile label="שעות ליועצים" value="חסר זמן" tone="text-red-600" />}
+          </>),
+          body: (
+            <div className="flex flex-col gap-5">
+              {selfScheduling.length > 0 && (
+                <p className="text-xs text-violet-700">
+                  קובעים לעצמם (לא נשלחת בקשה):{" "}
+                  {selfScheduling.map(([id, t]) => `${names[id] || "יועץ"} — ${exclusionTypesLabel(t)}`).join(" · ")}
+                </p>
+              )}
+              <section aria-labelledby="round-advisors-title">
+                <h4 id="round-advisors-title" className="font-bold text-slate-800 text-sm mb-2">לפי יועץ</h4>
+                <div className="border border-slate-400 rounded-xl bg-white shadow-sm overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead className="bg-slate-100 text-slate-700 [&_th]:border-b [&_th]:border-slate-400">
+                      <tr>
+                        <th scope="col" className="text-right px-3 py-2">יועץ</th>
+                        <th scope="col" className="text-right px-3 py-2">בתי ספר</th>
+                        <th scope="col" className="text-right px-3 py-2">נקבעו / נדרשו</th>
+                        <th scope="col" className="text-right px-3 py-2">נותרו</th>
+                        <th scope="col" className="text-right px-3 py-2">טרם טופלו</th>
+                        <th scope="col" className="text-right px-3 py-2 w-40">התקדמות</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {byAdvisor.map(a => (
+                        <Fragment key={a.id}>
+                        <tr>
+                          <td className="px-3 py-2">{a.id === "__none__" ? (
+                            <button type="button" onClick={() => setShowNoAdvisor(v => !v)} aria-expanded={showNoAdvisor}
+                              aria-controls="round-no-advisor-details" className="text-red-600 underline decoration-dotted text-right">
+                              ללא יועץ בכרטיס <span aria-hidden="true">{showNoAdvisor ? "▲" : "▼"}</span>
+                            </button>
+                          ) : names[a.id] || "—"}</td>
+                          <td className="px-3 py-2">{a.schools}</td>
+                          <td className="px-3 py-2">{a.booked}/{a.required}</td>
+                          <td className="px-3 py-2 font-semibold">{a.required - a.booked}</td>
+                          <td className="px-3 py-2">{a.untouched}</td>
+                          <td className="px-3 py-2">
+                            <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                              <div className="h-full bg-emerald-500" style={{ width: `${a.required ? (a.booked / a.required) * 100 : 0}%` }} />
+                            </div>
+                          </td>
+                        </tr>
+                        {a.id === "__none__" && showNoAdvisor && (
+                          <tr id="round-no-advisor-details">
+                            <td colSpan={6} className="px-3 py-3 bg-red-50/50">
+                              <ul className="flex flex-col gap-2 text-xs text-slate-700">
+                                {a.items.map(({ school: s, types }) => (
+                                  <li key={s.school_id}>
+                                    <a href={`/school/${s.school_id}`} target="_blank" rel="noreferrer" className="font-semibold text-slate-800 hover:underline">{s.school_name}</a>
+                                    {" — "}
+                                    {types.length
+                                      ? <>בכרטיס בית הספר אין {[...new Set(types.flatMap(t => NO_ADVISOR_LISTS[t] || []))].map(l => `יועץ מלווה [${l}]`).join(" ו")} לשנה זו.
+                                          {" "}מה עושים: פותחים את כרטיס בית הספר ← "פרטי בית הספר" ← "ליווי", ומוסיפים יועץ.</>
+                                      : <>בכרטיס בית הספר אין סוג שירות לשנה זו, ולכן לא ידוע איזו פגישה הוא צריך ועם מי. מה עושים: פותחים את כרטיס בית הספר ← "פרטי בית הספר" ← "ליווי", ובוחרים סוג שירות ויועץ מלווה.</>}
+                                    {s.request && (
+                                      <span className="block text-slate-500 mt-0.5">
+                                        לבית הספר כבר נשלחה בקשה לפגישה — מי שיופיע בה הוא היועץ שהיה בכרטיס בזמן השליחה. אם היועץ הוחלף, יש לבדוק מול בית הספר.
+                                      </span>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            </td>
+                          </tr>
+                        )}
+                        </Fragment>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+              {(rnd.physical_school_ids || []).length > 0 && (
+                <RoundFieldDays roundId={roundId} exemptIds={rnd.field_exempt_advisor_ids || []} onExemptChange={load} refreshKey={rnd.updated_at}
+                  onData={setFieldDays} onError={() => setFieldDays(prev => prev || { failed: true })} />
+              )}
+
+              {rnd.plan_mode === "plan" && (
+                <RoundCapacitySection roundId={roundId} onShort={setCapacityShort}
+                  onChanged={r => { setNotice(`השינויים בוצעו בסבב.${r.links_updated ? ` ${r.links_updated} בקשות שכבר נשלחו עודכנו.` : ""}${r.dropped ? ` מ־${r.dropped} בתי ספר הוסר הקישור — שלחו להם תזכורת.` : ""}`); load(); onChanged?.(); }} />
+              )}
+            </div>
+          ),
+        },
+        {
+          key: "tasks", title: "משימות",
+          tiles: (<>
+            <QuadrantTile label="משימות בסבב" value={data.tasks.length} />
+            <QuadrantTile label="חסרה פגישה ולא נשלחה בקשה" value={noRequest.length ? noRequest.length : "✓"}
+              sub={noRequest.length ? "בתי ספר" : "נשלחו בקשות לכל הפגישות"} tone={noRequest.length ? "text-red-600" : "text-emerald-700"} />
+            <QuadrantTile label={`ממתינים ${STALE_REQUEST_DAYS}+ ימים`} value={stale.length} tone={stale.length ? "text-amber-700" : "text-slate-800"} />
+          </>),
+          body: (
+            <div className="flex flex-col gap-4">
+              <section aria-labelledby="round-task-card-title" className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col gap-2 text-sm">
+                <h4 id="round-task-card-title" className="font-bold text-slate-800">משימת הסבב</h4>
+                {toRequest.length === 0 ? (
+                  noRequest.length === 0
+                    ? <p className="text-emerald-700">✓ נשלחו בקשות לכל הפגישות הנחוצות בסבב.</p>
+                    : <p className="text-slate-600">כל בתי הספר שעוד צריכים בקשה כבר במשימה, וממתינים לזמן ביומן של היועץ — ראו "מה עושים עכשיו".</p>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span>
+                        <b>{toRequest.length}</b> בתי ספר עדיין צריכים בקשה לקביעת פגישה.
+                        {" "}משימה אחת תשלח לכל אחד מהם מייל עם קישור אחד לכל הפגישות שחסרות לו, לפי הגדרות הסבב.
+                      </span>
+                      <button type="button" onClick={() => showInTable("no_request")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
+                    </div>
+                    <span className="flex gap-2 flex-wrap">
+                      {remoteNoRequest.length > 0 && (
+                        <button type="button" disabled={busy} onClick={() => startTask(remoteNoRequest, { requireAdditional: askAdditional, wholeRound: true })} className={ACTION_BTN}>
+                          {physicalNoRequest.length > 0 ? `צור משימה לסבב — מרחוק (${remoteNoRequest.length})` : `צור משימה לסבב (${remoteNoRequest.length})`}
+                        </button>
+                      )}
+                      {physicalNoRequest.length > 0 && (
+                        <button type="button" disabled={busy || physicalNoRequestReady.loading || !!physicalNoRequestReady.missing}
+                          aria-describedby={physicalNoRequestReady.missing ? "round-norequest-physical-missing" : undefined}
+                          onClick={() => startTask(physicalNoRequest, { physical: true, requireAdditional: askAdditional, wholeRound: true })} className={ACTION_BTN}>
+                          {physicalNoRequestReady.loading ? "בודק ימי שטח…" : `צור משימה לסבב — פיזית (${physicalNoRequest.length})`}
+                        </button>
+                      )}
+                    </span>
+                    {physicalNoRequest.length > 0 && (
+                      <p className="text-xs text-slate-500">
+                        בסבב הזה פיזי/מרחוק נקבע לבית ספר שלם ולא לכל פגישה, ולכן יש משימה פיזית ומשימה מרחוק.
+                      </p>
+                    )}
+                    {physicalNoRequestReady.missing && (
+                      <FieldDaysMissingNote id="round-norequest-physical-missing" names={physicalNoRequestReady.missing} onGo={() => goToFieldDays(physicalNoRequestReady.missingIds)} />
+                    )}
+                  </>
+                )}
+              </section>
+              {(stale.length > 0 || problems.length > 0 || capacityWaiting.length > 0) && (
+                <section aria-labelledby="round-actions-title" className="bg-amber-50/60 border border-amber-200 rounded-xl p-4 flex flex-col gap-2 text-sm">
+                  <h4 id="round-actions-title" className="font-bold text-slate-800">מה עושים עכשיו</h4>
+                  {stale.length > 0 && (
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span><b>{stale.length}</b> בתי ספר קיבלו בקשה לפני {STALE_REQUEST_DAYS} ימים ויותר ועדיין לא קבעו.</span>
+                      <span className="flex gap-2">
+                        <button type="button" onClick={() => showInTable("stale")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
+                        <button type="button" disabled={busy} onClick={() => sendReminders(stale)} className={ACTION_BTN}>שלח להם תזכורת</button>
+                      </span>
+                    </div>
+                  )}
+                  {capacityWaiting.length > 0 && (
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span>
+                        <b>{capacityWaiting.length}</b> בתי ספר עוד לא קיבלו בקשה, כי ליועץ שלהם חסר זמן ביומן. אחרי שמפנים זמן או מאשרים ב"שעות ליועצים", אפשר לשלוח.
+                      </span>
+                      <span className="flex gap-2">
+                        <button type="button" onClick={() => showInTable("problem")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
+                        <button type="button" disabled={busy} onClick={() => sendReminders(capacityWaiting)} className={ACTION_BTN}>שלח להם עכשיו</button>
+                      </span>
+                    </div>
+                  )}
+                  {problems.length > 0 && (
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span><b>{problems.length}</b> בתי ספר עם בעיה (חסר איש קשר, סוג שירות, או שליחה שנכשלה).</span>
+                      <button type="button" onClick={() => showInTable("problem")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
+                    </div>
+                  )}
+                </section>
+              )}
+              <section aria-labelledby="round-tasks-title">
+                <h4 id="round-tasks-title" className="font-bold text-slate-800 text-sm mb-2">המשימות בסבב ({data.tasks.length})</h4>
+                {tasksWithOtherExclusions.length > 0 && (
+                  <div className="mb-2 flex items-center justify-between gap-3 flex-wrap rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-sm text-violet-800">
+                    <span>
+                      {tasksWithOtherExclusions.length === 1 ? "משימה אחת בסבב לא יודעת" : `${tasksWithOtherExclusions.length} משימות בסבב לא יודעות`} על חלק מהיועצים שהסבב מגדיר כ"קובעים לעצמם",
+                      ולכן עלולות לבקש מבתי ספר פגישות שהיועץ אמור לקבוע בעצמו.
+                    </span>
+                    <button type="button" disabled={busy} onClick={() => setSyncExclusionsOpen(true)} className="text-sm px-3 py-1.5 rounded-lg bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-50">עדכן לפי הסבב</button>
+                  </div>
+                )}
+                {data.tasks.length === 0 ? (
+                  <p className="text-sm text-slate-500">עוד לא נוצרו משימות. התחילו ב"+ משימה חדשה בסבב".</p>
+                ) : (
+                  <ul className="flex flex-col gap-1.5">
+                    {data.tasks.map(t => (
+                      <li key={t.id}>
+                        <button type="button" onClick={() => openTask(t.id)} className="w-full text-right flex items-center justify-between gap-3 border border-slate-200 rounded-lg px-3 py-2 hover:bg-slate-50 text-sm">
+                          <span>
+                            {t.name}
+                            {t.missing_round_exclusions && <span className="mr-2 text-[11px] font-medium bg-violet-100 text-violet-700 rounded-full px-2 py-0.5">חסרים "קובעים לעצמם" של הסבב</span>}
+                          </span>
+                          <span className="text-xs text-slate-500">
+                            {t.cached_total_schools ?? "—"} בתי ספר · {t.cached_actions_completed ?? 0}/{t.cached_actions_needed ?? 0} פגישות · {formatDateDMY((t.created_at || "").slice(0, 10))}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            </div>
+          ),
+        },
+      ]} />
+
 
       {audienceDiff && (
         <ConfirmDialog title="עדכון רשימת בתי הספר" onClose={() => setAudienceDiff(null)} actions={
@@ -1164,7 +1199,8 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
           isMeetingTask
           initialAcademicYear={rnd.academic_year}
           roundContext={{ round: rnd, ...taskDraft, taskNames: data.tasks.map(t => (t.name || "").trim()) }}
-          onClose={() => setTaskDraft(null)}
+          // Also on close: "רשימת פגישות" may have raised numbers in the round itself.
+          onClose={() => { setTaskDraft(null); load(); }}
           onCreated={() => { setTaskDraft(null); load(); onChanged?.(); }}
         />
       )}

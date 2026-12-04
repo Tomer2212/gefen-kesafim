@@ -2,7 +2,7 @@ import { marksPerMeeting } from "../rounds/roundsShared";
 import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
-import ConditionGroupsEditor, { newConditionGroup, isMeetingRequirementComplete, needsStageScope, BY_SERVICE, GEFEN_CURRENT_SPLIT_OPTIONS } from "./ConditionGroupsEditor";
+import ConditionGroupsEditor, { newConditionGroup, isMeetingRequirementComplete, needsStageScope, BY_SERVICE, GEFEN_CURRENT_SPLIT_OPTIONS, MeetingBookingQuestions } from "./ConditionGroupsEditor";
 import StageScopeCustomizeModal from "./StageScopeCustomizeModal";
 import StageScopeSummaryModal from "./StageScopeSummaryModal";
 import ScheduleCriteriaModal from "./ScheduleCriteriaModal";
@@ -14,6 +14,7 @@ import SavedAudiencesModal from "./SavedAudiencesModal";
 import AdvisorExclusionsEditor from "./AdvisorExclusionsEditor";
 import { useRoundSave } from "../rounds/RoundConflictsModal";
 import PartExclusionsModal, { partExclusionsSavedNotice } from "../rounds/PartExclusionsModal";
+import RoundRequestsTable from "../rounds/RoundRequestsTable";
 import { SchoolMultiPickerModal } from "../meetings/SchoolPickerCell";
 import { AcademicYearSelector } from "../AcademicYearSelector";
 import { DEFAULT_ACADEMIC_YEAR } from "../../constants/academicYears";
@@ -74,6 +75,14 @@ const MEETING_TASK_BUILT_IN_TEMPLATE = {
 // Per-phase title shown in the wizard header (replaces the old constant "יצירת משימה"/"יצירת
 // משימת קביעת פגישות" — a title describing what THIS screen actually does is more useful once
 // there are several distinctly-purposed steps).
+// "צור משימה לסבב" asks about every school of the round at once — its own wording of the questions.
+const ROUND_TASK_QUESTION_LABELS = {
+  participants: "מי המשתתפים בפגישות מצד בתי הספר?",
+  timeRange: "האם לאפשר לבתי הספר לחפש טווח שעות אחר לשעת הפגישה במקום השעה הפנויה המוקדמת ביותר?",
+  minWindow: "מהו מרווח הזמן המינימלי שצריך להשאיר בין פגישות שלא צמודות אחת לשניה?",
+  minWindowNote: "בחרו ב\"אוטומטי\" כדי שהמערכת תחליט לבד, בכל יום ולכל יועץ, כמה זמן לשמור — לפי הפגישה הארוכה ביותר שעוד מחכה להיקבע אצלו. כך לא נשארים ביומן חורים קטנים שאי אפשר לנצל.",
+};
+
 const PHASE_TITLES = {
   audience: "סינון בתי ספר",
   meeting_audience: "סינון בתי ספר",
@@ -241,7 +250,9 @@ function roundMeetingGroup(roundContext) {
       meeting_type: physical ? "physical" : "remote",
       // Physical meetings of a round are offered on each advisor's field days (RoundFieldDays).
       use_field_days: !!physical,
-      require_additional_meeting: requireAdditional ? true : null,
+      // "צור משימה לסבב": nothing more to ask — a round "לפי תוכנית" counts its own meetings
+      // (the server turns this off for it anyway); a fixed-count round passes requireAdditional.
+      require_additional_meeting: requireAdditional ? true : (roundContext.wholeRound ? false : null),
       // The round's own dates, so a meeting held earlier in the round still counts for the task;
       // the booking page never offers a day that's already gone.
       date_segments: [{ ...base.date_segments[0], date_from: round.start_date, date_to: round.end_date }],
@@ -266,8 +277,14 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
   const [serverTakenNames, setServerTakenNames] = useState([]);
   const [name, setName] = useState(() => {
     if (!roundContext) return "";
-    const suggested = `${roundContext.round.name}${roundContext.physical ? " — פיזי" : ""}`;
-    return roundContext.taskNames?.includes(suggested.trim()) ? "" : suggested;
+    // A later task of the round (cancelled meetings, schools added since) gets "(2)", "(3)"…
+    const base = `${roundContext.round.name}${roundContext.physical ? " — פיזי" : ""}`;
+    const taken = new Set(roundContext.taskNames || []);
+    for (let n = 1; n <= 20; n += 1) {
+      const suggested = n === 1 ? base : `${base} (${n})`;
+      if (!taken.has(suggested.trim())) return suggested;
+    }
+    return "";
   });
   const nameSet = name.trim().length > 0;
   const nameTaken = !!roundContext && (!!roundContext.taskNames?.includes(name.trim()) || serverTakenNames.includes(name.trim()));
@@ -401,6 +418,11 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
   // request get one — those already booked are left out, and so are those holding a live request
   // from another task of the round unless "שלח גם להם" (the server enforces the same rule).
   const [roundState, setRoundState] = useState(null); // {bySchool: {id: row}, taskNames} | {failed: true}
+  // "צור משימה לסבב" (roundContext.wholeRound): the meetings and schools come from the round — the
+  // first step only lists what each school will be asked and the questions the round didn't
+  // answer. "עריכה מלאה" goes back to the regular step (same state).
+  const [fullEdit, setFullEdit] = useState(false);
+  const wholeRound = !!roundContext?.wholeRound && !fullEdit;
   const [includeOpenRequests, setIncludeOpenRequests] = useState(!!roundContext?.includeOpenRequests);
   // "יועצים שקובעים לעצמם" — a round's task starts with the round's list, any other with the
   // org's default (undefined until AdvisorExclusionsEditor loads it).
@@ -882,7 +904,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
         is_meeting_task: isMeetingTask,
         excluded_school_ids: [...new Set([...(excludedIds || excludedSchoolIds || []), ...roundSkipIds, ...removedIds])],
         removed_school_ids: [...new Set([...(excludedIds || excludedSchoolIds || []), ...removedIds])],
-        meeting_overrides: overrides || meetingOverrides,
+        meeting_overrides: withRequestCaps(overrides || meetingOverrides),
         round_id: roundContext?.round.id || null,
         include_open_requests: !!(roundContext && includeOpenRequests),
         advisor_exclusions: isMeetingTask ? (advisorExclusions || {}) : null,
@@ -1027,6 +1049,104 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
   }
 
   // advisorExclusions is undefined only until the org's default list arrives (or fails → {}).
+  // "צור משימה לסבב": exactly what each school will be asked (POST /tasks/round-requests-preview —
+  // the send path itself, as a dry run). Re-read only when something that decides the requests
+  // changes (not the booking questions, not "הסר מהמשימה").
+  const [requestsPreview, setRequestsPreview] = useState(null); // {key, bySchool} | {key, failed: true}
+  const previewIdsKey = wholeRound && roundSplit
+    ? [...roundSplit.send, ...roundSplit.open, ...roundSplit.mismatch].map(x => x.school_id).sort().join(",") : "";
+  const requestsCondKey = JSON.stringify(meetingRequirementGroups.map(g => g.conditions.map(c => ({
+    ...c, allow_time_range_search: null, min_free_window_minutes: null, start_grid_minutes: null,
+  }))));
+  // A meeting with no participants is never built (_build_meeting_ranges): until the question is
+  // answered, the dry run assumes every role — the meetings asked are the same, only who attends.
+  function previewCriteria() {
+    const tree = buildSuccessCriteria();
+    return {
+      ...tree,
+      groups: tree.groups.map(g => ({
+        ...g,
+        conditions: g.conditions.map(c => (c.participant_roles?.length ? c : {
+          ...c, participant_roles: ["principal", "secretary", "finance_contact", "meeting_coordinator"],
+        })),
+      })),
+    };
+  }
+  // "רשימת פגישות" edits: fewer meetings = this task only ({sid: {"MM|type": n}} →
+  // meeting_overrides[sid].request_caps, tasks_router._apply_request_caps); more = the round itself
+  // (raiseRoundMeetings, after the table's confirmation), then the list is read again.
+  const [requestCaps, setRequestCaps] = useState({});
+  const [roundPlan, setRoundPlan] = useState(() => roundContext?.round.school_plan || {});
+  const [roundVersion, setRoundVersion] = useState(0);
+  function setRequestCap(sid, key, n) {
+    setRequestCaps(prev => {
+      const school = key === null ? {} : { ...(prev[sid] || {}) };
+      if (key !== null) {
+        if (n === null) delete school[key]; else school[key] = n;
+      }
+      const next = { ...prev };
+      if (Object.keys(school).length) next[sid] = school; else delete next[sid];
+      return next;
+    });
+  }
+  function withRequestCaps(base) {
+    if (!wholeRound) return base;
+    const ids = Object.keys(requestCaps).filter(sid => roundSendIds.includes(sid));
+    if (!ids.length) return base;
+    const out = { ...(base || {}) };
+    for (const sid of ids) out[sid] = { ...(out[sid] || {}), request_caps: requestCaps[sid] };
+    return out;
+  }
+  // One school's month of a part (or both parts of a combined גפן+שוטף meeting) raised by the
+  // difference, through the round's own save (its conflict check included). Resolves true when saved.
+  function raiseRoundMeetings({ schoolId, month, parts, from, to }) {
+    const entry = roundPlan[schoolId] || {};
+    const body = {};
+    for (const part of parts) {
+      const months = { ...(entry[part]?.months || {}) };
+      months[month] = (Number(months[month]) || 0) + (to - from);
+      body[part] = { months };
+    }
+    return new Promise(resolve => {
+      roundSave(
+        resolutions => axios.patch(`/rounds/${roundContext.round.id}`, { school_plan: { [schoolId]: body }, conflict_resolutions: resolutions }),
+        res => {
+          if (res?.data?.school_plan) setRoundPlan(res.data.school_plan);
+          setRoundVersion(v => v + 1);
+          loadRoundState();
+          resolve(true);
+        },
+        () => resolve(false),
+        () => resolve("cancelled"), // the manager went back from the conflicts window — nothing failed
+      );
+    });
+  }
+  const requestsKey = `${previewIdsKey}|${advisorExclusions === undefined ? "" : exclusionsKey(advisorExclusions)}|${requestsCondKey}|${JSON.stringify(meetingOverrides)}|${roundVersion}`;
+  useEffect(() => {
+    if (!wholeRound || phase !== "meeting_audience" || !previewIdsKey || advisorExclusions === undefined) return;
+    if (requestsPreview?.key === requestsKey) return;
+    let alive = true;
+    const t = setTimeout(() => {
+      axios.post("/tasks/round-requests-preview", {
+        round_id: roundContext.round.id, academic_year: academicYear, success_criteria: previewCriteria(),
+        school_ids: previewIdsKey.split(","), advisor_exclusions: advisorExclusions || {}, meeting_overrides: meetingOverrides,
+      })
+        .then(r => { if (alive) setRequestsPreview({ key: requestsKey, bySchool: Object.fromEntries((r.data.schools || []).map(x => [x.school_id, x])) }); })
+        .catch(() => { if (alive) setRequestsPreview(prev => ({ key: requestsKey, failed: true, bySchool: prev?.bySchool })); });
+    }, 300);
+    return () => { alive = false; clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wholeRound, phase, requestsKey]);
+  // The round decides everything but the booking questions; when it lacks an answer the card
+  // needs (e.g. a division choice), "עריכה מלאה" is where it's given.
+  // The participants decide whether a division is needed (needsStageScope), so the real ones are
+  // kept; before any is picked, a role that needs one is assumed — never a gap missed.
+  const wholeRoundGaps = wholeRound && meetingRequirementGroups.some(g => g.conditions.some(c =>
+    !isMeetingRequirementComplete({
+      ...c, participant_roles: c.participant_roles?.length ? c.participant_roles : ["principal"],
+      allow_time_range_search: false, min_free_window_minutes: 0, start_grid_minutes: 30,
+    }, asksStageScope)));
+
   const canNextFromMeetingAudience = isMeetingTask && nameSet && advisorExclusions !== undefined && (
     audienceMode === "manual" ? manualSchoolIds.length > 0 : fieldGroups.some(g => g.conditions.length > 0)
   );
@@ -1095,11 +1215,11 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
         aria-modal="true"
         aria-labelledby="task-wizard-title"
         onKeyDown={handleKeyDown}
-        className="bg-white shadow-2xl rounded-2xl w-full max-w-2xl mx-4 max-h-[90vh] flex flex-col"
+        className={`bg-white shadow-2xl rounded-2xl w-full mx-4 max-h-[90vh] flex flex-col ${wholeRound && phase === "meeting_audience" ? "max-w-[min(96vw,1400px)]" : "max-w-2xl"}`}
       >
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100">
           <h2 id="task-wizard-title" className="font-bold text-slate-800">
-            {PHASE_TITLES[phase]} — שלב {step} מתוך {PHASES.length}
+            {wholeRound && phase === "meeting_audience" ? "הפגישות שיישלחו" : PHASE_TITLES[phase]} — שלב {step} מתוך {PHASES.length}
           </h2>
           <button onClick={onClose} aria-label="סגור" className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-400">
             <svg aria-hidden="true" className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1111,10 +1231,12 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
         <div className="overflow-y-auto flex-1 px-6 py-4 space-y-4">
           {phase === "meeting_audience" && (
             <div className="space-y-4">
-              <div>
-                <span className="block text-[1.2rem] font-semibold text-black mb-1">שנת לימודים</span>
-                <AcademicYearSelector value={academicYear} onChange={setAcademicYear} borderClassName="border-black" />
-              </div>
+              {!wholeRound && (
+                <div>
+                  <span className="block text-[1.2rem] font-semibold text-black mb-1">שנת לימודים</span>
+                  <AcademicYearSelector value={academicYear} onChange={setAcademicYear} borderClassName="border-black" />
+                </div>
+              )}
               <div>
                 <label htmlFor="task-name" className="block text-[1.2rem] font-semibold text-black mb-1">
                   שם המשימה <span role="alert" className="text-red-600 font-normal text-xs">(שדה חובה)</span>
@@ -1133,13 +1255,26 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                 )}
               </div>
 
-              {roundContext && (
+              {wholeRound && (
+                <div role="note" className="text-sm bg-indigo-50 text-indigo-900 rounded-lg px-3 py-2 mt-4 flex flex-col gap-1">
+                  <span>
+                    המשימה נבנתה מהגדרות הסבב <b>{roundContext.round.name}</b>: בתי הספר, סוגי הפגישות, החודשים ופיזי/מרחוק.
+                    {" "}כל בית ספר יקבל מייל אחד עם קישור אחד, ובו כפתור נפרד לכל פגישה — כל אחד בתקופה שלה.
+                  </span>
+                  <span>עברו על הרשימה למטה, וענו על השאלות שהסבב לא שואל.</span>
+                  <button type="button" onClick={() => setFullEdit(true)} className="text-xs text-indigo-700 underline w-fit">
+                    עריכה מלאה של המשימה (סינון, סוג פגישה ותאריכים)
+                  </button>
+                </div>
+              )}
+              {roundContext && !wholeRound && (
                 <p role="note" className="text-sm bg-indigo-50 text-indigo-900 rounded-lg px-3 py-2 mt-4">
                   משימה בסבב <b>{roundContext.round.name}</b>: {roundContext.schoolIds.length ? `נבחרו ${roundContext.schoolIds.length} בתי ספר מהסבב. ` : ""}
                   אפשר לסנן כרגיל — המערכת תשלח רק לבתי ספר של הסבב שעוד צריכים בקשה, ותדלג על מי שכבר קבע או כבר קיבל בקשה במשימה אחרת של הסבב. סוג הפגישה והתאריכים מולאו לפי הסבב.
                 </p>
               )}
 
+              {!wholeRound && <>
               <div className="pt-8">
                 <p className="text-[1.2rem] font-semibold text-black mb-2">אילו בתי ספר ייכללו במשימה? (נא לסנן)</p>
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1198,6 +1333,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                   "יועץ מלווה" preview — list shown by default, with a collapse toggle to its
                   left (large orgs can have long match lists). */}
               {renderPreviewBox()}
+              </>}
 
               {roundContext && preview && (
                 <div className="text-sm border border-indigo-200 bg-indigo-50/60 rounded-lg px-3 py-2.5 flex flex-col gap-1.5">
@@ -1205,7 +1341,21 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                     <span>{roundState?.failed ? "לא ניתן היה לבדוק מול הסבב — השרת ישמיט בכל מקרה בתי ספר שכבר קיבלו בקשה." : "בודק מול הסבב..."}</span>
                   ) : (
                     <>
-                      {roundCandidates.length > 0 ? (
+                      {/* Only the first build says so here; a re-read (e.g. after choosing participants) keeps
+                          the last list on screen with "מתעדכן…" next to its title, so the table never jumps. */}
+                      {wholeRound && (!requestsPreview ? (
+                        <span role="status" className="text-xs text-slate-500">בונה את רשימת הפגישות שיישלחו…</span>
+                      ) : requestsPreview.key === requestsKey && requestsPreview.failed && (
+                        <span role="alert" className="text-xs text-red-700">לא ניתן היה להציג את הפגישות לכל בית ספר — מוצג סיכום בלבד. המשימה עצמה תשלח לפי הגדרות הסבב.</span>
+                      ))}
+                      {wholeRound && roundCandidates.length > 0 ? (
+                        <RoundRequestsTable
+                          round={roundContext.round} rows={roundSendRows} removed={roundRemovedRows}
+                          preview={requestsPreview?.bySchool || null}
+                          refreshing={!!requestsPreview && requestsPreview.key !== requestsKey}
+                          names={roundState?.names || {}} onRemove={removeSchool} onRestore={restoreSchool}
+                          plan={roundPlan} caps={requestCaps} onCapChange={setRequestCap} onRaise={raiseRoundMeetings} />
+                      ) : roundCandidates.length > 0 ? (
                         <AudienceEditList
                           title={`בתי ספר במשימה (${roundSendIds.length})`}
                           rows={roundSendRows.map(r => ({ school_id: r.school_id, label: schoolLabel(r), detail: roundRowDetail(r) }))}
@@ -1221,7 +1371,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                       {roundSplit.notNeeded.length > 0 && <span className="text-slate-600">{roundSplit.notNeeded.length} לא צריכים פגישה בסבב הזה (לפי התוכנית שלהם או "התאמת פגישות" בסבב) — לא יקבלו בקשה.</span>}
                       {roundSplit.advisorPending.length > 0 && <span className="text-orange-700">{roundSplit.advisorPending.length} — היועץ המלווה שלהם טרם הוגדר — לא יקבלו בקשה עד שיוגדר להם יועץ בכרטיס בית הספר.</span>}
                       {roundSplit.noPlan.length > 0 && <span className="text-red-700">{roundSplit.noPlan.length} בלי מספר פגישות בסבב (אין תוכנית בכרטיס) — לא יקבלו בקשה עד שיוגדר להם מספר בסבב.</span>}
-                      {roundContext.round.plan_mode === "plan" && roundSplit.send.length > 0 && (
+                      {!wholeRound && roundContext.round.plan_mode === "plan" && roundSplit.send.length > 0 && (
                         <span className="text-slate-600">כל בית ספר יקבל קישור אחד עם בקשה נפרדת לכל פגישה שחסרה לו בסבב, כל אחת בחודש שלה לפי התוכנית.</span>
                       )}
                       {roundSplit.outside.length > 0 && <span className="text-slate-600">{roundSplit.outside.length} לא שייכים לסבב (או הוחרגו ממנו) — לא ייכללו.</span>}
@@ -1256,7 +1406,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                 </div>
               )}
 
-              <AdvisorExclusionsEditor value={advisorExclusions} onChange={setAdvisorExclusions} users={orgUsers} idPrefix="task-exclusions" />
+              {!wholeRound && <AdvisorExclusionsEditor value={advisorExclusions} onChange={setAdvisorExclusions} users={orgUsers} idPrefix="task-exclusions" />}
               {roundExclusionsDiffer && (
                 <div className="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-xs text-slate-700 flex flex-col gap-1">
                   <span>הרשימה במשימה הזו שונה מהרשימה של הסבב. בלי עדכון, הסבב ימשיך לספור את הפגישות של היועצים שהוצאו כפגישות חסרות.</span>
@@ -1275,7 +1425,35 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                 </button>
               </div>
 
-              <div className="border-t border-slate-100 pt-4">
+              {wholeRound && (
+                <div className="border-t border-slate-100 pt-4 flex flex-col gap-3">
+                  <span className="text-[1.2rem] font-semibold text-black block">שאלות נוספות</span>
+                  {meetingReqAttempted && !meetingRequirementsComplete && !wholeRoundGaps && (
+                    <p role="alert" className="text-xs text-red-700">יש לענות על כל השאלות המסומנות.</p>
+                  )}
+                  {/* One answer for every meeting card of the task. */}
+                  <div className="flex flex-col gap-7">
+                    <MeetingBookingQuestions
+                      cond={meetingRequirementGroups[0]?.conditions[0] || {}} idPrefix="round-task" showErrors={meetingReqAttempted}
+                      labelClassName="text-lg font-medium text-black" labels={ROUND_TASK_QUESTION_LABELS}
+                      onChange={patch => setMeetingRequirementGroups(prev => prev.map(g => ({ ...g, conditions: g.conditions.map(c => ({ ...c, ...patch })) })))} />
+                  </div>
+                  {wholeRoundGaps && (
+                    <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                      בהגדרות הסבב חסרה תשובה שהמשימה צריכה (למשל בחירת חטיבה לבתי ספר שש־שנתיים).{" "}
+                      <button type="button" onClick={() => setFullEdit(true)} className="underline font-semibold">לעריכה מלאה של המשימה</button>
+                    </p>
+                  )}
+                  {roundProblems.length > 0 && (
+                    <div role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                      המשימה חורגת מהגדרות הסבב, ולכן אי אפשר להמשיך:
+                      <ul className="list-disc pr-5">{roundProblems.map(p => <li key={p}>{p}</li>)}</ul>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!wholeRound && <div className="border-t border-slate-100 pt-4">
                 <span className="text-[1.2rem] font-semibold text-black block mb-2">
                   אילו פגישות יש לקבוע?
                 </span>
@@ -1301,7 +1479,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                     <ul className="list-disc pr-5">{roundProblems.map(p => <li key={p}>{p}</li>)}</ul>
                   </div>
                 )}
-              </div>
+              </div>}
             </div>
           )}
 

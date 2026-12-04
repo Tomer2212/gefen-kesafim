@@ -28,6 +28,7 @@ import advisor_pending
 import advisor_pending_alerts
 import booking_requests
 import cancel_review_alerts
+import meeting_plan
 import meeting_rounds
 import round_capacity_daily
 import work_hours
@@ -1206,6 +1207,51 @@ def _merge_round_advisor_choices(db, org_id: str, round_id: str | None, by_schoo
         logger.warning("_merge_round_advisor_choices failed (non-fatal): %s", exc)
 
 
+_REQUEST_CAP_TYPES = ("gefen", "current", "gefen_current", "district", "takuma")
+
+
+def _clean_request_caps(meeting_overrides: dict | None) -> dict | None:
+    """"צור משימה לסבב": meeting_overrides[sid]["request_caps"] = {"MM|type": n} — this task asks a
+    school for fewer meetings of a type in a month ("MM", "*" = not tied to a month) than the round
+    does; the round still counts the rest as missing. Only well-formed keys and 0..MAX_PER_ROUND
+    are kept (raising is never done here — that changes the round itself)."""
+    if not meeting_overrides:
+        return meeting_overrides
+    out = {}
+    for sid, o in meeting_overrides.items():
+        if not isinstance(o, dict):
+            out[sid] = o
+            continue
+        school = {k: v for k, v in o.items() if k != "request_caps"}
+        caps = {}
+        for key, n in (o.get("request_caps") or {}).items() if isinstance(o.get("request_caps"), dict) else ():
+            month, _, t = str(key).partition("|")
+            well_formed = t in _REQUEST_CAP_TYPES and (month == "*" or (len(month) == 2 and month.isdigit()))
+            if well_formed and isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= meeting_plan.MAX_PER_ROUND:
+                caps[f"{month}|{t}"] = n
+        if caps:
+            school["request_caps"] = caps
+        out[sid] = school
+    return out
+
+
+def _apply_request_caps(ranges: list[dict] | None, caps: dict | None) -> list[dict] | None:
+    """A school's ranges cut to the task's request_caps: of each month + type, only the first n —
+    the month's in-person requests come first (_round_plan_requests), so a cut drops remote ones first."""
+    if not ranges or not caps:
+        return ranges
+    seen: dict[str, int] = {}
+    out = []
+    for r in ranges:
+        key = f"{r.get('round_month') or '*'}|{r.get('service_type')}"
+        if key in caps:
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] > caps[key]:
+                continue
+        out.append(r)
+    return out
+
+
 def _clean_override_advisor_choices(db, org_id: str, meeting_overrides: dict | None) -> dict | None:
     """The wizard's meeting_overrides with each school's advisor_choices narrowed to this org's
     schools, valid keys and advisors on that school's card list for the part — a client can
@@ -1351,7 +1397,9 @@ def _booked_meetings_for_send(task: dict, org_id: str, school_ids: list[str]) ->
         fetched_schools, meetings, year_map, _goals, _cl = task_logic._fetch_schools_and_meetings(
             org_id, task.get("academic_year") or DEFAULT_ACADEMIC_YEAR, only_school_ids=school_ids,
         )
-        token_rows = get_admin_client().table("meeting_booking_tokens").select("id").eq("task_id", task["id"]).execute().data or []
+        # A task not created yet (POST /tasks/round-requests-preview) has no links of its own.
+        token_rows = (get_admin_client().table("meeting_booking_tokens").select("id").eq("task_id", task["id"]).execute().data or []
+                      if task.get("id") else [])
     except Exception as exc:
         logger.warning("_booked_meetings_for_send failed for task %s (non-fatal, asking for everything): %s", task.get("id"), exc)
         return None
@@ -1963,6 +2011,53 @@ def _check_meeting_problems(
             "self_scheduled": self_scheduled}
 
 
+class RoundRequestsPreviewIn(BaseModel):
+    round_id: str
+    academic_year: str = DEFAULT_ACADEMIC_YEAR
+    success_criteria: dict
+    school_ids: list[str]
+    advisor_exclusions: dict | None = None
+    meeting_overrides: dict | None = None
+
+
+# What the preview shows of each request (the rest of a range is internal to the booking page).
+_PREVIEW_RANGE_FIELDS = ("key", "label", "service_type", "start_date", "end_date", "meeting_type",
+                         "advisor_ids", "duration_minutes", "round_month")
+
+
+@router.post("/round-requests-preview")
+def round_requests_preview(body: RoundRequestsPreviewIn, user: Annotated[dict, Depends(get_current_user)]):
+    """"צור משימה לסבב": exactly what a task of the round with these meeting conditions would ask
+    each school — the very send path (_queue_messages_for_schools, preview mode) on a task that
+    isn't created yet, prepared and stamped like create_task does. Nothing is written, no link
+    is minted, nothing is sent. Schools outside the round are dropped (404 for another org's round)."""
+    _require_manager(user)
+    org_id = user["org_id"]
+    db = get_admin_client()
+    members = _round_member_ids(db, org_id, body.round_id)
+    school_ids = [sid for sid in dict.fromkeys(body.school_ids) if sid in members]
+    success_criteria = copy.deepcopy(body.success_criteria)
+    advisor_exclusions = _org_advisor_exclusions(org_id, body.advisor_exclusions)
+    _prepare_meeting_conditions(success_criteria, org_id, advisor_exclusions)
+    _stamp_round_plan(db, org_id, body.round_id, success_criteria)
+    task = {
+        "id": None, "org_id": org_id, "round_id": body.round_id, "academic_year": body.academic_year,
+        "is_meeting_task": True, "success_criteria": success_criteria, "advisor_exclusions": advisor_exclusions,
+        "meeting_overrides": _clean_request_caps(_clean_override_advisor_choices(db, org_id, body.meeting_overrides)),
+        "message_config": {"recipient_role": "meeting_coordinator", "channel": "email_resend", "body_template": "{booking_link}"},
+    }
+    out: dict = {}
+    if school_ids:
+        _queue_messages_for_schools(db, task, org_id, school_ids, send_now=False, preview=out)
+    schools = []
+    for sid in school_ids:
+        entry = out.get(sid) or {"skipped": "not_asked"}
+        if entry.get("ranges") is not None:
+            entry = {**entry, "ranges": [{k: r.get(k) for k in _PREVIEW_RANGE_FIELDS} for r in entry["ranges"]]}
+        schools.append({"school_id": sid, **entry})
+    return {"schools": schools}
+
+
 @router.post("/meetings/check")
 def check_meetings(body: MeetingsCheckIn, user: Annotated[dict, Depends(get_current_user)]):
     """Pre-creation check, driven by TaskMeetingResolutionModal in the task-creation wizard.
@@ -2382,7 +2477,7 @@ def create_task(body: TaskCreateIn, user: Annotated[dict, Depends(get_current_us
     _require_inside_round(get_admin_client(), user["org_id"], body.round_id, success_criteria if body.is_meeting_task else None,
                           advisor_exclusions)
     _stamp_round_plan(get_admin_client(), user["org_id"], body.round_id, success_criteria)
-    meeting_overrides = _clean_override_advisor_choices(get_admin_client(), user["org_id"], body.meeting_overrides)
+    meeting_overrides = _clean_request_caps(_clean_override_advisor_choices(get_admin_client(), user["org_id"], body.meeting_overrides))
 
     scheduled_for_dt = _parse_dt(body.scheduled_for)
     is_future_scheduled = bool(scheduled_for_dt and scheduled_for_dt > datetime.now(timezone.utc))
@@ -3508,9 +3603,12 @@ def _mark_already_done_schools(db, task_id: str, matched_school_ids: list[str], 
             logger.warning("_mark_already_done_schools: failed to persist skip_reason (non-fatal): %s", exc)
 
 
-def _skip_advisor_pending(db, task: dict, school_id: str, missing: list) -> None:
+def _skip_advisor_pending(db, task: dict, school_id: str, missing: list, preview: dict | None = None) -> None:
     """A school left out of a send because its accompanying advisor is "טרם הוגדר"."""
     missing.append(school_id)
+    if preview is not None:
+        preview[school_id] = {"skipped": "advisor_pending"}
+        return
     try:
         db.table("org_task_school_notes").upsert(
             {"task_id": task["id"], "school_id": school_id, "skip_reason": "advisor_pending"},
@@ -3523,7 +3621,7 @@ def _skip_advisor_pending(db, task: dict, school_id: str, missing: list) -> None
 def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[str],
                                  scheduled_at: datetime | None = None, send_now: bool = True,
                                  conflicts: dict | None = None, capacity_mode: str = "wait",
-                                 capacity_held: list | None = None) -> tuple[list[str], list[dict]]:
+                                 capacity_held: list | None = None, preview: dict | None = None) -> tuple[list[str], list[dict]]:
     """Builds and inserts org_task_messages rows. Returns
     ``(missing_contact_ids, broadcast_skipped)`` where:
     - ``missing_contact_ids`` — school_ids missing the contact info required by the chosen
@@ -3551,7 +3649,11 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
     fire (up to ~5 min nominally, more in practice) instead of sending immediately.
 
     send_now=False only builds the rows (all "pending") — _send_in_background then drains them
-    one by one, so a large send never runs inside a request."""
+    one by one, so a large send never runs inside a request.
+
+    ``preview`` (a dict, filled in place) = a dry run of the very same steps for a task not
+    created yet (POST /tasks/round-requests-preview): nothing is written, no link is minted and
+    nothing is sent; each school gets {ranges, coordinators, held_months} or {skipped: reason}."""
     message_config = task.get("message_config") or {}
     recipient_role = message_config.get("recipient_role")
     channel = message_config.get("channel")
@@ -3626,7 +3728,7 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
         capacity_held = []
 
     try:
-        notes_map = _fetch_school_notes_map(db, task["id"], school_ids)
+        notes_map = _fetch_school_notes_map(db, task["id"], school_ids) if preview is None else {}
     except Exception as exc:
         logger.warning("_queue_messages_for_schools: exclusion lookup failed (non-fatal, treated as no exclusions): %s", exc)
         notes_map = {}
@@ -3661,12 +3763,13 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
             continue
 
         ranges_data = None
+        held_months = []  # preview only: months of this school's requests held for "שעות ליועצים"
         pending_marked = school.get("advisor_pending_types")
         if needs_booking_link and not meeting_conditions and pending_marked and advisor_pending.pending_types(
                 pending_marked, advisor_map.get(school["id"], {})):
             # A plain {booking_link} is built on one advisor's calendar — never for a school whose
             # accompanying advisor is "טרם הוגדר" (it would be whoever added the school).
-            _skip_advisor_pending(db, task, school["id"], missing)
+            _skip_advisor_pending(db, task, school["id"], missing, preview)
             continue
         if needs_booking_link and meeting_conditions:
             school_conditions = _school_meeting_conditions(
@@ -3674,6 +3777,8 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                 school["id"] in separate_ids,
             )
             if _is_self_scheduled(meeting_conditions, school_conditions):
+                if preview is not None:
+                    preview[school["id"]] = {"skipped": "self_scheduled"}
                 continue  # its advisors book every meeting themselves — nothing to request
             if school_conditions and pending_marked:
                 blocked = advisor_pending.blocked_parts(
@@ -3684,7 +3789,7 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                     # No link for a meeting whose advisor is "טרם הוגדר"; the school's other meetings still go.
                     school_conditions = [c for c in school_conditions if c.get("meeting_service_type") not in blocked]
                     if not school_conditions:
-                        _skip_advisor_pending(db, task, school["id"], missing)
+                        _skip_advisor_pending(db, task, school["id"], missing, preview)
                         continue
             if school_conditions and booked is not None:
                 school_meetings = booked[0].get(school["id"], [])
@@ -3705,6 +3810,8 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                         plan_round, school_conditions, plan_school, school_meetings, plan_year_row, date.today(),
                     )
                 if not school_conditions:
+                    if preview is not None:
+                        preview[school["id"]] = {"skipped": "booked"}
                     continue  # already booked everything the task asks for — nothing to remind about
             ranges_data = school_conditions and _build_meeting_ranges(
                 school, school_conditions,
@@ -3712,13 +3819,24 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                 meeting_overrides.get(school["id"]), field_days, field_exempt, field_visitors.get(school["id"]),
                 _effective_advisor_choices(school["id"], meeting_overrides, round_choices),
             )
+            caps = (meeting_overrides.get(school["id"]) or {}).get("request_caps")
+            if ranges_data and caps:
+                ranges_data = _apply_request_caps(ranges_data, caps)
+                if not ranges_data:
+                    # The manager asked this school for none of its meetings in this task.
+                    if preview is not None:
+                        preview[school["id"]] = {"skipped": "capped"}
+                    continue
             if ranges_data and round_ctx and ((task.get("round_exceptions") or {}).get(school["id"]) or {}).get("follow_location"):
                 # The round moved this school's meeting to in person / remote after it was asked here.
                 ranges_data = [r for r in ranges_data if r["meeting_type"] == round_requests.expected_location(
                     round_ctx["round"], school["id"], r.get("advisor_ids"), r)]
                 if not ranges_data:
                     continue
-            if ranges_data and short_lines:
+            if ranges_data and short_lines and preview is not None:
+                held_months = sorted({r.get("round_month") or "" for r in ranges_data
+                                      if round_capacity_daily.blocked_range(r, short_lines)})
+            elif ranges_data and short_lines:
                 held = [round_capacity_daily.blocked_range(r, short_lines) for r in ranges_data]
                 if any(held):
                     partial = not all(held)
@@ -3738,6 +3856,9 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                             logger.warning("_queue_messages_for_schools: failed to persist skip_reason (non-fatal): %s", exc)
                         continue
             ranges_data = ranges_data or None
+            if ranges_data is None and preview is not None:
+                preview[school["id"]] = {"skipped": "incomplete_meeting_config"}
+                continue
             if ranges_data is None:
                 # Defensive hardening (round 6) — POST /tasks/meetings/check + the resolution
                 # modal's blocking gate should make this unreachable in practice, but a school
@@ -3759,6 +3880,17 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
         # send_direct_coordination_request's grouping. Every other recipient_role, and
         # meeting-coordinator tasks where every range shares one coordinator, still produce
         # exactly one send, same as before.
+        if preview is not None:
+            groups = _group_ranges_by_coordinator(school, ranges_data) if ranges_data else None
+            preview[school["id"]] = {
+                "ranges": ranges_data or [],
+                # One email + link per coordinator; None = a coordinator can't be resolved (the
+                # meetings check shows how to fix it).
+                "coordinators": [{"name": g["coordinator"].get("name"), "email": g["coordinator"].get("email"),
+                                  "range_keys": [r["key"] for r in g["ranges"]]} for g in groups] if groups else None,
+                "held_months": held_months,
+            }
+            continue
         if recipient_role == "meeting_coordinator" and ranges_data is not None:
             groups = _group_ranges_by_coordinator(school, ranges_data)
             if groups is None:
