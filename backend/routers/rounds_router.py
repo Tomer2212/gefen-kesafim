@@ -414,9 +414,13 @@ def _plan_inputs(org_id: str, rnd: dict, school_ids: list[str]):
 
 
 def _school_parts(cond: dict, school: dict, year_row: dict | None) -> list[str]:
+    return meeting_plan.parts_for_types(_school_types(cond, school, year_row))
+
+
+def _school_types(cond: dict, school: dict, year_row: dict | None) -> list[str]:
     cond = {k: v for k, v in cond.items() if k != "school_part_exclusions"}
     expanded, _self = task_logic.expand_for_school_detail(cond, school, year_row)
-    return meeting_plan.parts_for_types([c["meeting_service_type"] for c in expanded])
+    return [c["meeting_service_type"] for c in expanded]
 
 
 def _separate_part_advisors(school: dict, card_parts: list[str], asked: set[str], exclusions: dict | None) -> dict[str, list[str]]:
@@ -773,7 +777,9 @@ def physical_preview(body: PhysicalPreviewIn, user: Annotated[dict, Depends(get_
                     continue
                 own = c.get("advisor_ids") if c.get("added_by_round") else meeting_rounds._advisor_ids_for(school, [part])
                 aids = [a for a in own or [] if a not in removed]
-                parts.append({"part": part, "advisor_ids": aids})
+                # combined: one גפן+שוטף meeting — the board and the capacity check show it once
+                # (_meeting_units).
+                parts.append({"part": part, "advisor_ids": aids, "combined": c.get("meeting_service_type") == "gefen_current"})
                 advisor_ids.update(aids)
         out.append({"school_id": school["id"], "parts": parts})
     conflicts = physical_check(PhysicalCheckIn(
@@ -812,6 +818,64 @@ class SetupFieldDaysIn(BaseModel):
     source: Literal["row"] | None = None
 
 
+def _merge_part_entries(a: dict, b: dict) -> dict:
+    """The setup table's two entries of one combined גפן+שוטף meeting as one, the way the send
+    reads them (meeting_rounds.marked_physical / physical_count / assigned_field_days): in person
+    if either is, the larger count (a 🏫 month without a count in either = all), the days of both."""
+    out = {**a}
+    phys = sorted(set(a.get("physical") or []) | set(b.get("physical") or []))
+    out["physical"] = phys
+    counts = {}
+    for m in phys:
+        ks = [((e.get("physical_counts") or {}).get(m) if m in (e.get("physical") or []) else 0) for e in (a, b)]
+        if None not in ks:
+            counts[m] = max(int(k) for k in ks)
+    out["physical_counts"] = counts
+    for field in ("field_days", "field_day_offer"):
+        days: dict = {}
+        for e in (a, b):
+            for m, ds in (e.get(field) or {}).items():
+                days[m] = sorted(set(days.get(m) or []) | set(ds or []))
+        if days or a.get(field) is not None or b.get(field) is not None:
+            out[field] = days
+    for field in ("field_day_offer_hours", "field_day_hours"):
+        hours: dict = {}
+        for e in (a, b):
+            for m, by_day in (e.get(field) or {}).items():
+                hours.setdefault(m, {}).update(by_day or {})
+        out[field] = hours
+    return out
+
+
+def _meeting_units(sid: str, parts: list[dict], meetings: dict) -> list[dict]:
+    """The meetings the round asks of one school, as the "ימי שטח" board and the capacity check
+    count them: one per part (physical_preview), except a combined גפן+שוטף meeting — ONE unit
+    ("gefen_current", both parts' advisors, the parts' entries merged) for what both parts have in
+    each month, and a unit of each part alone for what it has beyond the other
+    (meeting_plan.split_months — the same split the send makes). `exact` = count only booked
+    meetings of exactly its type."""
+    entries = meetings.get(sid) or {}
+    combined = {p["part"]: p for p in parts if p.get("combined")}
+    units = []
+    if set(combined) == {"gefen", "current"}:
+        eg, ec = entries.get("gefen") or {}, entries.get("current") or {}
+        shared, only_g, only_c = meeting_plan.split_months(eg.get("months") or {}, ec.get("months") or {})
+        phys = meeting_plan.split_physical(eg, ec, {"gefen_current": shared, "gefen": only_g, "current": only_c})
+        aids = list(dict.fromkeys([*combined["gefen"]["advisor_ids"], *combined["current"]["advisor_ids"]]))
+        merged = _merge_part_entries(eg, ec)
+        units.append({"part": "gefen_current", "parts": ["gefen", "current"], "advisor_ids": aids,
+                      "entry": {**merged, "months": shared, **phys["gefen_current"]}, "exact": True})
+        for part, e, extra in (("gefen", eg, only_g), ("current", ec, only_c)):
+            if extra:
+                units.append({"part": part, "parts": [part], "advisor_ids": combined[part]["advisor_ids"],
+                              "entry": {**merged, "months": extra, **phys[part]}, "exact": True})
+    for p in parts:
+        if p["part"] not in combined or set(combined) != {"gefen", "current"}:
+            units.append({"part": p["part"], "parts": [p["part"]], "advisor_ids": p["advisor_ids"],
+                          "entry": entries.get(p["part"]) or {}, "exact": False})
+    return units
+
+
 def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
     """The "ימי שטח" board of a round being prepared: per month, its in-person meetings (school +
     part, with the advisors who go out, their length and the days assigned to them), the existing
@@ -844,10 +908,13 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
             for mt in (db.table("meetings").select("school_id, meeting_date, meeting_service_type")
                        .in_("school_id", ids).in_("status", ["scheduled", "completed"])
                        .gte("meeting_date", body.start_date).lte("meeting_date", body.end_date).execute().data or []):
+                month = (mt.get("meeting_date") or "")[5:7]
                 for part, types in meeting_plan.PART_MEETING_TYPES.items():
                     if mt.get("meeting_service_type") in types:
-                        k = (mt["school_id"], part, (mt.get("meeting_date") or "")[5:7])
+                        k = (mt["school_id"], part, month)
                         booked[k] = booked.get(k, 0) + 1
+                k = (mt["school_id"], "=" + (mt.get("meeting_service_type") or ""), month)  # its exact type (_meeting_units)
+                booked[k] = booked.get(k, 0) + 1
         except Exception as exc:
             logger.warning("field day board: booked meetings failed (non-fatal, no suggestions): %s", exc)
             booked = None
@@ -856,16 +923,16 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
     assignments: dict[str, list[str]] = {}
     for school in preview["schools"]:
         sid = school["school_id"]
-        for p in school["parts"]:
-            entry = (marked.get(sid) or {}).get(p["part"]) or {}
+        for p in _meeting_units(sid, school["parts"], marked):
+            entry = p["entry"]
             counts = entry.get("months") or {}
             card_len = ((((body.part_additions or {}).get(sid) or {}).get(p["part"]) or {}).get("length")
                         or sum((durations.get(sid) or {}).get(f) or 0 for f in _DURATION_FIELDS.get(p["part"], [])) or 60)
-            p = {**p, "advisor_ids": meeting_rounds.plan_advisors(marked, sid, [p["part"]], p["advisor_ids"])}
+            p = {**p, "advisor_ids": meeting_rounds.plan_advisors(marked, sid, p["parts"], p["advisor_ids"])}
             for m in entry.get("physical") or []:
-                if m not in by_month:
+                if m not in by_month or (p["exact"] and not counts.get(m)):  # a split unit: only its own months
                     continue
-                length = meeting_rounds.plan_length(marked, sid, [p["part"]], m) or card_len
+                length = meeting_rounds.plan_length(marked, sid, p["parts"], m) or card_len
                 k = meeting_rounds.part_physical_count(entry, m)  # only the month's in-person ones
                 n = max(1, int(k if k is not None else (counts.get(m) or 1)))
                 key = field_day_plan.meeting_key(sid, p["part"], m)
@@ -878,7 +945,7 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
                     "advisor_ids": p["advisor_ids"], "length": length, "count": n, "minutes": length * n,
                     "days": assignments[key],
                     "offer": list(((entry.get("field_day_offer") or {}).get(m)) or []),
-                    "booked": (booked or {}).get((sid, p["part"], m), 0),
+                    "booked": (booked or {}).get((sid, ("=" if p["exact"] else "") + p["part"], m), 0),
                     # The hours of each assigned day (the school's own, else its row's) — validate.
                     "day_hours": {d: h for d, h in {**(((entry.get("field_day_offer_hours") or {}).get(m)) or {}),
                                                     **(((entry.get("field_day_hours") or {}).get(m)) or {})}.items()
@@ -1098,13 +1165,13 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
         day = (mt.get("meeting_date") or "")[:10]
         if not day or day > body.end_date:
             continue
-        for part, types in meeting_plan.PART_MEETING_TYPES.items():
-            if mt.get("meeting_service_type") in types:
-                k = (mt["school_id"], part, day[5:7])
-                booked[k] = booked.get(k, 0) + 1
-                if mt.get("meeting_type") == "physical":
-                    booked_in_person[k] = booked_in_person.get(k, 0) + 1
-                booked_rows.setdefault(k, []).append({"id": mt.get("id"), "date": day, "physical": mt.get("meeting_type") == "physical"})
+        # Per part, and per its exact type ("=gefen_current" — a combined meeting's units, _meeting_units).
+        for part in [p for p, types in meeting_plan.PART_MEETING_TYPES.items() if mt.get("meeting_service_type") in types]                 + ["=" + (mt.get("meeting_service_type") or "")]:
+            k = (mt["school_id"], part, day[5:7])
+            booked[k] = booked.get(k, 0) + 1
+            if mt.get("meeting_type") == "physical":
+                booked_in_person[k] = booked_in_person.get(k, 0) + 1
+            booked_rows.setdefault(k, []).append({"id": mt.get("id"), "date": day, "physical": mt.get("meeting_type") == "physical"})
     def still_needed(sid, part, month, n):
         return max(0, int(n) - booked.get((sid, part, month), 0))
 
@@ -1153,19 +1220,20 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
 
     for school in preview["schools"]:
         sid = school["school_id"]
-        for p in school["parts"]:
-            entry = (body.meetings.get(sid) or {}).get(p["part"]) or {}
-            p = {**p, "advisor_ids": meeting_rounds.plan_advisors(body.meetings, sid, [p["part"]], p["advisor_ids"])}
+        for p in _meeting_units(sid, school["parts"], body.meetings):
+            entry = p["entry"]
+            bkey = ("=" if p["exact"] else "") + p["part"]
+            p = {**p, "advisor_ids": meeting_rounds.plan_advisors(body.meetings, sid, p["parts"], p["advisor_ids"])}
             for m, n in (entry.get("months") or {}).items():
                 if m not in windows:
                     continue
-                length = length_of(sid, p["part"], p["advisor_ids"], m)
+                length = meeting_rounds.plan_length(body.meetings, sid, p["parts"], m) or card_length(sid, p["part"])
                 if with_details:
-                    for b in booked_rows.get((sid, p["part"], m), []):
+                    for b in booked_rows.get((sid, bkey, m), []):
                         for aid in p["advisor_ids"]:
                             line_booked.setdefault((aid, m, "physical" if b.get("physical") else "remote"), []).append(
                                 {"id": b["id"], "date": b["date"], "school": school_names.get(sid) or school.get("school_name") or ""})
-                in_person, remote = still_needed_split(sid, p["part"], m, n or 0, entry)
+                in_person, remote = still_needed_split(sid, bkey, m, n or 0, entry)
                 for kind, n in (("physical", in_person), ("remote", remote)):
                     if n:
                         add_part_demand(sid, p, entry, m, kind, n, length)
@@ -1812,10 +1880,19 @@ def plan_preview(body: PlanPreviewIn, user: Annotated[dict, Depends(get_current_
             }
         card_parts = meeting_plan.MEETING_TYPE_PARTS.get(year_row.get("service_type") or "", [])
         rows.append({"school_id": sid, "school_name": school.get("name"), "city": school.get("city"),
+                     "district": school.get("district"),  # the table's "מחוז" column (display only)
+                     # One combined גפן+שוטף meeting: the table shows its two parts as one cell
+                     # (both parts get the same settings; the send splits by meeting_plan.combined_split).
+                     "combined": "gefen_current" in _school_types(cond, school, year_row),
                      "symbol": school.get("symbol"), "authority": school.get("authority"),
                      "card_service_type": year_row.get("service_type"), "parts": parts,
                      # Every part of the card's service type, also those the round doesn't ask (shown greyed).
                      "card_parts": card_parts,
+                     # The card's work plan for the whole year ({part: {"MM": n}}), also for the parts its
+                     # advisors book on their own — the table compares it with the allocation ("כדאי
+                     # לבדוק") and tells a school with no meeting in the round why. Display only.
+                     "card_year": {part: {m: n for m, n in ((card or {}).get(part) or {}).items() if n}
+                                   for part in dict.fromkeys([*card_parts, *parts]) if part in meeting_plan.PLAN_TYPES},
                      "separate_parts": _separate_part_advisors(school, card_parts, set(parts), exclusions),
                      "allocations": {p: year_row.get(f"meeting_allocation_{p}") for p in meeting_plan.PLAN_TYPES},
                      # "הוסף בכל זאת": the parts added to this round only, and what the card has for any

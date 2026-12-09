@@ -1453,8 +1453,15 @@ def _round_plan_requests(rnd: dict, conditions: list[dict], school: dict, school
                 d = (m.get("meeting_date") or "")[:10]
                 if rnd["start_date"] <= d <= rnd["end_date"] and m.get("meeting_type") == "physical":
                     booked[d[5:7]] = booked.get(d[5:7], 0) + 1
+            own = c.get("plan_entry") if isinstance(c.get("plan_entry"), dict) and "physical" in c["plan_entry"] else None
             for month in {w[2] for w in windows}:
                 total = sum(1 for w in windows if w[2] == month)
+                if own is not None:
+                    # A split combined meeting: this condition's own share of the month's 🏫 count
+                    # (meeting_plan.split_physical — the combined ones first).
+                    k = meeting_rounds.part_physical_count(own, month) if month else 0
+                    in_person_left[month] = total if k is None else max(0, min(total, k - booked.get(month, 0)))
+                    continue
                 in_person_left[month] = meeting_rounds.physical_split(
                     rnd, school["id"], parts, month, total, booked.get(month, 0)) if month else 0
         for a, b, month in windows:
@@ -3796,8 +3803,9 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                 plan_school = booked[2].get(school["id"])
                 plan_year_row = booked[3].get(school["id"])
                 if plan_round and plan_school:
-                    school_conditions = [meeting_rounds.with_round_plan(plan_round, c, plan_school, school_meetings, plan_year_row)
-                                         for c in school_conditions]
+                    school_conditions = task_logic.apply_combined_split(
+                        [meeting_rounds.with_round_plan(plan_round, c, plan_school, school_meetings, plan_year_row)
+                         for c in school_conditions])
                 if plan_school:
                     rule = meeting_rounds.school_rule(round_ctx, task, plan_school, school_meetings, plan_year_row)
                     school_conditions = [c for c in (meeting_rounds.apply_round_rule(rule, c) for c in school_conditions)

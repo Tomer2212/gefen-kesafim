@@ -52,7 +52,7 @@ export const MONTH_NAMES = {
 };
 
 // A round "לפי תוכנית" — the parts a school's need is made of (backend/meeting_plan.py PART_LABELS).
-export const PLAN_PART_LABELS = { gefen: "גפן", current: "שוטף", district: "מחוז", takuma: "תקומה" };
+export const PLAN_PART_LABELS = { gefen: "גפן", current: "שוטף", district: "מחוז", takuma: "תקומה", gefen_current: "גפן+שוטף" };
 
 // "סמל 123456 · עירייה" — under a school's name wherever a round window names it.
 export function schoolTitle(school) {

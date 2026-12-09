@@ -252,9 +252,10 @@ def part_need(entry: dict) -> dict:
     return {"carried": carried, "required": int(entry.get("planned_in") or 0) + (carried if entry.get("offer") else 0)}
 
 
-def required_by_meeting_type(school_entry: dict | None) -> dict[str, int] | None:
+def required_by_meeting_type(school_entry: dict | None, split: dict | None = None) -> dict[str, int] | None:
     """{meeting type: required count} for a school's expanded round conditions, from its
-    school_plan entry — a combined גפן+שוטף meeting needs as many as the larger of its parts.
+    school_plan entry — a combined גפן+שוטף meeting needs as many as the larger of its parts, or,
+    with its split (combined_split), the shared ones and each part's extra ones on their own.
     None when a part has no entry (the school still needs numbers — "missing_plan")."""
     if school_entry is None:
         return None
@@ -265,7 +266,91 @@ def required_by_meeting_type(school_entry: dict | None) -> dict[str, int] | None
     out = dict(req)
     if "gefen" in req and "current" in req:
         out["gefen_current"] = max(req["gefen"], req["current"])
+    if split:
+        out.update({t: part_need(e)["required"] for t, e in split.items()})
     return out
+
+
+def round_part_months(card_plan: dict | None, entry: dict, part: str, academic_year: str,
+                      start: date, end: date) -> dict[str, int] | None:
+    """{"MM": n} of one part's meetings inside the round, as its requests take them
+    (_in_round_tagged); None when the round splits them evenly (no months known)."""
+    tagged = _in_round_tagged(card_plan, entry, part, academic_year, start, end)
+    if any(m is None for _a, _b, m in tagged):
+        return None
+    out: dict[str, int] = {}
+    for _a, _b, m in tagged:
+        out[m] = out.get(m, 0) + 1
+    return out
+
+
+def split_months(gefen: dict, current: dict) -> tuple[dict, dict, dict]:
+    """(shared, גפן only, שוטף only) per month: as many combined meetings as both parts have,
+    the rest of each on its own."""
+    shared, only_g, only_c = {}, {}, {}
+    for m in sorted(set(gefen) | set(current)):
+        g, c = int(gefen.get(m) or 0), int(current.get(m) or 0)
+        if min(g, c):
+            shared[m] = min(g, c)
+        if g - min(g, c):
+            only_g[m] = g - min(g, c)
+        if c - min(g, c):
+            only_c[m] = c - min(g, c)
+    return shared, only_g, only_c
+
+
+def split_physical(entry_gefen: dict, entry_current: dict, units: dict[str, dict]) -> dict[str, dict]:
+    """The month's in-person meetings of a combined גפן+שוטף meeting (🏫 + its count, set once for
+    both parts) shared out over its units ({"gefen_current" | "gefen" | "current": {"MM": n}}):
+    the combined meetings first, the rest to the part's own one — so "1 of 2 in person" is one,
+    not one of each. A 🏫 month without a count = all of them. {unit: {physical, physical_counts}}."""
+    marks: dict[str, int | None] = {}
+    for e in (entry_gefen, entry_current):
+        for m in e.get("physical") or []:
+            k = (e.get("physical_counts") or {}).get(m)
+            if m in marks and (marks[m] is None or k is None):
+                marks[m] = None
+            else:
+                marks[m] = None if k is None else max(int(k), marks.get(m) or 0)
+    out = {t: {"physical": [], "physical_counts": {}} for t in units}
+    for m, k in marks.items():
+        left = None if k is None else k
+        for t in ("gefen_current", "gefen", "current"):
+            n = int((units.get(t) or {}).get(m) or 0)
+            if not n or t not in out:
+                continue
+            here = n if left is None else min(n, left)
+            if left is not None:
+                left -= here
+            if here:
+                out[t]["physical"].append(m)
+                out[t]["physical_counts"][m] = here
+    return out
+
+
+def combined_split(card_plan: dict | None, entry_gefen: dict, entry_current: dict, academic_year: str,
+                   start: date, end: date) -> dict | None:
+    """A combined גפן+שוטף meeting of a round "לפי תוכנית" (decided 2026-12-09): in each month
+    the meetings both parts have are combined, and what one part has beyond the other is a meeting
+    of that part alone (גפן 1 + שוטף 2 = one combined + one שוטף; גפן 1 + שוטף 0 = one גפן).
+    {"gefen_current" | "gefen" | "current": a part-like entry with its own months / carried}, read
+    by required_by_meeting_type and by the requests (meeting_rounds.plan_request_windows). None
+    when a part's months aren't known (the round splits it evenly) — then as before: as many
+    combined meetings as the larger part."""
+    mg = round_part_months(card_plan, entry_gefen, "gefen", academic_year, start, end)
+    mc = round_part_months(card_plan, entry_current, "current", academic_year, start, end)
+    if mg is None or mc is None:
+        return None
+    cg = part_need(entry_gefen)["carried"] if entry_gefen.get("offer") else 0
+    cc = part_need(entry_current)["carried"] if entry_current.get("offer") else 0
+    shared, only_g, only_c = split_months(mg, mc)
+
+    phys = split_physical(entry_gefen, entry_current, {"gefen_current": shared, "gefen": only_g, "current": only_c})
+
+    def entry(t: str, months: dict, carried: int) -> dict:
+        return {"months": months, "planned_in": sum(months.values()), "carried": carried, "offer": True, **phys[t]}
+    return {"gefen_current": entry("gefen_current", shared, min(cg, cc)), "gefen": entry("gefen", only_g, cg - min(cg, cc)),
+            "current": entry("current", only_c, cc - min(cg, cc))}
 
 
 # ---------------------------------------------------------------------------

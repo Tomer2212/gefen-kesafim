@@ -33,6 +33,10 @@ DEAD_STATUSES = PAST_STATUSES[1:]
 MAX_MINUTES = 600
 LEGACY_RULE = {"count_by": "all", "min_minutes": 0, "min_by_part": {}, "length_by": "actual", "long_meeting": "cap",
                "past_status": {"scheduled": "count", **{s: "skip" for s in DEAD_STATUSES}}, "show_past": True}
+# A round "רק לפי תוכנית העבודה" (meeting_rules {"plan_only": true}, 2026-12-09): it asks exactly the
+# work plan's meetings for its dates — nothing from before it is missing or extra, nothing is asked;
+# a meeting held or booked inside its dates counts whatever its length; a cancelled / postponed one doesn't.
+PLAN_ONLY_RULE = {**LEGACY_RULE, "show_past": False}
 # The columns a fetched meeting needs to be judged.
 MEETING_COLUMNS = "start_time, end_time, calls_duration_seconds, offline_work_entries"
 _TYPE_PARTS = {"gefen": ("gefen",), "current": ("current",), "district": ("district",),
@@ -94,12 +98,16 @@ def normalize_round_rules(value) -> dict | None:
         return None
     if not isinstance(value, dict):
         raise ValueError("round rules must be an object")
+    if value.get("plan_only") is True:
+        return {"plan_only": True, "rule": None, "override": True}
     rule = normalize_rule(value.get("rule"))
     return {"rule": rule, "override": bool(value.get("override"))} if rule else None
 
 
 def rule_for(round_rules: dict | None, school_rule: dict | None) -> dict:
     """The rule one school follows in a round."""
+    if (round_rules or {}).get("plan_only"):
+        return PLAN_ONLY_RULE  # the round's own choice, whatever the school's rule
     if not round_rules or not round_rules.get("rule"):
         return LEGACY_RULE
     if school_rule and not round_rules.get("override"):

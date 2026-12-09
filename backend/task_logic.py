@@ -897,10 +897,39 @@ def expand_for_school_reason(cond: dict, school: dict, year_row: dict | None) ->
         if not expanded:
             return [], "not_needed"
     if not cond.get("advisor_exclusions"):
-        return expanded, None
+        return apply_combined_split(expanded), None
     advisors = school_advisor_lists(school)
     out = [c2 for c in expanded for c2 in apply_advisor_exclusions(c, advisors)]
-    return out, None if out else "self_scheduled"
+    return apply_combined_split(out), None if out else "self_scheduled"
+
+
+def apply_combined_split(conds: list[dict]) -> list[dict]:
+    """A round "לפי תוכנית" asks a combined גפן+שוטף meeting only for what both parts have; what
+    one part has beyond the other is a meeting of that part alone (meeting_plan.combined_split,
+    carried as combined_split by meeting_rounds.plan_detail / with_round_plan). Each condition gets
+    its own months (plan_entry) and counts only meetings of its own type — a combined meeting is
+    never counted again for the extra one. Conditions without combined_split are unchanged."""
+    out: list[dict] = []
+    for c in conds:
+        split = c.get("combined_split")
+        if c.get("meeting_service_type") != "gefen_current" or not isinstance(split, dict):
+            out.append(c)
+            continue
+        base = {k: v for k, v in c.items() if k != "combined_split"}
+        kept = []
+        for t in ("gefen_current", "gefen", "current"):
+            e = split.get(t)
+            if not isinstance(e, dict) or not (int(e.get("planned_in") or 0) + int(e.get("carried") or 0)):
+                continue
+            one = {**base, "meeting_service_type": t, "plan_entry": e}
+            one.pop("also_matches_types", None)
+            if t == "current":
+                one["stage_scope"] = None
+                one["stage_scope_by_school"] = None
+            kept.append(one)
+        # Nothing asked at all: the combined condition stays (its count is 0 — "not needed").
+        out.extend(kept or [{**base, "plan_entry": split.get("gefen_current")}])
+    return out
 
 
 def expand_for_school_detail(cond: dict, school: dict, year_row: dict | None) -> tuple[list[dict], bool]:
@@ -915,7 +944,8 @@ def _expand_for_school(cond: dict, school: dict, year_row: dict | None) -> list[
 
 def _needs_school_expansion(cond: dict) -> bool:
     return (cond.get("meeting_service_type") == BY_SERVICE or bool(cond.get("advisor_exclusions"))
-            or bool(cond.get("school_part_exclusions")) or bool(cond.get("school_part_additions")))
+            or bool(cond.get("school_part_exclusions")) or bool(cond.get("school_part_additions"))
+            or bool(cond.get("combined_split")))
 
 
 def stage_scope_is_covered(requested_scope: str, meeting_scopes) -> bool:

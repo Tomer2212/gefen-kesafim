@@ -38,9 +38,19 @@ def clean(changes: list, *, plan: dict, months: list[str], start: str, end: str,
     meetings = copy.deepcopy(plan or {})
     kept, rejected, affected = [], [], {advisor_id}
 
-    def part_entry(c):
+    def part_entries(c):
+        """The plan entries a change of this (school, part) touches — a combined גפן+שוטף meeting
+        ("gefen_current", one line of the check: rounds_router._meeting_units) is both of its parts."""
         sid, part = c.get("school_id"), c.get("part")
-        return (meetings.get(sid) or {}).get(part) if isinstance(sid, str) and isinstance(part, str) else None
+        if not isinstance(sid, str) or not isinstance(part, str):
+            return []
+        parts = ["gefen", "current"] if part == "gefen_current" else [part]
+        found = [(meetings.get(sid) or {}).get(p) for p in parts]
+        return found if all(isinstance(e, dict) for e in found) else []
+
+    def part_entry(c):
+        found = part_entries(c)
+        return found[0] if found else None
 
     for i, c in enumerate((changes or [])[:MAX_CHANGES]):
         kind = (c or {}).get("kind")
@@ -57,41 +67,42 @@ def clean(changes: list, *, plan: dict, months: list[str], start: str, end: str,
             if to not in org_advisor_ids or to == advisor_id:
                 reason = "advisor"
             else:
-                entry = part_entry(c)
-                entry["advisor_swap"] = {**(entry.get("advisor_swap") or {}), advisor_id: to}
+                for entry in part_entries(c):
+                    entry["advisor_swap"] = {**(entry.get("advisor_swap") or {}), advisor_id: to}
                 affected.add(to)
         elif reason is None and kind == "length":
             minutes = c.get("minutes")
             if not isinstance(minutes, int) or not MIN_LENGTH <= minutes <= MAX_LENGTH:
                 reason = "minutes"
             elif c.get("school_id"):
-                entry = part_entry(c)
-                entry["lengths"] = {**(entry.get("lengths") or {}), line_month: minutes}
+                for entry in part_entries(c):
+                    entry["lengths"] = {**(entry.get("lengths") or {}), line_month: minutes}
             else:
                 for sid, part in line_parts or []:
-                    entry = (meetings.get(sid) or {}).get(part)
-                    if isinstance(entry, dict):
+                    for entry in part_entries({"school_id": sid, "part": part}):
                         entry["lengths"] = {**(entry.get("lengths") or {}), line_month: minutes}
         elif reason is None and kind == "move_month":
-            entry, frm, to, count = part_entry(c), c.get("from"), c.get("to"), c.get("count")
-            months_now = dict(entry.get("months") or {})
+            entries, frm, to, count = part_entries(c), c.get("from"), c.get("to"), c.get("count")
             if frm not in months or to not in months or frm == to:
                 reason = "month"
-            elif not isinstance(count, int) or count < 1 or count > int(months_now.get(frm) or 0):
+            elif not isinstance(count, int) or count < 1 or any(count > int((e.get("months") or {}).get(frm) or 0) for e in entries):
                 reason = "count"
             else:
-                months_now[frm] = int(months_now.get(frm) or 0) - count
-                months_now[to] = int(months_now.get(to) or 0) + count
-                entry["months"] = {m: n for m, n in months_now.items() if n}
-                entry["planned_in"] = sum(entry["months"].values())
-                _tidy(entry)
+                for entry in entries:  # a combined meeting moves in both of its parts
+                    months_now = dict(entry.get("months") or {})
+                    months_now[frm] = int(months_now.get(frm) or 0) - count
+                    months_now[to] = int(months_now.get(to) or 0) + count
+                    entry["months"] = {m: n for m, n in months_now.items() if n}
+                    entry["planned_in"] = sum(entry["months"].values())
+                    _tidy(entry)
         elif reason is None and kind == "to_remote":
-            entry = part_entry(c)
-            if c.get("month") not in (entry.get("physical") or []):
+            entries = part_entries(c)
+            if not any(c.get("month") in (e.get("physical") or []) for e in entries):
                 reason = "month"
             else:
-                entry["physical"] = [m for m in entry.get("physical") or [] if m != c["month"]]
-                _tidy(entry)
+                for entry in entries:
+                    entry["physical"] = [m for m in entry.get("physical") or [] if m != c["month"]]
+                    _tidy(entry)
         elif reason is None and kind == "add_field_day":
             day, frm, to = c.get("day"), c.get("from"), c.get("to")
             if not (isinstance(day, str) and _DAY.fullmatch(day) and start <= day <= end and day[5:7] in months):
@@ -102,13 +113,14 @@ def clean(changes: list, *, plan: dict, months: list[str], start: str, end: str,
             else:
                 sim["field_days"].setdefault(advisor_id, []).append({"day": day, "from": frm, "to": to})
         elif reason is None and kind == "reset":
-            entry = part_entry(c)
-            if not entry.get("advisor_swap") and not entry.get("lengths"):
+            entries = part_entries(c)
+            if not any(e.get("advisor_swap") or e.get("lengths") for e in entries):
                 reason = "nothing"
             else:
-                affected |= set((entry.get("advisor_swap") or {}).values()) | set(entry.get("advisor_swap") or {})
-                entry.pop("advisor_swap", None)
-                entry.pop("lengths", None)
+                for entry in entries:
+                    affected |= set((entry.get("advisor_swap") or {}).values()) | set(entry.get("advisor_swap") or {})
+                    entry.pop("advisor_swap", None)
+                    entry.pop("lengths", None)
         elif reason is None and kind == "ignore_event":
             day, frm, to = c.get("day"), c.get("from"), c.get("to")
             if not (isinstance(day, str) and _DAY.fullmatch(day) and isinstance(frm, str) and isinstance(to, str)

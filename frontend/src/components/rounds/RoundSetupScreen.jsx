@@ -15,7 +15,7 @@ import AdvisorExclusionsEditor from "../tasks/AdvisorExclusionsEditor";
 import { useRoundSave } from "./RoundConflictsModal";
 import MeetingRulesEditor, { RulesIntro } from "../meetingPlan/MeetingRulesEditor";
 import { EMPTY_RULE, cleanRule, firstMissing, isRuleComplete, ruleSummary } from "../../constants/meetingRules";
-import RoundPlanStep, { missingParts, partAnswer, partFieldDayOffer, partFieldDays, partMonths, partPhysical, partPhysicalCounts, partTotal, physicalPatch, planPayload, physicalMeetings, schoolZone } from "./RoundPlanStep";
+import RoundPlanStep, { missingParts, partAnswer, partFieldDayHours, partFieldDayOffer, partFieldDayOfferHours, partFieldDays, partMonths, partPhysical, partPhysicalCounts, partTotal, physicalPatch, planPayload, physicalMeetings, isSettled, rowMeetings, sameParts, schoolZone, withPatch } from "./RoundPlanStep";
 import FieldDaysStep from "./FieldDaysStep";
 import CapacityStep from "./CapacityStep";
 import RoundBlockedHoursStep, { CalendarSection } from "./RoundBlockedHoursStep";
@@ -53,11 +53,12 @@ export function stableStringify(value) {
 function stableInputs(s) {
   try { return stableStringify(JSON.parse(s)); } catch { return s; }
 }
-// Two planInputs differing only in the school list (index 7).
+// Two planInputs differing only in the school list (index 7) or the גפן+שוטף choices (11, 12 —
+// missing in drafts saved before them): the answers are per school and part, still valid.
 function onlySchoolsChanged(a, b) {
   try {
     const [x, y] = [JSON.parse(a), JSON.parse(b)];
-    x[7] = y[7] = null;
+    for (const i of [7, 11, 12, 13]) x[i] = y[i] = null;
     return stableStringify(x) === stableStringify(y);
   } catch { return false; }
 }
@@ -130,10 +131,15 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const [planOverlaps, setPlanOverlaps] = useState([]);
   const [planMonths, setPlanMonths] = useState([]); // the round's months: [{month, start, end}]
   const [planLoading, setPlanLoading] = useState(planMode === "plan");
+  const [planLoadedFor, setPlanLoadedFor] = useState(null); // the planInputs the rows on screen were loaded for
   const [planError, setPlanError] = useState("");
   const [planAnswers, setPlanAnswers] = useState(saved.planAnswers || {});
   // {school_id: reason} — schools moved by hand to "דורשים התייחסות" (kept in the draft).
   const [planFlags, setPlanFlags] = useState(saved.planFlags || {});
+  // Schools with no meeting in the round confirmed as needing none ({school_id: bool}, RoundPlanStep).
+  const [zeroOk, setZeroOk] = useState(saved.zeroOk || {});
+  // Editing a round: its schools with no meeting were confirmed when it was created.
+  const zeroDefault = useMemo(() => new Set(round?.school_ids || []), [round]);
   const [planTodoCount, setPlanTodoCount] = useState(0);
   // What counts as a meeting in this round: a new one follows the org's rule unless changed here
   // (customRule); an org with no rule yet sets one now. A round from before the rules has none.
@@ -142,6 +148,11 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const [customRule, setCustomRule] = useState(round?.meeting_rules?.rule || saved.customRule || null);
   const [ruleOverride, setRuleOverride] = useState(!!(round?.meeting_rules?.override || saved.ruleOverride));
   const [saveOrgRule, setSaveOrgRule] = useState(saved.saveOrgRule ?? true);
+  // "רק לפי תוכנית העבודה" (2026-12-09): the round asks exactly the work plan's meetings for its dates —
+  // no rule, nothing from before it, no questions (meeting_rules {plan_only}). A new round starts with
+  // it; a draft saved before the choice existed keeps what it had (its own answers / the org's rule).
+  const [planOnly, setPlanOnly] = useState(round ? !!round.meeting_rules?.plan_only : saved.planOnly ?? !Object.keys(saved).length);
+  const roundPlanOnly = !!round?.meeting_rules?.plan_only;
   const [decisions, setDecisions] = useState(saved.decisions || {}); // {meeting_id: bool} — unclear meetings
   const [excludedIds, setExcludedIds] = useState(() => new Set(round?.excluded_school_ids || saved.excludedIds || []));
   // In-person months in the plans pre-mark schools in "אילוצים" — once, for a new round only.
@@ -333,53 +344,63 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   // One meeting's field days for its month, from the "ימי שטח" board: change = {days (what the
   // school may book), offer (the dates its row offers it), hours / offerHours ({date: [from, to]})}
   // — each optional; what's missing stays as it is.
+  // A combined גפן+שוטף meeting ("gefen_current" on the board, or one of its parts) — both parts.
   function assignFieldDays(key, change) {
     const [sid, part, month] = key.split("|");
     setPlanAnswers(prev => {
       const row = planRows.find(r => r.school_id === sid);
-      const a = prev[sid]?.[part] || {};
-      const base = field => a[field] ?? row?.parts?.[part]?.[field];
-      const next = { ...a };
-      const currentDays = base("field_days") ?? {};
-      if (change.days) next.field_days = { ...currentDays, [month]: change.days };
-      if (change.offer) next.field_day_offer = { ...(base("field_day_offer") ?? currentDays), [month]: change.offer };
-      if (change.hours) next.field_day_hours = { ...(base("field_day_hours") ?? {}), [month]: change.hours };
-      if (change.offerHours) next.field_day_offer_hours = { ...(base("field_day_offer_hours") ?? {}), [month]: change.offerHours };
-      return { ...prev, [sid]: { ...(prev[sid] || {}), [part]: next } };
+      if (!row) return prev;
+      const lead = sameParts(row, part)[0];
+      if (!row.parts?.[lead]) return prev;
+      const patch = {};
+      if (change.days) patch.field_days = { ...partFieldDays(row, lead, prev), [month]: change.days };
+      if (change.offer) patch.field_day_offer = { ...partFieldDayOffer(row, lead, prev), [month]: change.offer };
+      if (change.hours) patch.field_day_hours = { ...partFieldDayHours(row, lead, prev), [month]: change.hours };
+      if (change.offerHours) patch.field_day_offer_hours = { ...partFieldDayOfferHours(row, lead, prev), [month]: change.offerHours };
+      return withPatch(prev, row, lead, patch);
     });
   }
   // "הצעות לחיסכון בנסיעות" → "להקדים": one meeting of `from` moves to `to`, in person, on that field day.
   // Like any change in the table, it is saved with the round.
+  // A combined meeting ("gefen_current") moves in both of its parts; a part's own extra one in that part.
   function moveMeeting(sid, part, from, to, day) {
     setPlanAnswers(prev => {
       const row = planRows.find(r => r.school_id === sid);
-      if (!row?.parts?.[part]) return prev;
-      const months = { ...(partMonths(row, part, prev) || {}) };
-      if (!(Number(months[from]) > 0)) return prev;
-      months[from] = Number(months[from]) - 1;
-      months[to] = Number(months[to] || 0) + 1;
-      if (!months[from]) delete months[from];
+      const movers = part === "gefen_current" ? ["gefen", "current"] : [part];
+      if (!row || movers.some(p => !row.parts?.[p])) return prev;
+      const lead = sameParts(row, movers[0])[0];
+      let next = prev;
+      for (const p of movers) {
+        const months = { ...(partMonths(row, p, prev) || {}) };
+        if (!(Number(months[from]) > 0)) return prev;
+        months[from] = Number(months[from]) - 1;
+        months[to] = Number(months[to] || 0) + 1;
+        if (!months[from]) delete months[from];
+        next = { ...next, [sid]: { ...(next[sid] || {}), [p]: { ...(next[sid]?.[p] || {}), months, planned_in: undefined } } };
+      }
       // The moved meeting was one of `from`'s in-person ones: one less there, one more in `to`.
-      const counts = partPhysicalCounts(row, part, prev);
-      const fromLeft = Math.min((counts[from] || 0) - 1, Number(months[from] || 0));
-      const physical = [...new Set([...partPhysical(row, part, prev).filter(m => m !== from || fromLeft > 0), to])];
+      const counts = partPhysicalCounts(row, lead, prev);
+      const leftInFrom = Math.max(...sameParts(row, lead).map(p => Number(partMonths(row, p, next)?.[from] || 0)));
+      const fromLeft = Math.min((counts[from] || 0) - 1, leftInFrom);
+      const physical = [...new Set([...partPhysical(row, lead, prev).filter(m => m !== from || fromLeft > 0), to])];
       const add = (map, m) => ({ ...map, [m]: [...new Set([...(map[m] || []), day])].sort() });
-      const days = add(partFieldDays(row, part, prev), to);
-      const offer = add(partFieldDayOffer(row, part, prev), to);
-      const marks = physicalPatch(row, part, prev, physical, { [from]: fromLeft, [to]: (counts[to] || 0) + 1 });
-      return { ...prev, [sid]: { ...(prev[sid] || {}), [part]: { ...(prev[sid]?.[part] || {}), months, ...marks, field_days: days, field_day_offer: offer } } };
+      const days = add(partFieldDays(row, lead, prev), to);
+      const offer = add(partFieldDayOffer(row, lead, prev), to);
+      const marks = physicalPatch(row, lead, next, physical, { [from]: fromLeft, [to]: (counts[to] || 0) + 1 });
+      return withPatch(next, row, lead, { ...marks, field_days: days, field_day_offer: offer });
     });
   }
   function makeRemote(schools, month) {
     setPlanAnswers(prev => {
-      const next = { ...prev };
+      let next = prev;
       for (const { school_id: sid, parts } of schools) {
         const row = planRows.find(r => r.school_id === sid);
         if (!row) continue;
         for (const part of parts) {
-          if (!row.parts?.[part]) continue;
-          const physical = partPhysical(row, part, next).filter(m => m !== month);
-          next[sid] = { ...(next[sid] || {}), [part]: { ...(next[sid]?.[part] || {}), ...physicalPatch(row, part, next, physical) } };
+          const lead = sameParts(row, part)[0];  // a combined meeting: both of its parts
+          if (!row.parts?.[lead]) continue;
+          const physical = partPhysical(row, lead, next).filter(m => m !== month);
+          next = withPatch(next, row, lead, physicalPatch(row, lead, next, physical));
         }
       }
       return next;
@@ -398,11 +419,12 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     name: name.trim() && startDate && endDate && startDate <= endDate && !hoursDirty && (round || workConfirm),
     schools: !audienceLoading && !audienceError && previewSchools.length > 0,
     need: type && (type !== "by_service" || (split && (!gcSameSchools.length || sameSplit))) && (!hasSixYear || type === "current" || stageScope) && planMode
-      && (customRule ? isRuleComplete(customRule) : round || orgRule),
+      && (planOnly || (customRule ? isRuleComplete(customRule) : (round && !roundPlanOnly) || orgRule)),
     advisors: exclusions !== undefined && (round || !!calendar.answer),
     // "דורשים התייחסות" must be empty (RoundPlanStep reports it; the number check stays for safety).
     plan: !planLoading && !planError && planActiveRows.length > 0 && planActiveRows.every(r => !missingParts(r, planAnswers).length)
-      && planActiveRows.every(r => ["ok", "none"].includes(schoolZone(r, planAnswers, excludedIds, planFlags))) && planTodoCount === 0,
+      && planActiveRows.every(r => isSettled(schoolZone(r, planAnswers, excludedIds, planFlags, { zeroOk, zeroDefault, months: planMonths.map(x => x.month) })))
+      && planTodoCount === 0,
     constraints: hasPhysical === false || (hasPhysical === true && physicalIdsInRound.length > 0 && !visitorsMissing.length),
     fielddays: fieldDaysStatus.ok,
     capacity: capacityStatus.ok,
@@ -441,8 +463,10 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const planInputsRef = useRef(saved.planInputs ? stableInputs(saved.planInputs) : null);
   const [planReload, setPlanReload] = useState(0);
   const candidateIds = candidates.map(s => s.school_id);
+  // The last two (גפן+שוטף combined or separate, per school) change which schools have ONE combined
+  // meeting — the table is loaded again, but they keep their answers (onlySchoolsChanged).
   const planInputs = stableStringify([academicYear, startDate, endDate, type, split, stageScope, customScopes, [...candidateIds].sort(),
-    exclusions, customRule, ruleOverride]);
+    exclusions, customRule, ruleOverride, sameSplit, customGc, planOnly]);
   const planNeeded = planMode === "plan" && ["plan", "fielddays", "capacity", "summary"].includes(stepKey);
   function planBody(extra) {
     return {
@@ -464,11 +488,20 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     setPlanLoading(true);
     setPlanError("");
     axios.post("/rounds/plan-preview", planBody({}))
-      .then(r => { if (!stale) { setPlanRows(r.data?.schools || []); setPlanOverlaps(r.data?.overlaps || []); setPlanMonths(r.data?.months || []); setPlanLoading(false); } })
+      .then(r => { if (!stale) { setPlanRows(r.data?.schools || []); setPlanOverlaps(r.data?.overlaps || []); setPlanMonths(r.data?.months || []); setPlanLoading(false); setPlanLoadedFor(planInputs); } })
       .catch(() => { if (!stale) { setPlanError("טעינת תוכניות העבודה נכשלה."); setPlanLoading(false); } });
     return () => { stale = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planNeeded, planInputs, audienceLoading, audienceError, planReload]);
+  // The table's meetings are known only once its rows came back for what's on screen now. Until
+  // then "ימי שטח" / "היצע מול ביקוש" would check an empty round and say "✓ everything is fine"
+  // (and let "הבא" through) — they wait instead.
+  const planReady = !audienceLoading && !audienceError && !planLoading && !planError && planLoadedFor === planInputs;
+  useEffect(() => {
+    if (planReady) return;
+    setFieldDaysStatus({ ok: false, loading: true });
+    setCapacityStatus({ ok: false, loading: true });
+  }, [planReady]);
 
   // Schools whose plan has an in-person month inside the round (🏫).
   const planPhysicalIds = useMemo(
@@ -548,6 +581,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   }
 
   function rulesPayload() {
+    if (planOnly) return { plan_only: true };
     return customRule ? { rule: cleanRule(customRule), override: ruleOverride } : null;
   }
 
@@ -643,7 +677,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
         physical_visitors: hasPhysical && planMode !== "plan" ? physicalVisitors : {},
         advisor_exclusions: exclusions || {},
         part_additions: type === "by_service" ? partAdditions : {},
-        ...(customRule ? { meeting_rules: rulesPayload() } : {}),
+        ...(planOnly || customRule ? { meeting_rules: rulesPayload() } : {}),
         excluded_school_ids: [...excludedIds],
         ...(planMode === "plan" ? { school_plan: planPayload(planRows, planAnswers, excludedIds) } : {}),
         ...(planMode === "plan" && !round ? { capacity_acked_short: capacityStatus.ackedShort || [] } : {}),
@@ -661,7 +695,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
         );
         return;
       } else {
-        if (customRule && orgRule === null && canSaveOrgRule && saveOrgRule) {
+        if (!planOnly && customRule && orgRule === null && canSaveOrgRule && saveOrgRule) {
           await axios.put("/org-settings/meeting-rules", { rule: cleanRule(customRule) });
         }
         res = await axios.post("/rounds/", {
@@ -688,7 +722,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     name, academicYear, startDate, endDate, audienceMode, groups, manualIds, manualAddIds, excludedIds: [...excludedIds],
     requirement: { meeting_service_type: type, gefen_current_split: split, count_per_school: count, stage_scope: stageScope, stage_scope_by_school: scopeBySchool,
       gefen_current_same_split: sameSplit, gefen_current_split_by_school: gcBySchool },
-    planMode, planAnswers, planFlags, decisions, customRule, ruleOverride, saveOrgRule, hasPhysical, physicalIds, physicalVisitors,
+    planMode, planAnswers, planFlags, zeroOk, decisions, customRule, ruleOverride, saveOrgRule, planOnly, hasPhysical, physicalIds, physicalVisitors,
     capacityAcks, workConfirm, calendar, partAdditions, stepsV: 2,
   };
   const snapshot = JSON.stringify(payload);
@@ -757,10 +791,11 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     const out = { total: 0, byPart: {}, added: 0, left: 0 };
     for (const row of planRows) {
       if (excludedIds.has(row.school_id)) continue;
-      for (const part of Object.keys(row.parts)) {
-        const n = partTotal(row, part, planAnswers) || 0;
+      for (const [type, n] of Object.entries(rowMeetings(row, planAnswers))) {
         out.total += n;
-        out.byPart[part] = (out.byPart[part] || 0) + n;
+        out.byPart[type] = (out.byPart[type] || 0) + n;
+      }
+      for (const part of Object.keys(row.parts)) {
         if (row.parts[part].carried > 0) out[partAnswer(row, part, planAnswers).offer ? "added" : "left"] += row.parts[part].carried;
       }
     }
@@ -807,6 +842,8 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
       {gcDiffSchools.length > 0 && gcSameSchools.length > 0 && "; "}
       {gcSameSchools.length > 0 && <>אותו יועץ — {sameSplit === "separate" ? "פגישות נפרדות" : "פגישה משותפת אחת"}{gcCustomCount("same") > 0 && ` (${gcCustomCount("same")} בהתאמה אישית)`}</>}
     </>}</> },
+    { key: "need", text: planOnly ? <>מה נחשב פגישה: <b>{planMode === "fixed" ? "כל פגישה בתקופת הסבב" : "רק לפי תוכנית העבודה"}</b> (לא בודקים מה היה לפני הסבב)</>
+      : <>מה נחשב פגישה: {ruleSummary(customRule || orgRule || {}) || "לפי הכלל שנקבע"}</> },
     { key: "advisors", text: !Object.keys(exclusions || {}).length ? "אין יועצים שקובעים לעצמם"
       : Object.keys(exclusions).length === 1 ? "יועץ אחד קובע לעצמו" : `${Object.keys(exclusions).length} יועצים קובעים לעצמם` },
     planMode === "plan"
@@ -817,6 +854,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
       : { key: "need", text: <><b>{count === 1 ? "פגישה אחת" : `${count} פגישות`}</b> לכל בית ספר</> },
     planMode === "plan"
       ? { key: "fielddays", text: (() => {
+          if (fieldDaysStatus.loading) return "טוען את ימי השטח...";
           const schools = Object.keys(fieldMeetings).length;
           if (!schools) return "כל הפגישות מרחוק";
           const n = fieldDaysStatus.meetings || 0;
@@ -825,6 +863,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
       : { key: "constraints", text: hasPhysical ? <><b>{physicalIdsInRound.length} בתי ספר</b> בפגישה פיזית</> : "כל הפגישות מרחוק" },
     ...(planMode === "plan" ? [{ key: "capacity", text: (() => {
       const { short = 0, unknown = 0, risk = 0, advisors = 0 } = capacityStatus;
+      if (capacityStatus.loading) return "היצע מול ביקוש: בודק...";
       if (!advisors) return "היצע מול ביקוש: אין מה לבדוק";
       if (!short && !unknown) return <>היצע מול ביקוש: <b>לכל {advisors === 1 ? "היועץ" : `${advisors} היועצים`} יש מספיק זמן</b>{risk > 0 && ` · ${risk} כמעט מלאים`}</>;
       return <>היצע מול ביקוש: {short > 0 && <b>{short === 1 ? "חוסר אחד" : `${short} חוסרים`}</b>}{short > 0 && unknown > 0 && " · "}{unknown > 0 && <b>{unknown === 1 ? "יומן אחד לא נקרא" : `${unknown} יומנים לא נקראו`}</b>} — אושר להמשיך</>;
@@ -1024,15 +1063,30 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
               )}
 
               {/* Always open: what counts as a meeting matters. */}
-              {(!round || customRule) && (
+              {(!round || customRule || roundPlanOnly) && (
                 <div role="group" aria-labelledby="need-rule"
-                  className={`${NEED_BOX} ${attempted && (customRule ? !isRuleComplete(customRule) : !round && !orgRule) ? "border-red-500!" : ""}`}>
-                  <h3 id="need-rule" className="text-sm text-black">
+                  className={`${NEED_BOX} ${attempted && !planOnly && (customRule ? !isRuleComplete(customRule) : (!round || roundPlanOnly) && !orgRule) ? "border-red-500!" : ""}`}>
+                  <h3 id="need-rule" className="text-sm text-black"><b>איך לקבוע כמה פגישות לבקש מכל בית ספר?</b></h3>
+                  <div role="radiogroup" aria-labelledby="need-rule" className="flex flex-col gap-2">
+                    {[[true, planMode === "fixed" ? "כל פגישה בתקופת הסבב נחשבת (מומלץ)" : "רק לפי תוכנית העבודה (מומלץ)",
+                      planMode === "fixed"
+                        ? "כל פגישה שנקבעה או התקיימה בתאריכי הסבב נחשבת, בכל אורך. לא בודקים מה היה לפני הסבב."
+                        : "בית הספר יתבקש לכל פגישה שכתובה בתוכנית העבודה שלו לתקופת הסבב. לא בודקים מה היה לפני הסבב. פגישה שכבר נקבעה בתוך תקופת הסבב נחשבת, ולא תתבקש שוב."],
+                      [false, "לבדוק גם מה היה לפני הסבב", "עונים על כמה שאלות: אילו פגישות לספור, ומה לעשות כשלפני הסבב חסרו פגישות או היו יותר."]].map(([v, title, text]) => (
+                      <label key={String(v)} htmlFor={`need-plan-only-${v}`}
+                        className={`flex items-start gap-2 rounded-xl border px-3 py-2 cursor-pointer ${planOnly === v ? "border-blue-500 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>
+                        <input id={`need-plan-only-${v}`} type="radio" name="need-plan-only" checked={planOnly === v} onChange={() => setPlanOnly(v)} className="mt-1 accent-blue-600" />
+                        <span><b className="block text-slate-900">{title}</b><span className="text-sm text-slate-700">{text}</span></span>
+                      </label>
+                    ))}
+                  </div>
+                  {!planOnly && (<>
+                  <h4 className="text-sm text-black mt-2">
                     <b>אילו פגישות המערכת תספור בסבב הזה? </b>
                     {customRule ? null
                       : orgRule === undefined ? "טוען..." : orgRule === false ? "הטעינה נכשלה. אפשר לקבוע לסבב הזה."
                       : orgRule ? `לפי מה שהארגון קבע: ${ruleSummary(orgRule)}` : <span className="text-red-600">לפני שממשיכים צריך לקבוע פעם אחת. הבחירה תישמר לסבבים הבאים.</span>}
-                  </h3>
+                  </h4>
                   {/* Shown open with the organization's answers; changing one makes it this round's own rule. */}
                   <div id="round-rule" className="flex flex-col gap-3">
                     {orgRule === undefined ? null : (
@@ -1062,6 +1116,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
                       </>
                     )}
                   </div>
+                  </>)}
                 </div>
               )}
             </div>
@@ -1082,10 +1137,17 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
               onDecide={decideMeeting} decideError={decideError} onRetry={() => setPlanReload(n => n + 1)}
               academicYear={academicYear} startDate={startDate} months={planMonths} onSchoolChanged={reloadPlanSchool}
               flags={planFlags} setFlags={setPlanFlags} onTodoCount={setPlanTodoCount}
+              zeroOk={zeroOk} setZeroOk={setZeroOk} zeroDefault={zeroDefault}
               canAddParts={type === "by_service"} partAdditions={partAdditions} onPartAddition={setPartAddition} orgUsers={orgUsers} />
           )}
 
-          {planMode === "plan" && ["fielddays", "summary"].includes(stepKey) && (
+          {planMode === "plan" && ["fielddays", "capacity"].includes(stepKey) && !planReady && (
+            planError || audienceError
+              ? <p role="alert" className="bg-red-50 text-red-800 rounded-lg px-3 py-2">{planError || "טעינת בתי הספר נכשלה."} <button type="button" className="underline" onClick={() => (planError ? setPlanReload(n => n + 1) : setAudienceRetry(n => n + 1))}>לנסות שוב</button></p>
+              : <p role="status" aria-label="טוען את הפגישות של הסבב" className="text-slate-600">טוען את הפגישות של הסבב…</p>
+          )}
+
+          {planMode === "plan" && planReady && ["fielddays", "summary"].includes(stepKey) && (
             <div className={stepKey === "fielddays" ? "" : "hidden"}>
               <FieldDaysStep meetings={fieldMeetings} onStatus={setFieldDaysStatus} onMakeRemote={makeRemote} onAssign={assignFieldDays} onMoveMeeting={moveMeeting} onHoursPerDay={setFieldHoursPerDay}
                 body={{ academic_year: academicYear, start_date: startDate, end_date: endDate, requirement: requirementPayload(), advisor_exclusions: exclusions || {}, part_additions: partAdditions }} />
@@ -1100,7 +1162,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
             </div>
           )}
 
-          {planMode === "plan" && ["capacity", "summary"].includes(stepKey) && (
+          {planMode === "plan" && planReady && ["capacity", "summary"].includes(stepKey) && (
             // Kept on the summary too, so its line there has the result.
             <div className={stepKey === "capacity" ? "" : "hidden"}>
               <CapacityStep meetings={planPayload(planRows, planAnswers, excludedIds)} hoursPerDay={fieldHoursPerDay} calendarTaskId={calendar.taskId}

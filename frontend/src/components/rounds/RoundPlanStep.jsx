@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import axios from "axios";
 import { formatDateDMY, MEETING_SERVICE_TYPE_LABELS } from "../tasks/taskShared";
 import { PLAN_TYPES, spreadPlan } from "../../constants/meetingPlan";
@@ -8,6 +9,7 @@ import MeetingPlanModal from "../meetingPlan/MeetingPlanModal";
 import RowActionsMenu from "../RowActionsMenu";
 import SchoolYearMeetingsModal from "./SchoolYearMeetingsModal";
 import { PLAN_PART_LABELS, schoolTitle, useNarrow } from "./roundsShared";
+import { ColumnHeaderFilter, buildRowComparator, describeColumnFilter, passesAllColumnFilters } from "../table/columnFilters";
 
 // "כמה פגישות לכל בית ספר" — the step of a round "לפי תוכנית העבודה" (RoundSetupScreen). Each
 // school's number of meetings in the round comes from its card's plan (POST /rounds/plan-preview);
@@ -66,10 +68,57 @@ export function missingParts(row, answers) {
   });
 }
 
+// {type: meetings} the round asks of one school: per part, except that a combined meeting counts
+// once — its shared meetings under "gefen_current", each part's own extra ones under that part
+// (with the meetings missing from before the round that were asked).
+export function rowMeetings(row, answers) {
+  const out = {};
+  const add = (k, n) => { if (n) out[k] = (out[k] || 0) + n; };
+  const parts = Object.keys(row.parts);
+  const both = combinedRow(row) && partMonths(row, "gefen", answers) && partMonths(row, "current", answers);
+  for (const part of parts) {
+    if (both && (part === "gefen" || part === "current")) continue;
+    add(part, partTotal(row, part, answers) || 0);
+  }
+  if (both) {
+    const g = partMonths(row, "gefen", answers), c = partMonths(row, "current", answers);
+    for (const m of new Set([...Object.keys(g), ...Object.keys(c)])) {
+      const a = Number(g[m] || 0), b = Number(c[m] || 0);
+      add("gefen_current", Math.min(a, b));
+      add("gefen", a - Math.min(a, b));
+      add("current", b - Math.min(a, b));
+    }
+    const carried = part => (partAnswer(row, part, answers).offer ? row.parts[part].carried || 0 : 0);
+    const cg = carried("gefen"), cc = carried("current");
+    add("gefen_current", Math.min(cg, cc));
+    add("gefen", cg - Math.min(cg, cc));
+    add("current", cc - Math.min(cg, cc));
+  }
+  return out;
+}
+
+// A school whose גפן and שוטף are ONE combined meeting in this round (plan-preview's `combined`):
+// the table shows them as one cell and both parts always get the same settings (🏫 and how many,
+// field days, hours) — read merged, written to both (sameParts). Its numbers stay per part: what
+// both have in a month is combined, the rest of each is a meeting of that part alone (the server's
+// meeting_plan.combined_split).
+export const combinedRow = row => !!row?.combined && !!row.parts?.gefen && !!row.parts?.current;
+export function sameParts(row, part) {
+  return combinedRow(row) && ["gefen", "current", "gefen_current"].includes(part) ? ["gefen", "current"] : [part];
+}
+const mergedOf = (row, part, read) => {
+  const parts = sameParts(row, part);
+  return parts.length > 1 ? parts.map(read) : null;
+};
+
 // What the server gets: every part's number and offer/defer answer.
 // The months of a part held in person (🏫): what the manager marked, else what the round saved,
 // else the card's 🏫 months — only months that still have a meeting of it.
 export function partPhysical(row, part, answers) {
+  const both = mergedOf(row, part, p => ownPhysical(row, p, answers));
+  return both ? [...new Set(both.flat())].sort() : ownPhysical(row, part, answers);
+}
+function ownPhysical(row, part, answers) {
   const p = row.parts[part];
   const a = answers[row.school_id]?.[part] || {};
   const marked = a.physical !== undefined ? a.physical : (p.physical ?? p.physical_months ?? []);
@@ -80,13 +129,20 @@ export function partPhysical(row, part, answers) {
 // How many of each 🏫 month's meetings are in person ({"MM": k}, never above the month's meetings):
 // the count set for it; without one — all of them in a round saved before the count existed, else 1.
 export function partPhysicalCounts(row, part, answers) {
+  const both = mergedOf(row, part, p => ownPhysicalCounts(row, p, answers));
+  if (!both) return ownPhysicalCounts(row, part, answers);
+  const out = {};
+  for (const counts of both) for (const [m, k] of Object.entries(counts)) out[m] = Math.max(out[m] || 0, k);
+  return out;
+}
+function ownPhysicalCounts(row, part, answers) {
   const p = row.parts[part];
   const a = answers[row.school_id]?.[part] || {};
   const months = partMonths(row, part, answers);
   const counts = (a.physical !== undefined ? a.physical_counts : p.physical_counts) || {};
   const legacyAll = a.physical !== undefined ? a.physical_counts === undefined : Array.isArray(p.physical);
   const out = {};
-  for (const m of partPhysical(row, part, answers)) {
+  for (const m of ownPhysical(row, part, answers)) {
     const n = months ? Number(months[m]) || 0 : 1;
     const k = counts[m] != null ? Number(counts[m]) : legacyAll ? n : 1;
     out[m] = Math.max(1, Math.min(k, n));
@@ -102,22 +158,52 @@ export function physicalPatch(row, part, answers, physical, counts = {}) {
 
 // The field days each in-person month of a part may be booked on ({"MM": [dates]}, the "ימי שטח"
 // board): what the manager assigned, else what the round saved.
+// {"MM": [dates]} of both parts of a combined meeting together (the server reads them so too).
+const unionDays = maps => {
+  const out = {};
+  for (const map of maps) for (const [m, ds] of Object.entries(map || {})) out[m] = [...new Set([...(out[m] || []), ...(ds || [])])].sort();
+  return out;
+};
+const mergeHours = maps => {
+  const out = {};
+  for (const map of maps) for (const [m, byDay] of Object.entries(map || {})) out[m] = { ...(out[m] || {}), ...(byDay || {}) };
+  return out;
+};
 export function partFieldDays(row, part, answers) {
+  const both = mergedOf(row, part, p => ownFieldDays(row, p, answers));
+  return both ? unionDays(both) : ownFieldDays(row, part, answers);
+}
+function ownFieldDays(row, part, answers) {
   const a = answers[row.school_id]?.[part] || {};
   return a.field_days !== undefined ? a.field_days : (row.parts[part].field_days || {});
 }
 // The dates offered to a meeting on the "ימי שטח" board (its row's dates) — the supply its
 // field_days are picked from. Without one (older drafts/rounds): its field_days.
 export function partFieldDayOffer(row, part, answers) {
+  const both = mergedOf(row, part, p => ownFieldDayOffer(row, p, answers));
+  return both ? unionDays(both) : ownFieldDayOffer(row, part, answers);
+}
+function ownFieldDayOffer(row, part, answers) {
   const a = answers[row.school_id]?.[part] || {};
-  return a.field_day_offer ?? row.parts[part].field_day_offer ?? partFieldDays(row, part, answers);
+  return a.field_day_offer ?? row.parts[part].field_day_offer ?? ownFieldDays(row, part, answers);
 }
 // Hours of those dates ({"MM": {"YYYY-MM-DD": ["HH:MM", "HH:MM"]}}): the row's, and the school's own.
 export function partFieldDayOfferHours(row, part, answers) {
-  return answers[row.school_id]?.[part]?.field_day_offer_hours ?? row.parts[part].field_day_offer_hours ?? {};
+  const read = p => answers[row.school_id]?.[p]?.field_day_offer_hours ?? row.parts[p].field_day_offer_hours ?? {};
+  const both = mergedOf(row, part, read);
+  return both ? mergeHours(both) : read(part);
 }
 export function partFieldDayHours(row, part, answers) {
-  return answers[row.school_id]?.[part]?.field_day_hours ?? row.parts[part].field_day_hours ?? {};
+  const read = p => answers[row.school_id]?.[p]?.field_day_hours ?? row.parts[p].field_day_hours ?? {};
+  const both = mergedOf(row, part, read);
+  return both ? mergeHours(both) : read(part);
+}
+// One answer patch written to every part it belongs to (both parts of a combined meeting).
+export function withPatch(answers, row, part, patch) {
+  const sid = row.school_id;
+  const mine = { ...(answers[sid] || {}) };
+  for (const p of sameParts(row, part)) mine[p] = { ...(mine[p] || {}), ...patch };
+  return { ...answers, [sid]: mine };
 }
 
 // The in-person meetings for the "ימי שטח" step: {school_id: {part: {months, physical, field_days, field_day_offer,
@@ -179,17 +265,58 @@ function clarifyItems(row, answers) {
   return out;
 }
 
-// none | noplan | clarify | zero (0 meetings in the round — such a school must be taken out of the
-// round instead) | flagged (moved to "דורשים התייחסות" by hand, flags = {school_id: reason}) | ok.
-export function schoolZone(row, answers, excludedIds, flags = {}) {
+const ACADEMIC_ORDER = ["09", "10", "11", "12", "01", "02", "03", "04", "05", "06", "07", "08"];
+// The card's work plan for the whole year of one part ({"MM": n}, plan-preview's card_year).
+const cardYear = (row, part) => row.card_year?.[part] || null;
+const yearTotal = months => Object.values(months || {}).reduce((s, n) => s + (Number(n) || 0), 0);
+// The months of a part's work plan, in words ("נובמבר, מרץ, יולי").
+export function planMonthsText(row, part) {
+  const y = cardYear(row, part);
+  const list = ACADEMIC_ORDER.filter(m => Number(y?.[m]) > 0).map(m => MONTH_NAMES[m]);
+  return list.length ? list.join(", ") : "אין פגישות בתוכנית העבודה";
+}
+// "כדאי לבדוק": a part the round asks whose yearly allocation on the card isn't what its work plan
+// adds up to (either way) — a typing mistake in one of them is likely. No allocation / no plan = no check.
+export function allocationMismatch(row) {
+  return Object.keys(row.parts).filter(part => {
+    const allocation = Number(row.allocations?.[part] ?? row.parts[part].allocation);
+    const planned = yearTotal(cardYear(row, part));
+    return cardYear(row, part) && allocation > 0 && planned > 0 && planned !== allocation;
+  }).map(part => ({ part, allocation: Number(row.allocations?.[part] ?? row.parts[part].allocation), planned: yearTotal(cardYear(row, part)) }));
+}
+// The parts booked by advisors who schedule their own meetings that have a meeting in the round's months.
+function selfPartsInRound(row, roundMonths) {
+  return Object.keys(row.separate_parts || {}).filter(part => roundMonths.some(m => Number(cardYear(row, part)?.[m]) > 0));
+}
+
+// none | noplan | clarify | check / zero / self / zero_ok (0 meetings asked in the round) | flagged
+// (moved to "דורשים התייחסות" by hand, flags = {school_id: reason}) | ok.
+// 0 meetings: "check" = its allocation and work plan disagree (maybe a mistake — looked at one by one);
+// "zero" = its work plan has no meeting in the round's months (confirmed by "אישור" / "אישור לכולם",
+// or a number is typed in) — also any 0 school moved there by hand; "self" = its meetings in the round
+// are all booked by advisors who schedule their own (nothing to ask — straight to "לא צריכים פגישה");
+// "zero_ok" = confirmed as needing none. ctx = {zeroOk: {school_id: bool}, zeroDefault (an existing
+// round: its 0 schools were confirmed when it was created), months: the round's "MM"s}.
+export function schoolZone(row, answers, excludedIds, flags = {}, ctx = {}) {
   if (excludedIds.has(row.school_id) || !Object.keys(row.parts).length) return "none";
   if (missingParts(row, answers).length) return "noplan";
   if (clarifyItems(row, answers).some(i => i.open && !i.soft)) return "clarify";
-  if (!Object.keys(row.parts).some(part => partTotal(row, part, answers) > 0)) return "zero";
+  if (!Object.keys(row.parts).some(part => partTotal(row, part, answers) > 0)) {
+    // zeroDefault = the schools an existing round already had (a school joining it now is looked at).
+    const ok = ctx.zeroOk?.[row.school_id] ?? !!ctx.zeroDefault?.has?.(row.school_id);
+    if (ok && flags[row.school_id] === undefined) return "zero_ok";
+    if (allocationMismatch(row).length) return "check";
+    if (flags[row.school_id] !== undefined) return "zero";
+    if (selfPartsInRound(row, ctx.months || []).length) return "self";
+    return "zero";
+  }
   if (flags[row.school_id] !== undefined) return "flagged";
   return "ok";
 }
-const ZONE_ORDER = ["noplan", "clarify", "zero", "flagged", "ok"];
+// Nothing left to do about the school: in "תקינים", or in "לא צריכים פגישה".
+export const isSettled = zone => ["ok", "none", "self", "zero_ok"].includes(zone);
+const isNoneZone = zone => ["none", "self", "zero_ok"].includes(zone);
+const ZONE_ORDER = ["noplan", "clarify", "check", "zero", "flagged", "ok"];
 
 // The border between the areas: the "תקינים" area's share in percent, remembered per browser.
 const SPLIT_KEY = "roundPlanSplit";
@@ -197,8 +324,15 @@ const SPLIT_MIN = 25, SPLIT_MAX = 75, SPLIT_DEFAULT = 45;
 const clampSplit = v => Math.max(SPLIT_MIN, Math.min(SPLIT_MAX, v));
 const ORDERED_PARTS = ["gefen", "current", "district", "takuma"];
 
-function noneReason(row, excludedIds) {
+function noneReason(row, excludedIds, zone) {
   if (excludedIds.has(row.school_id)) return "הוצא מהסבב הזה.";
+  if (zone === "zero_ok") {
+    return `אין לו פגישה בתאריכי הסבב לפי תוכנית העבודה (${Object.keys(row.parts).map(part => `${PLAN_PART_LABELS[part]}: ${planMonthsText(row, part)}`).join(" · ")}).`;
+  }
+  if (zone === "self") {
+    const others = Object.keys(row.parts).map(part => `${PLAN_PART_LABELS[part]}: אין פגישה בתאריכי הסבב`).join(" · ");
+    return `${Object.entries(row.separate_parts || {}).map(([part, names]) => `${PLAN_PART_LABELS[part]} ייקבע מול ${(names || []).filter(Boolean).join(", ") || "היועץ"}`).join(" · ")} (קובעים לעצמם — שלב "יועצים"). ${others}.`;
+  }
   const separate = Object.entries(row.separate_parts || {}).filter(([, names]) => names.some(Boolean));
   if (separate.length) {
     return `${separate.map(([part, names]) => `${PLAN_PART_LABELS[part]} ייקבע מול ${names.filter(Boolean).join(", ")}`).join(" · ")} (היועצים קובעים בעצמם — שלב "יועצים").`;
@@ -206,6 +340,72 @@ function noneReason(row, excludedIds) {
   return row.card_service_type
     ? "היועצים שלו קובעים את הפגישות האלה בעצמם (שלב \"יועצים\"), או שהסבב לא צריך ממנו פגישה."
     : "בכרטיס שלו לא הוגדר סוג שירות לשנה הזו.";
+}
+
+// The tables' columns besides the months (filtered / sorted from their headers; shown per table by
+// "עמודות להצגה", remembered per browser). The advisor columns follow the meeting types of the table.
+const COLS_KEY = "roundPlanCols";
+function planColumns(partCols) {
+  return [
+    { key: "name", label: "בית ספר", fmt: "text", always: true },
+    { key: "symbol", label: "סמל מוסד", fmt: "text" },
+    { key: "city", label: "עיר", fmt: "text", hidden: true },
+    { key: "authority", label: "בעלות", fmt: "text", hidden: true },
+    { key: "district", label: "מחוז", fmt: "text", hidden: true },
+    { key: "service", label: "סוג שירות", fmt: "text" },
+    ...partCols.map(part => ({ key: `advisor_${part}`, label: `יועץ מלווה ${PLAN_PART_LABELS[part]}`, fmt: "textMulti", part })),
+  ];
+}
+const PROBLEMS_COL = { key: "problems", label: "בעיות", fmt: "textMulti", always: true };
+function loadShownCols() {
+  try { return JSON.parse(localStorage.getItem(COLS_KEY) || "{}") || {}; } catch { return {}; }
+}
+
+// "עמודות להצגה": checkboxes over the table (a portal, so the table's scroll box never cuts it).
+function ColumnsMenu({ area, cols, isShown, onToggle }) {
+  const [pos, setPos] = useState(null);
+  const btn = useRef(null);
+  const menu = useRef(null);
+  useEffect(() => {
+    if (!pos) return undefined;
+    const close = e => { if (!menu.current?.contains(e.target) && !btn.current?.contains(e.target)) setPos(null); };
+    const esc = e => { if (e.key === "Escape") { setPos(null); btn.current?.focus(); } };
+    // It floats (fixed): when the table or the page scrolls, it follows its button.
+    const onScroll = () => {
+      const r = btn.current?.getBoundingClientRect();
+      if (r) setPos(p => (p && (p.top !== r.bottom + 4 || p.left !== Math.max(8, r.left)) ? { top: r.bottom + 4, left: Math.max(8, r.left) } : p));
+    };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", esc);
+    document.addEventListener("scroll", onScroll, true);
+    menu.current?.querySelector("input")?.focus({ preventScroll: true });
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", esc);
+      document.removeEventListener("scroll", onScroll, true);
+    };
+  }, [!!pos]); // eslint-disable-line react-hooks/exhaustive-deps
+  function toggleOpen() {
+    if (pos) return setPos(null);
+    const r = btn.current.getBoundingClientRect();
+    setPos({ top: r.bottom + 4, left: Math.max(8, r.left) });
+  }
+  return (
+    <>
+      <button ref={btn} type="button" onClick={toggleOpen} aria-expanded={!!pos} aria-haspopup="true"
+        className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap">עמודות להצגה ▾</button>
+      {pos && createPortal(
+        <div ref={menu} role="group" aria-label="עמודות להצגה" dir="rtl" style={{ top: pos.top, left: pos.left }}
+          className="fixed z-[80] bg-white border border-slate-300 rounded-lg shadow-lg p-2 flex flex-col gap-1 text-sm min-w-[12rem]">
+          {cols.filter(c => !c.always).map(c => (
+            <label key={c.key} htmlFor={`plancol-${area}-${c.key}`} className="flex items-center gap-2 px-1 py-0.5 rounded hover:bg-slate-50 cursor-pointer">
+              <input id={`plancol-${area}-${c.key}`} type="checkbox" checked={isShown(c)} onChange={() => onToggle(c)} />
+              {c.label}
+            </label>
+          ))}
+        </div>, document.body)}
+    </>
+  );
 }
 
 // The ⋯ menu of a school's row: items = [[label, onClick]].
@@ -307,7 +507,7 @@ function AddPartDialog({ row, part, users, onAdd, onClose }) {
 
 export default function RoundPlanStep({ rows, loading, error, answers, setAnswers, excludedIds, setExcludedIds, overlaps, attempted, onDecide, decideError, onRetry,
   academicYear, startDate, months = [], onSchoolChanged, flags = {}, setFlags, onTodoCount,
-  canAddParts = false, partAdditions = {}, onPartAddition, orgUsers = [] }) {
+  canAddParts = false, partAdditions = {}, onPartAddition, orgUsers = [], zeroOk = {}, setZeroOk, zeroDefault = null }) {
   const narrow = useNarrow();
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState("todo"); // narrow screens: which of the two areas is shown
@@ -337,6 +537,12 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
   // After "הוסף בכל זאת": the month's cell it was clicked in, to type the number there. Waits for the
   // window to close (its focus trap gives the focus back first) and for the reloaded row.
   const [focusCell, setFocusCell] = useState(null);
+  const [extrasFor, setExtrasFor] = useState(null); // "sid-MM": the combined cell showing its "+ ... בלבד" counters
+  // Each table its own header filters / sort; shown columns per table ({ok|todo: {key: bool}}).
+  const [tableState, setTableState] = useState({ ok: { filters: {}, sort: [] }, todo: { filters: {}, sort: [] } });
+  const [openFilter, setOpenFilter] = useState({ ok: null, todo: null });
+  const [shownCols, setShownCols] = useState(loadShownCols);
+  useEffect(() => { try { localStorage.setItem(COLS_KEY, JSON.stringify(shownCols)); } catch { /* private window */ } }, [shownCols]);
   useEffect(() => {
     if (!focusCell) return;
     const t = setTimeout(() => {
@@ -349,11 +555,14 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
   const orderRef = useRef({ key: null, rank: {}, next: 0 }); // the "דורשים התייחסות" order (see below)
 
   const overlapIds = useMemo(() => new Set((overlaps || []).flatMap(o => o.shared_school_ids)), [overlaps]);
-  const zoneOf = r => schoolZone(r, answers, excludedIds, flags);
+  const zoneCtx = { zeroOk, zeroDefault, months: months.map(x => x.month) };
+  const zoneOf = r => schoolZone(r, answers, excludedIds, flags, zoneCtx);
+  // A 0 school ("zero" / "check") is confirmed by its own "אישור" — it then needs no meeting.
+  const zeroish = r => ["zero", "check"].includes(schoolZone(r, answers, excludedIds, flags, zoneCtx));
   // Nothing wrong with it but (maybe) a hand move — its "אישור" may take it to "תקינים".
-  const readyOf = r => schoolZone(r, answers, excludedIds) === "ok";
+  const readyOf = r => schoolZone(r, answers, excludedIds, {}, zoneCtx) === "ok";
   const active = rows.filter(r => !excludedIds.has(r.school_id));
-  const totalMeetings = active.reduce((sum, r) => sum + Object.keys(r.parts).reduce((s, part) => s + (partTotal(r, part, answers) || 0), 0), 0);
+  const totalMeetings = active.reduce((sum, r) => sum + Object.values(rowMeetings(r, answers)).reduce((s, n) => s + n, 0), 0);
   const partCols = ORDERED_PARTS.filter(part => rows.some(r => r.parts[part]));
   useEffect(() => {
     try { localStorage.setItem(SPLIT_KEY, String(Math.round(split))); } catch { /* private window */ }
@@ -366,8 +575,8 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
   useEffect(() => {
     const add = {};
     for (const r of rows) {
-      const now = schoolZone(r, answers, excludedIds, flags);
-      if (now !== "ok" && now !== "none" && placedMap[r.school_id] !== "todo") add[r.school_id] = "todo";
+      const now = schoolZone(r, answers, excludedIds, flags, zoneCtx);
+      if (!isSettled(now) && placedMap[r.school_id] !== "todo") add[r.school_id] = "todo";
       else if (now === "ok" && placedMap[r.school_id] === undefined && softOpen(r).length) add[r.school_id] = "todo";
     }
     if (Object.keys(add).length || placed.key !== rowKey) setPlaced({ key: rowKey, map: { ...placedMap, ...add } });
@@ -381,12 +590,20 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
     else confirmIds(ids);
   }
   function confirmIds(ids) {
+    const byIdNow = new Map(rows.map(r => [r.school_id, r]));
+    const zeros = ids.filter(id => byIdNow.get(id) && zeroish(byIdNow.get(id)));
+    if (zeros.length) setZeroOk?.(prev => ({ ...prev, ...Object.fromEntries(zeros.map(id => [id, true])) }));
     unflag(ids);
     place(ids, "ok");
   }
+  // "לבקש ממנו בכל זאת" (the "לא צריכים פגישה" window): back to "דורשים התייחסות" to type a number.
+  function askAnyway(r) {
+    setZeroOk?.(prev => ({ ...prev, [r.school_id]: false }));
+    flagRow(r.school_id, "לבקש פגישה למרות שאין לו פגישה בתאריכי הסבב");
+  }
   function areaOf(r) {
     const now = zoneOf(r);
-    if (now === "none") return "none";
+    if (isNoneZone(now)) return "none";
     return placedMap[r.school_id] === "todo" || now !== "ok" ? "todo" : "ok";
   }
   function place(ids, area) {
@@ -441,12 +658,35 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
   function togglePhysical(row, part, month) {
     const list = partPhysical(row, part, answers);
     const physical = list.includes(month) ? list.filter(m => m !== month) : [...list, month];
-    setPart(row.school_id, part, physicalPatch(row, part, answers, physical, { [month]: 1 })); // a new mark = one meeting
+    // a new mark = one meeting; a combined meeting's two parts always together
+    setAnswers(prev => withPatch(prev, row, part, physicalPatch(row, part, answers, physical, { [month]: 1 })));
   }
   // The counter next to 🏫: how many of the month's meetings are in person; 0 removes the mark.
   function setPhysicalCount(row, part, month, k) {
     if (k <= 0) return togglePhysical(row, part, month);
-    setPart(row.school_id, part, physicalPatch(row, part, answers, partPhysical(row, part, answers), { [month]: k }));
+    setAnswers(prev => withPatch(prev, row, part, physicalPatch(row, part, answers, partPhysical(row, part, answers), { [month]: k })));
+  }
+  // A combined גפן+שוטף meeting's numbers in a month: shared = combined meetings, gefen / current =
+  // each part's meetings on its own. Written back as each part's own number (shared + its extra).
+  function setCombined(row, month, change) {
+    const now = combinedCounts(row, month);
+    const clamp = n => Math.max(0, Math.min(9, Math.round(Number(n) || 0)));
+    const shared = clamp(change.shared ?? now.shared);
+    const totals = { gefen: shared + clamp(change.gefen ?? now.gefen), current: shared + clamp(change.current ?? now.current) };
+    setAnswers(prev => {
+      let next = prev;
+      for (const part of ["gefen", "current"]) {
+        const base = partMonths(row, part, next) || {};
+        next = { ...next, [row.school_id]: { ...(next[row.school_id] || {}),
+          [part]: { ...(next[row.school_id]?.[part] || {}), months: { ...base, [month]: totals[part] }, planned_in: undefined } } };
+      }
+      return next;
+    });
+  }
+  function combinedCounts(row, month) {
+    const g = Number(partMonths(row, "gefen", answers)?.[month] || 0);
+    const c = Number(partMonths(row, "current", answers)?.[month] || 0);
+    return { shared: Math.min(g, c), gefen: g - Math.min(g, c), current: c - Math.min(g, c), total: Math.max(g, c) };
   }
   function setPart(sid, part, patch) {
     setAnswers(prev => ({ ...prev, [sid]: { ...(prev[sid] || {}), [part]: { ...(prev[sid]?.[part] || {}), ...patch } } }));
@@ -558,6 +798,77 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
   const q = query.trim();
   const byId = new Map(rows.map(r => [r.school_id, r]));
   const matches = r => !q || `${r.school_name} ${r.symbol || ""} ${r.city || ""} ${r.authority || ""}`.includes(q);
+
+  // --- the tables' columns, header filters and sort --------------------------------------------
+  const allCols = planColumns(partCols);
+  const isShownCol = (area, c) => c.always || (shownCols[area]?.[c.key] ?? !c.hidden);
+  const shownOf = area => allCols.filter(c => isShownCol(area, c));
+  const metaOf = area => [...allCols, ...(area === "todo" ? [PROBLEMS_COL] : [])];
+  const userName = Object.fromEntries((orgUsers || []).map(u => [u.id, u.full_name || u.email || ""]));
+  // A part's advisors: the card's, or those chosen for a type added to this round only.
+  function advisorIds(r, part) {
+    const added = partAdditions[r.school_id]?.[part]?.advisor_ids;
+    return (r.card_defaults?.[part]?.advisor_ids?.length ? r.card_defaults[part].advisor_ids : added) || [];
+  }
+  const advisorNames = (r, part) => advisorIds(r, part).map(id => userName[id]).filter(Boolean);
+  function advisorCell(r, part) {
+    const names = advisorNames(r, part);
+    if (!names.length) return <span className="text-slate-400">—</span>;
+    const self = (r.separate_parts?.[part] || []).length > 0;
+    return <>{names.join(", ")}{self && <span className="block text-xs text-slate-600">(קובע לעצמו)</span>}</>;
+  }
+  const PROBLEM_TAGS = { noplan: "חסר מספר פגישות", clarify: "שאלה פתוחה", zero: "אין פגישה בתקופת הסבב", check: "כדאי לבדוק", flagged: "הועבר ידנית" };
+  // What a plain column shows (and filters by).
+  const cellText = (r, key) => (key === "service" ? MEETING_SERVICE_TYPE_LABELS[r.card_service_type] || "לא הוגדר"
+    : key === "name" ? r.school_name || "" : r[key] || "");
+  function filterValuesOf(r) {
+    const zone = zoneOf(r);
+    const fv = {
+      name: cellText(r, "name"), symbol: cellText(r, "symbol"), city: cellText(r, "city"), authority: cellText(r, "authority"),
+      district: cellText(r, "district"), service: cellText(r, "service"),
+      problems: [PROBLEM_TAGS[zone] || (readyOf(r) ? "מוכן לאישור" : null), ...(softOpen(r).length ? ["שאלה פתוחה"] : [])].filter(Boolean),
+    };
+    for (const part of partCols) fv[`advisor_${part}`] = advisorNames(r, part);
+    return fv;
+  }
+  // A filter on a column the table no longer has (e.g. a meeting type that left it) is ignored.
+  const liveFilters = area => Object.fromEntries(Object.entries(tableState[area].filters).filter(([k]) => metaOf(area).some(c => c.key === k)));
+  function areaRows(area) {
+    const st = { ...tableState[area], filters: liveFilters(area) };
+    const base = areas[area].filter(matches).map(r => ({ r, filterValues: filterValuesOf(r) }));
+    let out = base.filter(x => passesAllColumnFilters(x, st.filters, metaOf(area)));
+    if (st.sort.length) out = [...out].sort(buildRowComparator(st.sort, metaOf(area)));
+    return { base, list: out.map(x => x.r) };
+  }
+  const shown = { ok: areaRows("ok"), todo: areaRows("todo") };
+  // "סינונים פעילים · מוצגים X מתוך Y" over a filtered table (like the home screen).
+  function filterBar(area) {
+    const st = { ...tableState[area], filters: liveFilters(area) };
+    const keys = Object.keys(st.filters);
+    if (!keys.length) return null;
+    const setFilters = f => setTableState(prev => ({ ...prev, [area]: { ...prev[area], filters: f } }));
+    const meta = metaOf(area);
+    return (
+      <div role="group" aria-label={`סינונים פעילים בטבלת ${area === "ok" ? "תקינים" : "דורשים התייחסות"}`}
+        className="flex flex-wrap items-center gap-2 px-3 py-2 bg-blue-50 border-b border-blue-100 text-sm">
+        <span className="font-medium text-blue-800">סינונים פעילים · מוצגים {shown[area].list.length} מתוך {areas[area].length}:</span>
+        {keys.map(key => {
+          const c = meta.find(x => x.key === key);
+          const values = [...new Set(shown[area].base.flatMap(x => [].concat(x.filterValues[key] ?? [])))];
+          const summary = describeColumnFilter(st.filters[key], c?.fmt, values);
+          const hidden = c && !c.always && !isShownCol(area, c);
+          return (
+            <span key={key} className="inline-flex items-center gap-1 pl-1 pr-2.5 py-0.5 rounded-full bg-white border border-blue-200 text-blue-800">
+              <span><span className="font-medium">{c?.label || key}</span>{summary && `: ${summary}`}{hidden && <span className="text-blue-500"> (עמודה מוסתרת)</span>}</span>
+              <button type="button" onClick={() => { const next = { ...st.filters }; delete next[key]; setFilters(next); }}
+                className="w-5 h-5 rounded-full hover:bg-blue-100 leading-none" aria-label={`הסר סינון: ${c?.label || key}`}>✕</button>
+            </span>
+          );
+        })}
+        <button type="button" onClick={() => setFilters({})} className="mr-auto text-blue-700 underline hover:text-blue-900">נקה סינון</button>
+      </div>
+    );
+  }
   const carriedOpen = active.some(r => Object.values(r.parts).some(p => p.carried > 0));
 
   function questionText(item, row) {
@@ -730,6 +1041,73 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
     );
   }
 
+  // A combined גפן+שוטף meeting as one cell over its two columns — only when both parts have their
+  // numbers per month and the columns sit side by side (else the two cells, as before).
+  function combinedShown(row) {
+    const gi = partCols.indexOf("gefen");
+    return combinedRow(row) && gi >= 0 && partCols[gi + 1] === "current"
+      && !!partMonths(row, "gefen", answers) && !!partMonths(row, "current", answers);
+  }
+  function combinedCell(row, month) {
+    const key = `gefen_current-${month}`;
+    const { shared, gefen, current, total } = combinedCounts(row, month);
+    const pg = row.parts.gefen, pc = row.parts.current;
+    const cardG = Number(pg.card_months?.[month] || 0), cardC = Number(pc.card_months?.[month] || 0);
+    const changed = (pg.has_card_plan || pc.has_card_plan) && (cardG !== shared + gefen || cardC !== shared + current || cardG !== cardC);
+    const label = `${row.school_name} — פגישות גפן+שוטף משותפות ב${MONTH_NAMES[month]}`;
+    const extraOpen = gefen > 0 || current > 0 || extrasFor === `${row.school_id}-${month}`;
+    const on = total > 0 && partPhysical(row, "gefen", answers).includes(month);
+    const k = on ? partPhysicalCounts(row, "gefen", answers)[month] || 1 : 0;
+    const step = "w-5 h-5 rounded border border-amber-400 text-xs leading-none text-amber-900 hover:bg-amber-100 disabled:opacity-30 disabled:hover:bg-transparent";
+    const small = "w-5 h-5 rounded border border-slate-300 text-xs leading-none text-slate-700 hover:bg-slate-100 disabled:opacity-30";
+    return (
+      <td key={key} colSpan={2} className={`px-1 py-2 align-top text-center ${monthEdge("current")} ${changed ? "bg-blue-50" : ""}`}>
+        <span className="block text-[11px] text-slate-600 whitespace-nowrap">פגישה משותפת</span>
+        <label htmlFor={`plan-${row.school_id}-${key}`} className="sr-only">{label}</label>
+        <input id={`plan-${row.school_id}-${key}`} type="number" min="0" max="9" inputMode="numeric" value={shared}
+          onChange={e => setCombined(row, month, { shared: e.target.value })}
+          title="פגישה אחת לגפן ולשוטף יחד"
+          className="w-11 text-center bg-transparent rounded py-0.5 font-medium text-slate-900 focus:outline-2 focus:outline-blue-600 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none" />
+        {extraOpen ? [["gefen", gefen], ["current", current]].map(([part, n]) => (
+          <span key={part} className="flex items-center justify-center gap-1 mt-0.5 text-[11px] text-slate-700 whitespace-nowrap">
+            + {PLAN_PART_LABELS[part]} בלבד:
+            <button type="button" className={small} disabled={n <= 0} onClick={() => setCombined(row, month, { [part]: n - 1 })}
+              aria-label={`${row.school_name} — פחות פגישות ${PLAN_PART_LABELS[part]} בלבד ב${MONTH_NAMES[month]}`}>−</button>
+            <span className="font-semibold min-w-[0.75rem]">{n}</span>
+            <button type="button" className={small} disabled={n >= 9} onClick={() => setCombined(row, month, { [part]: n + 1 })}
+              aria-label={`${row.school_name} — עוד פגישת ${PLAN_PART_LABELS[part]} בלבד ב${MONTH_NAMES[month]}`}>+</button>
+          </span>
+        )) : (
+          <button type="button" onClick={() => setExtrasFor(`${row.school_id}-${month}`)}
+            className="block mx-auto mt-0.5 text-[11px] text-blue-700 underline whitespace-nowrap"
+            aria-label={`${row.school_name}: הוספת פגישת גפן או שוטף נפרדת ב${MONTH_NAMES[month]}`}>+ פגישה נפרדת</button>
+        )}
+        {total > 0 && (
+          <span className="flex items-center justify-center gap-0.5 mt-0.5">
+            {on && total > 1 && (
+              <button type="button" onClick={() => setPhysicalCount(row, "gefen", month, k - 1)} className={step}
+                aria-label={`${label}: פחות פגישות פיזיות${k === 1 ? " (יבטל את הסימון הפיזי)" : ""}`}>−</button>
+            )}
+            <button type="button" aria-pressed={on} onClick={() => togglePhysical(row, "gefen", month)}
+              aria-label={`${label}: ${on ? (total === 1 ? "פגישה פיזית" : `${k} פיזיות מתוך ${total}`) : "פגישה מרחוק"}. לחצו כדי להפוך ${on ? "למרחוק" : "לפיזית"}`}
+              title={on ? "פיזית: היועץ מגיע לבית הספר. לחצו כדי להפוך למרחוק." : "מרחוק. לחצו כדי להפוך לפיזית."}
+              className={`w-6 h-6 rounded-full border text-xs leading-none ${on ? "bg-amber-100 border-amber-400" : "border-slate-200 grayscale opacity-40 hover:opacity-100"}`}>
+              <span aria-hidden="true">🏫</span>
+            </button>
+            {on && total > 1 && (
+              <>
+                <span className="text-xs font-semibold text-amber-900 min-w-[0.75rem]" aria-hidden="true">{k}</span>
+                <button type="button" onClick={() => setPhysicalCount(row, "gefen", month, k + 1)} disabled={k >= total} className={step}
+                  aria-label={`${label}: עוד פגישה פיזית`}>+</button>
+              </>
+            )}
+          </span>
+        )}
+        {changed && <span className="block text-xs text-blue-700 whitespace-nowrap">בכרטיס: גפן {cardG} · שוטף {cardC}</span>}
+      </td>
+    );
+  }
+
   // Under the school's name: what isn't per month (a total from before the months, missed meetings).
   function rowNotes(row) {
     const notes = [];
@@ -758,7 +1136,6 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
     });
   }
 
-  const baseCols = 4 + partCols.length * Math.max(1, months.length);
 
   // What a "בעיות" line says about one open question — the full question is in the questions window.
   function problemLabel(item, row) {
@@ -775,8 +1152,10 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
 
   function schoolRow(r, area) {
     const todo = area === "todo";
-    const ready = todo && readyOf(r); // everything handled — waits for its "אישור"
-    const zero = schoolZone(r, answers, excludedIds) === "zero";
+    const zone = zoneOf(r);
+    const zero = zone === "zero" || zone === "check";
+    const ready = todo && (readyOf(r) || zero); // everything handled — waits for its "אישור"
+    const mismatch = allocationMismatch(r);
     const flagged = flags[r.school_id] !== undefined;
     const items = clarifyItems(r, answers);
     const openItems = items.filter(i => i.open);
@@ -803,6 +1182,11 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
             <button type="button" onClick={() => setAllocationFor(r.school_id)}
               className="block text-xs font-semibold text-amber-800 hover:underline">⚠ חריגה מההקצאה</button>
           )}
+          {mismatch.length > 0 && zone !== "check" && (
+            <button type="button" onClick={() => setAllocationFor(r.school_id)}
+              title={mismatch.map(m => `${PLAN_PART_LABELS[m.part]}: הקצאה ${m.allocation} בשנה, בתוכנית העבודה ${m.planned}`).join(" · ")}
+              className="block text-xs font-semibold text-amber-800 hover:underline">⚠ ההקצאה לא תואמת את תוכנית העבודה</button>
+          )}
           {rowNotes(r).map(n => <span key={n} className="block text-xs text-slate-700">{n}</span>)}
           {Object.keys(partAdditions[r.school_id] || {}).map(part => (
             <span key={part} className="flex items-center gap-1 text-xs text-blue-800">
@@ -814,9 +1198,13 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
             </span>
           ))}
         </th>
-        <td className="px-2 py-2 align-top whitespace-nowrap">{r.symbol || "—"}</td>
-        <td className="px-2 py-2 align-top whitespace-nowrap text-slate-800 border-l-slate-300!">{MEETING_SERVICE_TYPE_LABELS[r.card_service_type] || "לא הוגדר"}</td>
-        {months.map(x => partCols.map(part => monthCell(r, part, x.month)))}
+        {shownOf(area).filter(c => !c.always).map((c, i, arr) => (
+          <td key={c.key} className={`px-2 py-2 align-top text-slate-800 ${c.part ? "min-w-[6rem]" : "whitespace-nowrap"} ${i === arr.length - 1 ? "border-l-slate-300!" : ""}`}>
+            {c.part ? advisorCell(r, c.part) : (cellText(r, c.key) || "—")}
+          </td>
+        ))}
+        {months.map(x => partCols.map(part => (combinedShown(r) && part === "current" ? null
+          : combinedShown(r) && part === "gefen" ? combinedCell(r, x.month) : monthCell(r, part, x.month))))}
         {todo && (
           <td className="px-2 py-2 align-top min-w-[13rem] max-w-[18rem]">
             <ul className="flex flex-col gap-1 text-slate-800 font-medium">
@@ -829,13 +1217,16 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
                     className="text-right font-medium underline decoration-dotted underline-offset-2 hover:text-slate-950">{problemLabel(item, r)}</button>
                 </li>
               ))}
-              {zero && (
-                <li>אין אף פגישה בסבב. אם בית הספר לא צריך פגישה בסבב הזה — החריגו אותו מהסבב (בתפריט ⋯). אחרת כתבו מספר בטבלה.</li>
+              {zone === "check" && (
+                <li className="text-amber-900">⚠ כדאי לבדוק: {mismatch.map(m => `בכרטיס הקצאה של ${m.allocation} פגישות ${PLAN_PART_LABELS[m.part]} בשנה, ובתוכנית העבודה רק ${m.planned}`).join("; ")} — ולכן אין לו פגישה בתאריכי הסבב. אם זו טעות, תקנו את תוכנית העבודה (⋯ ← תוכנית העבודה בכרטיס). אם זה בכוונה, לחצו "אישור".</li>
+              )}
+              {zone === "zero" && (
+                <li>לפי תוכנית העבודה אין לו פגישה בתאריכי הסבב ({Object.keys(r.parts).map(part => `${PLAN_PART_LABELS[part]}: ${planMonthsText(r, part)}`).join(" · ")}). לא צריך פגישה? לחצו "אישור". צריך? כתבו מספר בטבלה.</li>
               )}
               {flagged && (
                 <li>הועבר ידנית{flags[r.school_id] ? `. סיבה: ${flags[r.school_id]}` : ""}</li>
               )}
-              {ready && !flagged && !hasSoft && <li role="status">✓ אין בעיות — אפשר לאשר</li>}
+              {ready && !zero && !flagged && !hasSoft && <li role="status">✓ אין בעיות — אפשר לאשר</li>}
               {ready && flagged && <li>אין בעיה אחרת. כשהבדיקה הסתיימה, לחצו "אישור".</li>}
             </ul>
           </td>
@@ -857,21 +1248,41 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
     );
   }
 
-  function tableHead(todo) {
+  function headCell(area, c, base, last) {
+    const st = tableState[area];
+    return (
+      <th key={c.key} scope="col" rowSpan={2}
+        className={`text-right px-2 py-2 align-bottom ${last ? "border-l-slate-300!" : ""}`}>
+        <div className="inline-flex items-center gap-1 whitespace-nowrap">
+          <span>{c.label}</span>
+          <ColumnHeaderFilter colDef={c} columnFilters={st.filters} sortSpecs={st.sort}
+            setColumnFilters={u => setTableState(prev => ({ ...prev, [area]: { ...prev[area], filters: typeof u === "function" ? u(prev[area].filters) : u } }))}
+            setSortSpecs={u => setTableState(prev => ({ ...prev, [area]: { ...prev[area], sort: typeof u === "function" ? u(prev[area].sort) : u } }))}
+            openKey={openFilter[area]} setOpenKey={k => setOpenFilter(prev => ({ ...prev, [area]: typeof k === "function" ? k(prev[area]) : k }))}
+            baseDisplayRows={base} allFilterMeta={metaOf(area)} />
+        </div>
+      </th>
+    );
+  }
+  function tableHead(area, base) {
+    const todo = area === "todo";
+    const cols = shownOf(area);
     return (
       <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 [&_th]:border-b-slate-300!">
         <tr>
-          <th scope="col" rowSpan={2} className="text-right px-2 py-2 align-bottom">בית ספר</th>
-          <th scope="col" rowSpan={2} className="text-right px-2 py-2 align-bottom">סמל מוסד</th>
-          <th scope="col" rowSpan={2} className="text-right px-2 py-2 align-bottom border-l-slate-300!">סוג שירות</th>
+          {cols.map((c, i) => headCell(area, c, base, i === cols.length - 1))}
           {months.map(x => (
             <th key={x.month} scope="colgroup" colSpan={partCols.length} className="px-2 pt-2 pb-1 text-center border-l-slate-300!">
               <span className="block font-bold text-slate-800">{MONTH_NAMES[x.month]}</span>
               <span className="block text-xs font-normal whitespace-nowrap"><bdi>{shortDate(x.start)}</bdi>–<bdi>{shortDate(x.end)}</bdi></span>
             </th>
           ))}
-          {todo && <th scope="col" rowSpan={2} className="text-right px-2 py-2 align-bottom">בעיות</th>}
-          <th scope="col" rowSpan={2} className="px-1 py-2 border-l-0!"><span className="sr-only">פעולות</span></th>
+          {todo && headCell(area, PROBLEMS_COL, base, false)}
+          <th scope="col" rowSpan={2} className="px-1 py-2 border-l-0! align-bottom">
+            <span className="sr-only">פעולות</span>
+            <ColumnsMenu area={area} cols={allCols} isShown={c => isShownCol(area, c)}
+              onToggle={c => setShownCols(prev => ({ ...prev, [area]: { ...(prev[area] || {}), [c.key]: !isShownCol(area, c) } }))} />
+          </th>
         </tr>
         <tr>
           {months.map(x => partCols.map((part, i) => (
@@ -887,15 +1298,16 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
 
   // One area's table. "דורשים התייחסות" lists the schools with no number first, then those with a question.
   function areaTable(area, empty) {
-    const list = areas[area].filter(matches);
-    const cols = baseCols + (area === "todo" ? 1 : 0);
+    const { base, list } = shown[area];
+    const cols = shownOf(area).length + partCols.length * Math.max(1, months.length) + 1 + (area === "todo" ? 1 : 0);
+    const filtered = Object.keys(liveFilters(area)).length > 0;
     return (
       <table className="w-full text-sm bg-white border-separate border-spacing-0 [&_th]:border-b [&_td]:border-b [&_th]:border-l [&_td]:border-l [&_th]:border-slate-200 [&_td]:border-slate-200 [&_td:last-child]:border-l-0!">
-        {tableHead(area === "todo")}
+        {tableHead(area, base)}
         <tbody>
           {list.slice(0, 300).map(r => schoolRow(r, area))}
           {list.length === 0 && (
-            <tr><td colSpan={cols} className="px-3 py-6 text-center text-slate-500">{q ? "אין בית ספר בשם הזה כאן." : empty}</td></tr>
+            <tr><td colSpan={cols} className="px-3 py-6 text-center text-slate-500">{filtered ? "אין בתי ספר שעונים על הסינון." : q ? "אין בית ספר בשם הזה כאן." : empty}</td></tr>
           )}
           {list.length > 300 && (
             <tr><td colSpan={cols} className="px-3 py-2 text-xs text-slate-500">מוצגים 300 מתוך {list.length} — צמצמו בחיפוש. כל בתי הספר נכללים בסבב.</td></tr>
@@ -906,8 +1318,13 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
   }
 
   // Not the hand-moved ones: each of them is checked and confirmed on its own.
-  const readyIds = areas.todo.filter(r => readyOf(r) && flags[r.school_id] === undefined).map(r => r.school_id);
+  // With a filter on, they act on the schools shown only.
+  const todoShown = Object.keys(liveFilters("todo")).length ? shown.todo.list : areas.todo;
+  const readyIds = todoShown.filter(r => readyOf(r) && flags[r.school_id] === undefined).map(r => r.school_id);
   function confirmAllReady() { requestConfirm(readyIds); }
+  // "אין פגישה בתקופת הסבב — אישור לכולם": only those whose work plan simply has no meeting then
+  // (never a "כדאי לבדוק" one — each of those is looked at on its own).
+  const zeroIds = todoShown.filter(r => zoneOf(r) === "zero" && flags[r.school_id] === undefined).map(r => r.school_id);
   const noplanInTodo = areas.todo.some(r => zoneOf(r) === "noplan");
   const carriedInTodo = areas.todo.some(r => Object.values(r.parts).some(p => p.carried > 0));
 
@@ -923,13 +1340,16 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
         <h3 id="plan-area-ok" className={titleClass}>תקינים - {areas.ok.length}</h3>
         <p>בתי ספר עם הקצאה ברורה לפי תוכנית העבודה</p>
       </div>
-      <div className="flex-1 min-h-0 overflow-auto">
-        {areaTable("ok", "אין עדיין בתי ספר תקינים. כשמסיימים לטפל בבית ספר ב\"דורשים התייחסות\" ולוחצים \"אישור\", הוא עובר לכאן.")}
+      <div className="flex-1 min-h-0 flex flex-col">
+        {filterBar("ok")}
+        <div className="flex-1 min-h-0 overflow-auto">
+          {areaTable("ok", "אין עדיין בתי ספר תקינים. כשמסיימים לטפל בבית ספר ב\"דורשים התייחסות\" ולוחצים \"אישור\", הוא עובר לכאן.")}
+        </div>
       </div>
     </section>
   );
 
-  const tools = todoCount > 0 && (noplanInTodo || (carriedInTodo && carriedOpen) || readyIds.length > 1);
+  const tools = todoCount > 0 && (noplanInTodo || (carriedInTodo && carriedOpen) || readyIds.length > 1 || zeroIds.length > 0);
   const todoPanel = (
     <section aria-labelledby="plan-area-todo" className={`${panelLayout} rounded-xl border-2 bg-white overflow-hidden ${todoCount ? "border-red-600" : "border-emerald-700"}`}>
       <div className={`${headingClass} ${todoCount ? "bg-red-600" : "bg-emerald-700"}`}>
@@ -937,6 +1357,7 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
         <p>בתי ספר שלא ניתן היה לקבוע עבורם כמה פגישות נחוצות ומאיזה סוג לתקופות המבוקשות. יש לפתור את הבעיות ולהזין את כמות הפגישות מהסוג המבוקש כדי להעביר את בית הספר לאזור התקין.</p>
       </div>
       <div className="min-h-0 flex flex-col">
+        {todoCount > 0 && filterBar("todo")}
         <div className="flex-1 min-h-0 overflow-auto">
           {todoCount ? areaTable("todo", "אין כאן בתי ספר.") : (
             <p role="status" className="px-4 py-10 text-center text-emerald-800 font-medium">✓ הכול תקין — אפשר להמשיך ל"הבא".</p>
@@ -963,6 +1384,12 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
                   <button type="button" onClick={() => setOfferAll(true)} className="px-2 py-0.5 rounded-md border border-slate-400 bg-white text-slate-800 hover:bg-slate-50">לבקש בסבב</button>
                   <button type="button" onClick={() => setOfferAll(false)} className="px-2 py-0.5 rounded-md border border-slate-400 bg-white text-slate-800 hover:bg-slate-50">לא עכשיו</button>
                 </span>
+              )}
+              {zeroIds.length > 0 && (
+                <button type="button" onClick={() => requestConfirm(zeroIds)}
+                  className="px-2.5 py-0.5 rounded-md bg-emerald-600 text-white font-semibold hover:bg-emerald-700">
+                  אין פגישה בתקופת הסבב — אישור לכולם ({zeroIds.length})
+                </button>
               )}
               {readyIds.length > 1 && (
                 <button type="button" onClick={confirmAllReady}
@@ -1077,8 +1504,12 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
                   <div>
                     <span className="font-medium text-slate-800">{r.school_name}</span>
                     <span className="block text-xs text-slate-600">{[schoolTitle(r), r.city].filter(Boolean).join(" · ")}</span>
-                    <span className="block text-slate-700">{noneReason(r, excludedIds)}</span>
+                    <span className="block text-slate-700">{noneReason(r, excludedIds, zoneOf(r))}</span>
                   </div>
+                  {["self", "zero_ok"].includes(zoneOf(r)) && (
+                    <button type="button" onClick={() => askAnyway(r)}
+                      className="text-sm px-2.5 py-1 rounded-md border border-slate-400 bg-white hover:bg-slate-50 whitespace-nowrap">לבקש ממנו בכל זאת</button>
+                  )}
                   {excludedIds.has(r.school_id) && (
                     <button type="button" onClick={() => toggleExcluded([r.school_id], false)}
                       className="text-sm px-2.5 py-1 rounded-md border border-slate-400 bg-white hover:bg-slate-50 whitespace-nowrap">להחזיר לסבב</button>
@@ -1163,6 +1594,12 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
                   {!l.requested ? <span className="text-slate-500"> · לא מבוקש בסבב הזה</span> : (
                     <>
                       <span> · {l.allocation > 0 ? `${l.allocation} פגישות בשנה` : "אין הקצאה בכרטיס"}</span>
+                      {cardYear(row, l.part) && (
+                        <span className={`block ${l.allocation > 0 && yearTotal(cardYear(row, l.part)) !== l.allocation ? "text-amber-800 font-semibold" : "text-slate-700"}`}>
+                          בתוכנית העבודה לכל השנה: {yearTotal(cardYear(row, l.part))}
+                          {l.allocation > 0 && yearTotal(cardYear(row, l.part)) !== l.allocation ? " — ⚠ לא תואם את ההקצאה" : ""}
+                        </span>
+                      )}
                       <span className="block text-slate-700">
                         עד הסבב {l.held} · בסבב {l.inRound ?? "?"}{l.after > 0 ? ` · נקבעו אחרי הסבב ${l.after}` : ""}
                         {l.left !== null && (l.left >= 0

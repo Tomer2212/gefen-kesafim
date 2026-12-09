@@ -534,9 +534,24 @@ def plan_detail(rnd: dict, cond: dict, school: dict, school_meetings: list[dict]
             "offer": bool(e.get("offer")), "manual": bool(e.get("manual")),
             **need, "changed": part_changed,
         }
-    by_type = None if missing else meeting_plan.required_by_meeting_type({p: entry[p] for p in parts})
-    return {"cond": {**cond, "required_count_by_type": by_type} if by_type is not None else cond,
-            "parts": out_parts, "missing": missing, "changed": changed}
+    split = None if missing else combined_split_of(rnd, school["id"], expanded, card_plan)
+    by_type = None if missing else meeting_plan.required_by_meeting_type({p: entry[p] for p in parts}, split)
+    out_cond = {**cond, "required_count_by_type": by_type} if by_type is not None else cond
+    if split:
+        out_cond["combined_split"] = split  # task_logic.apply_combined_split, after the expansion
+    return {"cond": out_cond, "parts": out_parts, "missing": missing, "changed": changed}
+
+
+def combined_split_of(rnd: dict, school_id: str, expanded: list[dict], card_plan: dict | None) -> dict | None:
+    """meeting_plan.combined_split of the school's combined גפן+שוטף meeting in the round, when it
+    is asked one (after "התאמה אישית", exclusions etc.); None otherwise."""
+    if not any(c.get("meeting_service_type") == "gefen_current" for c in expanded):
+        return None
+    entry = (rnd.get("school_plan") or {}).get(school_id) or {}
+    if not isinstance(entry.get("gefen"), dict) or not isinstance(entry.get("current"), dict):
+        return None
+    return meeting_plan.combined_split(card_plan, entry["gefen"], entry["current"], rnd["academic_year"],
+                                       date.fromisoformat(rnd["start_date"]), date.fromisoformat(rnd["end_date"]))
 
 
 def school_status(
@@ -883,18 +898,27 @@ def with_round_plan(rnd: dict | None, cond: dict, school: dict, school_meetings:
     counting = round_counting(rnd)
     if counting:
         cond = {**cond, "counting": counting}
+    if detail["cond"].get("combined_split"):
+        cond = {**cond, "combined_split": detail["cond"]["combined_split"]}  # task_logic.apply_combined_split
     return {**cond, "required_count_by_type": by_type} if by_type is not None else cond
 
 
 def plan_request_windows(rnd: dict, cond: dict, school: dict, school_meetings: list[dict],
                          year_row: dict | None, today: date, tagged: bool = False) -> list[tuple]:
     """The dates of each request still to send to the school for one plain meeting condition
-    (tagged: with each one's month too, None = whole round). A combined גפן+שוטף meeting follows
+    (tagged: with each one's month too, None = whole round). A combined גפן+שוטף meeting split by
+    task_logic.apply_combined_split carries its own months (plan_entry); one that isn't follows
     whichever part needs more."""
     entry = (rnd.get("school_plan") or {}).get(school["id"]) or {}
     start, end = date.fromisoformat(rnd["start_date"]), date.fromisoformat(rnd["end_date"])
     in_round = [m["meeting_date"] for m in task_logic._matching_meetings(cond, school_meetings, None)
                 if rnd["start_date"] <= (m.get("meeting_date") or "")[:10] <= rnd["end_date"]]
+    if isinstance(cond.get("plan_entry"), dict):
+        best = meeting_plan.request_windows_tagged(
+            (year_row or {}).get("meeting_plan"), cond["plan_entry"], cond.get("meeting_service_type"),
+            rnd["academic_year"], start, end, in_round, today,
+        )
+        return best if tagged else [(a, b) for a, b, _m in best]
     best: list[tuple] = []
     for part in meeting_plan.MEETING_TYPE_PARTS.get(cond.get("meeting_service_type"), []):
         e = entry.get(part)

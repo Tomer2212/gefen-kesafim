@@ -687,3 +687,162 @@ def test_a_school_joining_a_counted_round_gets_one_in_person_meeting_per_card_mo
     rnd = make_round({})
     plan, _missing = rounds_router._build_school_plan("o", rnd, ["s1"], None, None, False, default_physical=True)
     assert plan["s1"]["gefen"]["physical"] == ["12"] and plan["s1"]["gefen"]["physical_counts"] == {"12": 1}
+
+
+# --- A combined גפן+שוטף meeting: what both parts have is combined, the rest is its own (2026-12-09) ---
+
+def _combined_round(card, sch_plan=None):
+    rnd = make_round(sch_plan or {"s1": snapshot(card, ["gefen", "current"], offer=False)})
+    rnd["requirement"]["gefen_current_same_split"] = "combined"
+    for e in rnd["school_plan"]["s1"].values():
+        e["carried"] = 0
+    return rnd
+
+
+def _combined_cond():
+    return {"type": "meeting", "meeting_service_type": "by_service", "round_plan": True, "gefen_current_split": "separate",
+            "gefen_current_same_split": "combined", "participant_roles": ["principal"], "advisor_mode": "default",
+            "duration_mode": "default", "date_segments": [{"date_from": START, "date_to": END}]}
+
+
+def test_split_months_rule():
+    assert meeting_plan.split_months({"12": 1, "01": 1}, {"12": 1}) == ({"12": 1}, {"01": 1}, {})
+    assert meeting_plan.split_months({"01": 1}, {"01": 2}) == ({"01": 1}, {}, {"01": 1})
+    assert meeting_plan.split_months({"12": 2}, {"12": 2}) == ({"12": 2}, {}, {})
+
+
+def test_a_month_with_only_gefen_asks_a_gefen_meeting_not_a_combined_one():
+    import task_logic
+    from routers.tasks_router import _round_plan_requests, _school_meeting_conditions
+    card = {"gefen": {"12": 1, "01": 1, "02": 1}, "current": {"12": 1, "02": 1}}
+    year_row = {"service_type": "gefen_current", "meeting_plan": card}
+    rnd = _combined_round(card)
+    sch = {**school(same=True), "principal_name": "מנהלת", "principal_email": "p@example.com", "principal_phone": "050"}
+    # The round: 2 combined + 1 גפן alone.
+    r = row(rnd, sch, year_row)
+    assert sorted((p["type"], p["required"]) for p in r["parts"]) == [("gefen", 1), ("gefen_current", 2)]
+    assert r["required_count"] == 3
+    # The send: the same three requests, each in its own month.
+    conds = _school_meeting_conditions([_combined_cond()], {"gefen": ["g"], "current": ["g"]}, "gefen_current", "s1")
+    conds = task_logic.apply_combined_split([meeting_rounds.with_round_plan(rnd, c, sch, [], year_row) for c in conds])
+    reqs = _round_plan_requests(rnd, conds, sch, [], year_row, D(START))
+    assert sorted((q["meeting_service_type"], q["round_month"]) for q in reqs) == [
+        ("gefen", "01"), ("gefen_current", "02"), ("gefen_current", "12")]
+    assert all("also_matches_types" not in q for q in reqs)
+
+
+def test_gefen_one_current_two_is_one_combined_plus_one_current():
+    card = {"gefen": {"01": 1}, "current": {"01": 2}}
+    year_row = {"service_type": "gefen_current", "meeting_plan": card}
+    rnd = _combined_round(card)
+    r = row(rnd, school(same=True), year_row)
+    assert sorted((p["type"], p["required"]) for p in r["parts"]) == [("current", 1), ("gefen_current", 1)]
+    # A combined meeting booked never counts again for the שוטף one.
+    r = row(rnd, school(same=True), year_row, [meeting("2027-01-10", "gefen_current", "scheduled"),
+                                               meeting("2027-01-12", "gefen_current", "scheduled")])
+    assert {p["type"]: p["booked"] for p in r["parts"]} == {"gefen_current": 1, "current": 0}
+    r = row(rnd, school(same=True), year_row, [meeting("2027-01-10", "gefen_current", "scheduled"),
+                                               meeting("2027-01-12", "current", "scheduled")])
+    assert r["status"] == "booked"
+
+
+def test_equal_numbers_stay_one_combined_meeting_as_before():
+    card = {"gefen": {"12": 1, "01": 1}, "current": {"12": 1, "01": 1}}
+    year_row = {"service_type": "gefen_current", "meeting_plan": card}
+    r = row(_combined_round(card), school(same=True), year_row)
+    assert [(p["type"], p["required"]) for p in r["parts"]] == [("gefen_current", 2)]
+
+
+def test_separate_meetings_are_not_split():
+    card = {"gefen": {"12": 1, "01": 1}, "current": {"12": 1}}
+    year_row = {"service_type": "gefen_current", "meeting_plan": card}
+    rnd = _combined_round(card)
+    r = row(rnd, school(same=False), year_row)  # different advisors + split "separate"
+    assert sorted((p["type"], p["required"]) for p in r["parts"]) == [("current", 1), ("gefen", 2)]
+
+
+def test_board_and_capacity_see_one_combined_meeting():
+    from routers import rounds_router
+    parts = [{"part": "gefen", "advisor_ids": ["g"], "combined": True}, {"part": "current", "advisor_ids": ["g"], "combined": True}]
+    meetings = {"s1": {"gefen": {"months": {"12": 1, "01": 1}, "physical": ["12"], "field_days": {"12": ["2026-12-14"]}},
+                       "current": {"months": {"12": 1}, "physical": ["12"], "field_days": {"12": ["2026-12-21"]}}}}
+    units = rounds_router._meeting_units("s1", parts, meetings)
+    assert [(u["part"], u["entry"]["months"]) for u in units] == [("gefen_current", {"12": 1}), ("gefen", {"01": 1})]
+    assert units[0]["entry"]["field_days"] == {"12": ["2026-12-14", "2026-12-21"]}  # as the send reads them
+    # Not combined → one unit per part, as before.
+    plain = [{"part": "gefen", "advisor_ids": ["g"]}, {"part": "current", "advisor_ids": ["c"]}]
+    assert [u["part"] for u in rounds_router._meeting_units("s1", plain, meetings)] == ["gefen", "current"]
+
+
+def test_what_if_changes_both_parts_of_a_combined_meeting():
+    import round_capacity_sim
+    plan = {"s1": {"gefen": {"months": {"12": 1}}, "current": {"months": {"12": 1}}}}
+    _sim, meetings, kept, _aff, rejected = round_capacity_sim.clean(
+        [{"kind": "move_advisor", "school_id": "s1", "part": "gefen_current", "to_advisor_id": "x"}],
+        plan=plan, months=["12"], start=START, end=END, advisor_id="g", org_advisor_ids={"g", "x"},
+        line_month="12", line_parts=[("s1", "gefen_current")])
+    assert not rejected and kept
+    assert meetings["s1"]["gefen"]["advisor_swap"] == {"g": "x"} == meetings["s1"]["current"]["advisor_swap"]
+
+
+def test_one_of_two_in_person_is_one_not_one_of_each():
+    # גפן 1 + שוטף 2 in January = one combined + one שוטף; 🏫 "1 of 2" → only the combined one in person.
+    eg = {"months": {"01": 1}, "physical": ["01"], "physical_counts": {"01": 1}}
+    ec = {"months": {"01": 2}, "physical": ["01"], "physical_counts": {"01": 1}}
+    units = {"gefen_current": {"01": 1}, "gefen": {}, "current": {"01": 1}}
+    out = meeting_plan.split_physical(eg, ec, units)
+    assert out["gefen_current"]["physical_counts"] == {"01": 1} and out["current"]["physical"] == []
+    ec["physical_counts"] = {"01": 2}
+    out = meeting_plan.split_physical(eg, ec, units)
+    assert out["current"]["physical_counts"] == {"01": 1}
+    ec.pop("physical_counts")  # 🏫 without a count = all of them
+    assert meeting_plan.split_physical(eg, ec, units)["current"]["physical_counts"] == {"01": 1}
+
+
+def test_send_puts_only_the_combined_meeting_in_person():
+    import task_logic
+    from routers.tasks_router import _round_plan_requests, _school_meeting_conditions
+    card = {"gefen": {"01": 1}, "current": {"01": 2}}
+    year_row = {"service_type": "gefen_current", "meeting_plan": card}
+    rnd = _combined_round(card)
+    for e in rnd["school_plan"]["s1"].values():
+        e.update({"months": dict(card["gefen"] if e is rnd["school_plan"]["s1"]["gefen"] else card["current"]),
+                  "physical": ["01"], "physical_counts": {"01": 1}})
+    sch = {**school(same=True), "principal_name": "מנהלת", "principal_email": "p@example.com", "principal_phone": "050"}
+    conds = _school_meeting_conditions([_combined_cond()], {"gefen": ["g"], "current": ["g"]}, "gefen_current", "s1")
+    conds = task_logic.apply_combined_split([meeting_rounds.with_round_plan(rnd, c, sch, [], year_row) for c in conds])
+    reqs = _round_plan_requests(rnd, conds, sch, [], year_row, D(START))
+    assert sorted((q["meeting_service_type"], q["meeting_type"]) for q in reqs) == [("current", "remote"), ("gefen_current", "physical")]
+
+
+# --- "רק לפי תוכנית העבודה" (meeting_rules {plan_only}, 2026-12-09) ------------------------------
+
+def test_plan_only_rule_normalizes_and_wins_over_the_schools_rule():
+    import meeting_rules
+    r = meeting_rules.normalize_round_rules({"plan_only": True})
+    assert r == {"plan_only": True, "rule": None, "override": True}
+    school_rule = {**meeting_rules.LEGACY_RULE, "count_by": "min", "min_minutes": 40, "show_past": True}
+    assert meeting_rules.rule_for(r, school_rule) is meeting_rules.PLAN_ONLY_RULE
+    assert meeting_rules.auto_decisions([meeting("2026-12-02", status="scheduled")], r, "2026-12-10") == {}
+
+
+def test_plan_only_ignores_what_happened_before_the_round():
+    import meeting_rules
+    r = meeting_rules.normalize_round_rules({"plan_only": True})
+    rule = meeting_rules.rule_for(r, None)
+    for held in ([], [meeting(f"2026-09-{d:02d}") for d in range(1, 10)]):
+        s = meeting_rules.held_stats(held, rule, 3, 60, "2026-12-01")
+        assert (s["gap"], s["surplus"], s["questions"]) == (0, 0, [])
+
+
+def test_plan_only_counts_any_meeting_inside_the_round():
+    import meeting_rules
+    short = {**meeting("2026-12-10", status="scheduled"), "start_time": "10:00", "end_time": "10:10"}
+    counting = meeting_rounds.round_counting({"meeting_rules": meeting_rules.normalize_round_rules({"plan_only": True})})
+    assert meeting_rules.counts_in_round(short, counting)
+
+
+def test_plan_only_round_doesnt_take_the_orgs_rule(monkeypatch):
+    from routers import rounds_router
+    monkeypatch.setattr(rounds_router, "_org_rule", lambda db, org: {"count_by": "min"})
+    assert rounds_router._round_rules(None, "o", {"plan_only": True})["plan_only"] is True

@@ -223,7 +223,9 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
   // Two lists per meeting: the dates OFFERED to it (its row's dates on the left — the supply) and
   // the dates CHOSEN for it on the right (field_days — what the school may book). Unticking a date
   // on the right leaves the offer; removing a date from a row on the left removes both.
-  const ownOffer = m => meetings[m.school_id]?.[m.part]?.field_day_offer?.[m.month] ?? m.days;
+  // A combined גפן+שוטף meeting ("gefen_current") keeps the same settings in both parts — read its גפן one.
+  const entryOf = m => meetings[m.school_id]?.[m.part] ?? (m.part === "gefen_current" ? meetings[m.school_id]?.gefen : undefined);
+  const ownOffer = m => entryOf(m)?.field_day_offer?.[m.month] ?? m.days;
   const uniqSorted = list => [...new Set(list)].sort();
   // A row of the advisor's table (city etc. — "עמודות להצגה") offers its dates to ALL its meetings,
   // whatever each one stored (e.g. a meeting whose dates were set before rows kept their own).
@@ -238,7 +240,7 @@ export default function FieldDaysStep({ body, meetings, onStatus, onAssign, onMa
   }
   const offerOf = m => uniqSorted([...ownOffer(m), ...m.advisor_ids.flatMap(aid => [...(rowSupply.get(groupKeyOf(aid, m)) || [])])]);
   // Hours ({date: ["HH:MM", "HH:MM"]}): the row's for each offered date, and the school's own.
-  const stored = (m, field) => meetings[m.school_id]?.[m.part]?.[field]?.[m.month] || {};
+  const stored = (m, field) => entryOf(m)?.[field]?.[m.month] || {};
   const rowHoursMap = new Map(); // advisor|row → {date: hours}
   for (const m of current?.meetings || []) {
     for (const aid of m.advisor_ids) {
