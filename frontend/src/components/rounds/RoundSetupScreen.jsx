@@ -43,6 +43,25 @@ const TYPE_PILLS = [
 const COUNT_OPTIONS = [1, 2, 3, 4, 5];
 const EMPTY_PHYSICAL_GROUPS = [{ conditions: [{ type: "field", field: "", op: "eq", value: "" }] }];
 
+// JSON with every object's keys sorted, at any depth — the same content always gives the same string.
+export function stableStringify(value) {
+  const sort = v => (Array.isArray(v) ? v.map(sort)
+    : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sort(v[k])])) : v);
+  return JSON.stringify(sort(value));
+}
+// A draft's saved planInputs string (older drafts wrote it with a plain JSON.stringify).
+function stableInputs(s) {
+  try { return stableStringify(JSON.parse(s)); } catch { return s; }
+}
+// Two planInputs differing only in the school list (index 7).
+function onlySchoolsChanged(a, b) {
+  try {
+    const [x, y] = [JSON.parse(a), JSON.parse(b)];
+    x[7] = y[7] = null;
+    return stableStringify(x) === stableStringify(y);
+  } catch { return false; }
+}
+
 // The physical-schools filter's conditions that can already be evaluated: a field condition
 // counts once a field and a value were chosen. Empty groups are dropped; [] = no active filter.
 function readyGroups(groups) {
@@ -416,10 +435,13 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
 
   // The "כמה פגישות לכל בית ספר" table — loaded from that step on, whenever what it depends on changes.
   // Numbers typed in for other dates / schools / type no longer fit, so they are dropped then.
-  const planInputsRef = useRef(saved.planInputs || null);
+  // Compared by content, never by key order: a draft's objects (exclusions, the rule) come back from
+  // Postgres (JSONB) with their keys reordered — a plain JSON.stringify read that as "the round
+  // changed" and wiped every answer on opening a draft (2026-12-09).
+  const planInputsRef = useRef(saved.planInputs ? stableInputs(saved.planInputs) : null);
   const [planReload, setPlanReload] = useState(0);
   const candidateIds = candidates.map(s => s.school_id);
-  const planInputs = JSON.stringify([academicYear, startDate, endDate, type, split, stageScope, customScopes, [...candidateIds].sort(),
+  const planInputs = stableStringify([academicYear, startDate, endDate, type, split, stageScope, customScopes, [...candidateIds].sort(),
     exclusions, customRule, ruleOverride]);
   const planNeeded = planMode === "plan" && ["plan", "fielddays", "capacity", "summary"].includes(stepKey);
   function planBody(extra) {
@@ -432,7 +454,9 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   useEffect(() => {
     if (!planNeeded || audienceLoading || audienceError) return;
     if (planInputsRef.current !== planInputs) {
-      if (planInputsRef.current !== null) { setPlanAnswers({}); setDecisions({}); }
+      // Answers are kept per school: a school joining or leaving the list (a draft reopened days
+      // later, after someone edited a school's details) leaves the other schools' answers as they are.
+      if (planInputsRef.current !== null && !onlySchoolsChanged(planInputsRef.current, planInputs)) { setPlanAnswers({}); setDecisions({}); }
       planInputsRef.current = planInputs;
     }
     let stale = false;
