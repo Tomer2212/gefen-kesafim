@@ -18,6 +18,9 @@ import { DISTRICT_OPTIONS } from "../constants/clientEntities";
 import MeetingPlanModal from "../components/meetingPlan/MeetingPlanModal";
 import GefenCurrentCoordinatorsPrompt, { shouldAskSeparateMeetings } from "../components/meetingPlan/GefenCurrentCoordinatorsPrompt";
 import { PLAN_TYPES, SEPARATE_KEY, planTypeSummary, planTypesForCard } from "../constants/meetingPlan";
+import SchoolProfileFieldTiles from "../components/SchoolProfileFieldTiles";
+import { PROFILE_FIELD_KEYS, foundedYearForApi, isValidFoundedYear } from "../constants/schoolProfileFields";
+import { GRADE_LEVEL_OPTIONS } from "../constants/gradeLevels";
 
 // Tags school-data writes for the school card's "תיעוד פעולות" log (backend school_activity.py).
 const SURFACE_HEADERS = { headers: { "X-Client-Surface": "add_school" } };
@@ -90,9 +93,6 @@ const SUPERVISION_OPTIONS = [
   { value: "חרדי", label: "חרדי" },
 ];
 
-const GRADE_LEVEL_OPTIONS = ["א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט", "י", "יא", "יב"].map(
-  (label) => ({ value: label, label })
-);
 
 const ROLE_LABELS    = { owner: "בעלים", manager: "מנהל", advisor: "יועץ" };
 const ROLE_SORT_ORDER = { owner: 0, manager: 1, advisor: 2 };
@@ -170,6 +170,7 @@ const EMPTY_FORM = {
   finance_contact_chativa_day_off: [], finance_same_person: true,
   education_authority: "", sector: "", supervision: "",
   grade_levels: [], study_days: [], student_count: "",
+  ...Object.fromEntries(PROFILE_FIELD_KEYS.map(k => [k, ""])),
 };
 
 function validateSymbol(val) {
@@ -445,7 +446,7 @@ export default function AddSchoolPage() {
     setTriedSave(true);
     setSaveError("");
     setSchoolConflict(null);
-    if (!schoolForm.name || validateSymbol(schoolForm.symbol)) return;
+    if (!schoolForm.name || validateSymbol(schoolForm.symbol) || !isValidFoundedYear(schoolForm.founded_year)) return;
     if (existingSymbols.includes(schoolForm.symbol)) return;
     const requiredTypes = activeServiceTypes(yearAdminForm.service_type);
     if (yearAdminForm.client_status === "active"
@@ -529,7 +530,7 @@ export default function AddSchoolPage() {
             typed_advisors: typedAdvisorIds,
           },
         };
-        res = await axios.post("/schools/", { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, stage: null, student_count: studentCountValue,
+        res = await axios.post("/schools/", { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, stage: null, student_count: studentCountValue, founded_year: foundedYearForApi(schoolForm.founded_year),
           ...(pendingToSave.length ? { advisor_pending_types: pendingToSave } : {}), ...onboarding }, SURFACE_HEADERS);
       } catch (err) {
         const detail = err?.response?.data?.detail;
@@ -775,6 +776,9 @@ export default function AddSchoolPage() {
                   onChange={e => setSchoolForm(p => ({ ...p, student_count: e.target.value.replace(/\D/g, "") }))}
                   inputMode="numeric" />
               </div>
+
+              <SchoolProfileFieldTiles form={schoolForm} setForm={setSchoolForm} idPrefix="school"
+                tileCls={TILE_CLS} labelCls={TILE_LABEL_CLS} showErrors={triedSave} />
             </div>
 
             {/* Contact table */}

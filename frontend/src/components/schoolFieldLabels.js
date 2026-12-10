@@ -15,6 +15,10 @@ export const FIELD_LABEL = {
   address: "כתובת", district: "מחוז", notes: "הערות", school_phone: "טלפון בית הספר",
   education_authority: "רשות חינוך", sector: "מגזר", supervision: "פיקוח",
   grade_levels: "שכבות לימוד", study_days: "ימי לימוד", student_count: "מס' תלמידים",
+  education_type: "סוג חינוך", education_type_other_text: "סוג חינוך - פירוט",
+  legal_status: "מעמד משפטי", legal_status_other_text: "מעמד משפטי - פירוט",
+  teaching_language: "שפת לימודים", teaching_language_other_text: "שפת לימודים - פירוט",
+  founded_year: "שנת ייסוד",
   restrict_access_to: "הרשאת גישה",
   is_client: "לקוח של הארגון",  // district/ownership client cards
   advisor_pending_types: "יועץ מלווה טרם הוגדר",

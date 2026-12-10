@@ -3,6 +3,7 @@ import axios from "axios";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import HourMinuteInput from "./HourMinuteInput";
 import { SLOT_LABELS } from "./meetings/meetingCoordinatorSlots";
+import { FOUNDED_YEAR_ERROR, foundedYearForApi, foundedYearInput, isValidFoundedYear } from "../constants/schoolProfileFields";
 
 // Interactive resolution modal for the school Excel import. Mirrors the UX of
 // MeetingImportProblemsModal: one card per problematic row, every problem must be
@@ -479,6 +480,20 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
                               <button type="button"
                                 onClick={() => setField(row, fi.field, getDraft(row, fi) === "" ? null : Number(getDraft(row, fi)))}
                                 className="text-xs px-2.5 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700">אישור</button>
+                              {done && <span className="text-xs text-emerald-800">נשמר: {r.fields[fi.field] ?? "ריק"}</span>}
+                            </div>
+                          )}
+
+                          {fi.kind === "year" && (
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <label htmlFor={inputId} className="sr-only">{fi.label}</label>
+                              <input id={inputId} inputMode="numeric" maxLength={4} placeholder="למשל 1985" value={getDraft(row, fi) ?? ""}
+                                onChange={e => setDraft(row, fi.field, foundedYearInput(e.target.value))}
+                                className="w-24 text-xs border border-amber-300 rounded-lg px-2 py-1.5" />
+                              <button type="button" disabled={!isValidFoundedYear(getDraft(row, fi))}
+                                onClick={() => setField(row, fi.field, foundedYearForApi(getDraft(row, fi)))}
+                                className="text-xs px-2.5 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50">אישור</button>
+                              {!isValidFoundedYear(getDraft(row, fi)) && <span className="text-xs text-red-600" role="alert">{FOUNDED_YEAR_ERROR}</span>}
                               {done && <span className="text-xs text-emerald-800">נשמר: {r.fields[fi.field] ?? "ריק"}</span>}
                             </div>
                           )}

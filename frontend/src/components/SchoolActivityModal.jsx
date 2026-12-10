@@ -5,6 +5,7 @@ import { History, X } from "lucide-react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { AUTHOR_COLORS, formatUpdateDate } from "./SchoolNotesModal";
 import { fieldLabel, formatFieldValue } from "./schoolFieldLabels";
+import { PROFILE_FIELD_KEYS } from "../constants/schoolProfileFields";
 
 // "תיעוד פעולות" — who changed which field of the school card's "פרטי בית הספר" tab, from what to
 // what, when and from which screen (GET /schools/{id}/activity). Direct changes and update
@@ -28,13 +29,14 @@ const SOURCE_LABELS = {
   directory: "מאגר בתי ספר",
   client_card: "כרטיס מחוז / בעלות",
   round_setup: "הכנת סבב פגישות",
+  directory_update: "עדכון מהמאגר",
   advisor_pending_alert: "התראת \"יועץ מלווה טרם הוגדר\"",
 };
 
 const INSTITUTION_FIELDS = new Set([
   "name", "symbol", "city", "authority", "stage", "gefen_accounts", "ministry_stage", "ministry_stage_other_text", "district", "address", "school_phone",
   "finance_software", "finance_software_other_text", "education_authority", "sector", "supervision",
-  "grade_levels", "study_days", "student_count",
+  "grade_levels", "study_days", "student_count", ...PROFILE_FIELD_KEYS,
 ]);
 const ESCORT_FIELDS = new Set(["client_status", "service_type", "order_amount_gefen", "order_method", "order_method_other_text"]);
 

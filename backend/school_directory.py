@@ -47,20 +47,37 @@ COPY_FIELDS = {
     "supervision": "supervision",
     "sector": "sector",
     "grade_levels": "grade_levels",
+    "study_days": "study_days",
     "ownership_name": "authority",
     "district": "district",
+    # Descriptive "פרטי מוסד" fields (school_profile_fields.py) — not from the official file.
+    "education_type": "education_type",
+    "education_type_other_text": "education_type_other_text",
+    "legal_status": "legal_status",
+    "legal_status_other_text": "legal_status_other_text",
+    "teaching_language": "teaching_language",
+    "teaching_language_other_text": "teaching_language_other_text",
+    "founded_year": "founded_year",
 }
 
 DIRECTORY_SELECT = (
     "id, symbol, name, ministry_stage, address, city, education_authority, phone, phone_valid, "
-    "principal_name, supervision, sector, grade_levels, grades_raw, ownership_code, ownership_name, district, missing_since"
+    "principal_name, supervision, sector, grade_levels, grades_raw, ownership_code, ownership_name, district, missing_since, study_days, "
+    "education_type, education_type_other_text, legal_status, legal_status_other_text, "
+    "teaching_language, teaching_language_other_text, founded_year"
 )
 
 # The org copy's columns a directory row shows (its values win over the directory's — _merge_item).
 COPY_SELECT = "id, name, symbol, city, address, school_phone, principal_name, district, status"
 
-GRADE_ORDER = ["א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט", "י", "יא", "יב"]
-_BEYOND_GRADES = ["יג", "יד"]  # technological colleges — the app's grade levels end at יב
+_PROFILE_FIELDS = (
+    "education_type", "education_type_other_text", "legal_status", "legal_status_other_text",
+    "teaching_language", "teaching_language_other_text", "founded_year",
+)
+
+# Mirrors frontend/src/constants/gradeLevels.js. "גן" and יג/יד are real levels (a kindergarten,
+# technological colleges) — kept, never mapped to א / dropped.
+GRADE_ORDER = ["גן", "א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט", "י", "יא", "יב", "יג", "יד"]
 _MINISTRY_STAGES = {
     "100": "יסודי בלבד",
     "010": 'חט"ב בלבד',
@@ -103,20 +120,18 @@ def match_ministry_stage(raw) -> str | None:
 
 
 def parse_grades(raw) -> list[str]:
-    """"א-ו" -> [א..ו]. "גן" counts as the start of א; יג/יד are dropped (no such levels in the
-    app); "-" or anything unreadable -> []. The raw text is kept separately (grades_raw)."""
+    """"א-ו" -> [א..ו], "גן-ו" -> [גן, א..ו], "ט-יד" -> [ט..יד]; "-" or anything unreadable -> [].
+    The raw text is kept separately (grades_raw)."""
     text = _dash_is_empty(raw)
     if not text:
         return []
-    m = re.fullmatch(r"\s*(גן|[א-ת]{1,2})\s*-\s*([א-ת]{1,2})\s*", text)
+    m = re.fullmatch(r"\s*(גן|[א-ת]{1,2})\s*-\s*(גן|[א-ת]{1,2})\s*", text)
     if not m:
         return [text] if text in GRADE_ORDER else []
     start, end = m.group(1), m.group(2)
-    extended = GRADE_ORDER + _BEYOND_GRADES
-    if (start != "גן" and start not in extended) or end not in extended:
+    if start not in GRADE_ORDER or end not in GRADE_ORDER:
         return []
-    a = 0 if start == "גן" else extended.index(start)
-    b = min(extended.index(end), len(GRADE_ORDER) - 1)
+    a, b = GRADE_ORDER.index(start), GRADE_ORDER.index(end)
     return GRADE_ORDER[a:b + 1] if a <= b else []
 
 
@@ -577,6 +592,8 @@ def _merge_item(entry: dict, copy: dict | None, met: bool = False) -> dict:
         "ownership_name": entry.get("ownership_name"),
         "grade_levels": entry.get("grade_levels") or [],
         "grades_raw": entry.get("grades_raw"),
+        "study_days": entry.get("study_days") or [],
+        **{f: entry.get(f) for f in _PROFILE_FIELDS},
     }
 
 

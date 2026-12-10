@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 import advisor_pending
 import booking_logic
 import booking_token_logic
+import school_profile_fields
 import task_logic
 from academic_years import DEFAULT_ACADEMIC_YEAR
 from auth import get_current_user
@@ -48,12 +49,13 @@ ADMIN_TEXT_COLUMNS = [
 ADMIN_NUMBER_COLUMNS = [
     "meetings_completed", "meetings_hours", "order_amount_gefen",
     "hours_ordered", "rate", "payment_received", "payment_requests_sent", "receipts_sent",
-    "control_letter_days_to_answer",
+    "control_letter_days_to_answer", "founded_year",
 ]
 ADMIN_SELECT_COLUMNS = {
     "ministry_stage": task_logic.MINISTRY_STAGE_OPTIONS,
     "service_type": ["gefen", "current", "gefen_current", "district", "takuma"],
     "sector": ["יהודי", "ערבי", "צ'רקסי", "בדואי", "דרוזי"],
+    **school_profile_fields.SELECT_FIELDS,
     "client_status": ["active", "inactive", "in_progress", "former"],
     "order_method": ["private", "authority", "district", "other"],
     "contract_sent": ["yes", "no"],
@@ -70,6 +72,7 @@ ADMIN_COLUMN_LABELS = {
     "stage": "חשבונות במערכת גפן", "ministry_stage": "שלב חינוך", "service_type": "סוג שירות", "order_method": "אמצעי הזמנה",
     "contract_sent": "חוזה נשלח", "contract_received": "חוזה התקבל",
     "education_authority": "רשות חינוך", "sector": "מגזר", "client_status": "סטטוס לקוח",
+    **school_profile_fields.LABELS,
     "meeting_plan": 'תוכנית עבודה (טקסט כמו "כל רבעון", "כל חודש", "ספט׳")',
     "control_letter_notes": "מכתב בקרה - הערות", "control_letter_original_file": "מכתב בקרה - מכתב מקורי",
     "control_letter_response_file": "מכתב בקרה - מכתב תשובה", "control_letter_days_to_answer": "מכתב בקרה - ימים לתשובה",

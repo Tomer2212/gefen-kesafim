@@ -24,6 +24,7 @@ import ClientEntitiesTable from "../components/clients/ClientEntitiesTable";
 import { SegmentedControl } from "../components/common/SegmentedControl";
 import { TEXT_FMTS, CONTROL_LETTER_STATUS_FILTER_ORDER, dateToNum, numToISO, NUMBER_FILTER_OPERATORS, OPERATOR_LABEL, TEXT_FILTER_OPERATORS, fmtMoney, fmtPct2, fmtInt, formatMeetingHours, formatFilterValueLabel, describeColumnFilter, parseFilterInput, evalCond, evalTextCond, passesOneColumnFilter, passesAllColumnFilters, buildRowComparator, ColumnHeaderFilter, formatDDMMYY } from "../components/table/columnFilters";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
+import { PROFILE_SELECT_FIELDS, PROFILE_SELECT_KEYS, profileFieldLabel } from "../constants/schoolProfileFields";
 
 // Tags school-data writes for the school card's "תיעוד פעולות" log (backend school_activity.py).
 const SURFACE_HEADERS = { headers: { "X-Client-Surface": "dashboard" } };
@@ -330,6 +331,8 @@ const GENERAL_COLUMNS = [
   { key: "district",            label: "מחוז" },
   { key: "education_authority", label: "רשות חינוך" },
   { key: "sector",              label: "מגזר" },
+  ...PROFILE_SELECT_FIELDS.map(f => ({ key: f.key, label: f.label })),
+  { key: "founded_year",        label: "שנת ייסוד" },
   { key: "client_status",       label: "סטטוס לקוח" },
   { key: "service_type",        label: "סוג שירות" },
   { key: "finance_software",    label: "תוכנת כספים" },
@@ -367,6 +370,8 @@ const NEWLY_ADDED_MOVABLE_COLUMNS = [
   { key: "service_type",        label: "סוג שירות" },
   { key: "education_authority", label: "רשות חינוך" },
   { key: "sector",              label: "מגזר" },
+  ...PROFILE_SELECT_FIELDS.map(f => ({ key: f.key, label: f.label })),
+  { key: "founded_year",        label: "שנת ייסוד" },
   { key: "client_status",       label: "סטטוס לקוח" },
   { key: "order_method",        label: "אמצעי הזמנה" },
   { key: "order_amount_gefen",  label: 'מחיר כולל מע"מ' },
@@ -489,6 +494,8 @@ const FILTER_COLUMN_META = [
   { key: "finance_software",    label: "תוכנת כספים",   fmt: "text" },
   { key: "education_authority", label: "רשות חינוך",    fmt: "text" },
   { key: "sector",              label: "מגזר",          fmt: "text" },
+  ...PROFILE_SELECT_FIELDS.map(f => ({ key: f.key, label: f.label, fmt: "text" })),
+  { key: "founded_year",        label: "שנת ייסוד",     fmt: "int" },
   { key: "client_status",       label: "סטטוס לקוח",    fmt: "text" },
   { key: "service_type",        label: "סוג שירות",     fmt: "text" },
   { key: "order_amount_gefen",  label: 'מחיר כולל מע"מ', fmt: "money" },
@@ -667,6 +674,8 @@ function computeFilterValues(school, combo, meetingsStats, activeSummaryBudget, 
   out.finance_software = financeSoftwareDisplay(school) || null;
   out.education_authority = school.education_authority || null;
   out.sector = school.sector || null;
+  for (const k of PROFILE_SELECT_KEYS) out[k] = profileFieldLabel(school, k) || null;
+  out.founded_year = school.founded_year ?? null;
   out.client_status = CLIENT_STATUS_LABEL[school.client_status] || school.client_status || null;
   out.service_type = SERVICE_TYPE_LABEL[school.service_type] || school.service_type || null;
   out.order_amount_gefen = school.order_amount_gefen ?? null;
@@ -918,6 +927,12 @@ function renderCell(school, key, meetingsStats = {}, combo = null, activeSummary
       return school.education_authority || "—";
     case "sector":
       return school.sector || "—";
+    case "education_type":
+    case "legal_status":
+    case "teaching_language":
+      return profileFieldLabel(school, key) || "—";
+    case "founded_year":
+      return school.founded_year ?? "—";
     case "client_status":
       return CLIENT_STATUS_LABEL[school.client_status] || school.client_status || "—";
     case "order_method":
@@ -1039,6 +1054,12 @@ function renderCellText(school, key, meetingsStats = {}, combo = null, activeSum
       return school.education_authority || "";
     case "sector":
       return school.sector || "";
+    case "education_type":
+    case "legal_status":
+    case "teaching_language":
+      return profileFieldLabel(school, key);
+    case "founded_year":
+      return school.founded_year ?? "";
     case "client_status":
       return CLIENT_STATUS_LABEL[school.client_status] || school.client_status || "";
     case "order_method":

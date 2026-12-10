@@ -21,6 +21,8 @@ TRACKED_SCHOOL_FIELDS = (
     "name", "symbol", "city", "authority", "stage", "ministry_stage", "ministry_stage_other_text", "district", "address", "school_phone",
     "finance_software", "finance_software_other_text",
     "education_authority", "sector", "supervision", "grade_levels", "study_days", "student_count",
+    "education_type", "education_type_other_text", "legal_status", "legal_status_other_text",
+    "teaching_language", "teaching_language_other_text", "founded_year",
     *[f"{r}_{s}" for r in _CONTACT_ROLES for s in _CONTACT_SUFFIXES],
     *[f"{r}_chativa_{s}" for r in _CONTACT_ROLES for s in _CONTACT_SUFFIXES],
     "principal_same_person", "secretary_same_person", "finance_same_person",

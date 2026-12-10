@@ -184,6 +184,14 @@ ministry_stage TEXT      -- "שלב מוסד" as the Ministry of Education defin
                          -- Stored as the Hebrew string: יסודי בלבד | חט"ב בלבד | עליונה בלבד | יסודי וחט"ב | חט"ב + עליונה | יסודי ועליונה | יסודי חט"ב ועליונה | אחר
                          -- (list: frontend/src/constants/ministryStages.js, mirrored in task_logic.MINISTRY_STAGE_OPTIONS)
 ministry_stage_other_text TEXT -- free text, only meaningful when ministry_stage = 'אחר'
+-- "פרטי מוסד" descriptive fields (backend/school_profile_fields.py ↔ frontend/src/constants/schoolProfileFields.js,
+-- edit tiles in components/SchoolProfileFieldTiles.jsx shared by SchoolPage/AddSchoolPage/admin modal). Stored as the
+-- Hebrew string; 'אחר' carries free text in <field>_other_text. Also columns of school_directory (COPY_FIELDS).
+education_type TEXT      -- סוג חינוך: רגיל | מיוחד | אחר  (+ education_type_other_text)
+legal_status TEXT        -- מעמד משפטי: רשמי | פטור | מוכר שאינו רשמי | תרבותי-ייחודי | אחר  (+ legal_status_other_text)
+teaching_language TEXT   -- שפת לימודים: עברית | ערבית | אנגלית | יידיש | אחר  (+ teaching_language_other_text)
+founded_year SMALLINT    -- שנת ייסוד: 4 digits starting with 1 or 2 (CHECK 1000–2999; SchoolIn validator)
+-- The 3 select columns have DB CHECKs (listed values only, both tables) — a data load must map to the list or 'אחר' + text.
 finance_software TEXT    -- 'kesafim2000' | 'payscool' | 'schoolcash' | 'other'
 finance_software_other_text TEXT -- free-text software name, only meaningful when finance_software = 'other'
 address TEXT

@@ -78,6 +78,7 @@ import shared_meetings
 import overdue_status_alerts
 import school_activity
 import school_directory
+import school_profile_fields
 import gefen_accounts
 import slot_policy
 from supabase_client import get_admin_client, reset_admin_client
@@ -278,10 +279,28 @@ class SchoolIn(BaseModel):
     grade_levels: list[str] | None = None
     study_days: list[str] | None = None
     student_count: int | None = None
+    # Descriptive "פרטי מוסד" fields (school_profile_fields.py) — "אחר" carries free text.
+    education_type: str | None = None
+    education_type_other_text: str | None = None
+    legal_status: str | None = None
+    legal_status_other_text: str | None = None
+    teaching_language: str | None = None
+    teaching_language_other_text: str | None = None
+    founded_year: int | None = None
     # יועץ מלווה "טרם הוגדר" — advisor types deliberately left without an advisor (advisor_pending.py).
     advisor_pending_types: list[str] | None = None
     # Not a column — handled by create_school only (excluded from every schools write).
     onboarding: OnboardingIn | None = None
+
+    @field_validator("education_type", "legal_status", "teaching_language", mode="before")
+    @classmethod
+    def _clean_profile_select(cls, v, info):
+        return school_profile_fields.clean_select(info.field_name, v)
+
+    @field_validator("founded_year", mode="before")
+    @classmethod
+    def _clean_founded_year(cls, v):
+        return school_profile_fields.clean_founded_year(v)
 
     @field_validator("advisor_pending_types", mode="before")
     @classmethod
@@ -1523,6 +1542,23 @@ def create_school(
     return new_school
 
 
+_PROFILE_BULK_FIELDS = {
+    f for k in school_profile_fields.SELECT_FIELDS for f in (k, f"{k}_other_text")
+} | {"founded_year"}
+
+
+def _clean_profile_changes(changes: dict) -> None:
+    """Validates the descriptive "פרטי מוסד" fields of a raw change dict in place ("" -> None);
+    ValueError on a value SchoolIn would refuse."""
+    for field in list(changes):
+        if field in school_profile_fields.SELECT_FIELDS:
+            changes[field] = school_profile_fields.clean_select(field, changes[field])
+        elif field == "founded_year":
+            changes[field] = school_profile_fields.clean_founded_year(changes[field])
+        elif field in _PROFILE_BULK_FIELDS:
+            changes[field] = (str(changes[field]).strip() or None) if changes[field] is not None else None
+
+
 # NOTE: this literal route must stay registered before `PUT /{school_id}` below — otherwise
 # that dynamic path param would swallow requests to "/schools/bulk-field" first.
 @router.put("/bulk-field")
@@ -1538,9 +1574,17 @@ def bulk_update_school_field(
     identity fields like symbol/name — as defense in depth beyond the frontend's own
     restrictions."""
     _require_manager(user)
-    allowed_bulk_fields = {"finance_software", "finance_software_other_text", "education_authority", "sector", "ministry_stage", "ministry_stage_other_text"}
+    allowed_bulk_fields = {"finance_software", "finance_software_other_text", "education_authority", "sector", "ministry_stage", "ministry_stage_other_text",
+                           *_PROFILE_BULK_FIELDS}
     if body.field not in allowed_bulk_fields:
         raise HTTPException(status_code=400, detail="שדה לא תקין לעריכה מרובה")
+    try:
+        for item in body.items:
+            cleaned = {body.field: item.value}
+            _clean_profile_changes(cleaned)
+            item.value = cleaned[body.field]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if not body.items:
         raise HTTPException(status_code=400, detail="לא נבחרו בתי ספר")
 
@@ -1575,6 +1619,8 @@ def bulk_update_school_field(
                     patch["finance_software_other_text"] = None
                 if body.field == "ministry_stage" and value != "אחר":
                     patch["ministry_stage_other_text"] = None
+                if body.field in school_profile_fields.SELECT_FIELDS and value != school_profile_fields.OTHER:
+                    patch[f"{body.field}_other_text"] = None
                 res = (
                     db.table("schools").update(patch)
                     .eq("org_id", user["org_id"]).in_("id", ids)
@@ -1689,6 +1735,10 @@ def update_school(
     # Allow explicitly clearing restrict_access_to (null = כולם)
     if "restrict_access_to" in body.model_fields_set and body.restrict_access_to is None:
         update_data["restrict_access_to"] = None
+    # Clearing a descriptive "פרטי מוסד" field is a real change (its validator turns "" into None).
+    for field in _PROFILE_BULK_FIELDS:
+        if field in body.model_fields_set and getattr(body, field) is None:
+            update_data[field] = None
     row = (
         db.table("schools")
         .update(update_data)
@@ -4694,6 +4744,10 @@ def review_update_request(
             if "add_advisor_to_school" in changes:
                 advisor_id = changes.pop("add_advisor_to_school")
                 db.table("advisor_schools").upsert({"advisor_id": advisor_id, "school_id": req["school_id"]}).execute()
+            try:
+                _clean_profile_changes(changes)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
             if changes:
                 touches_phones = any(k in changes for k in (*_CONTACT_PHONE_FIELDS, "extra_contacts"))
                 old_phones = None

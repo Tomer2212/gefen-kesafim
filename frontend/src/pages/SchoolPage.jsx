@@ -70,6 +70,9 @@ import { PLAN_TYPES, SEPARATE_KEY, planTypeSummary, planTypesForCard, allocation
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
 import CheckFileRequestModal from "../components/checkFileRequests/CheckFileRequestModal";
 import { UnknownReportCodeModal, unknownCodesOf, unknownCodesContactPrefill } from "../components/UnknownReportCodes";
+import SchoolProfileFieldTiles from "../components/SchoolProfileFieldTiles";
+import { FOUNDED_YEAR_ERROR, FOUNDED_YEAR_LABEL, PROFILE_FIELD_KEYS, PROFILE_SELECT_FIELDS, foundedYearForApi, isValidFoundedYear, profileFieldLabel } from "../constants/schoolProfileFields";
+import { GRADE_LEVEL_OPTIONS } from "../constants/gradeLevels";
 
 const DIVISION_LABEL = {
   tikkon: "חטיבה עליונה",
@@ -126,9 +129,6 @@ const SUPERVISION_OPTIONS = [
   { value: "חרדי", label: "חרדי" },
 ];
 
-const GRADE_LEVEL_OPTIONS = ["א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט", "י", "יא", "יב"].map(
-  (label) => ({ value: label, label })
-);
 
 // Collapse an unordered selection into a compact string, following the option order:
 // a run of 3+ consecutive picks becomes "first-last"; runs of 1-2 and gaps are listed
@@ -236,6 +236,13 @@ const FIELD_LABELS = {
   stage: "חשבונות במערכת גפן",
   ministry_stage: "שלב חינוך",
   ministry_stage_other_text: "שלב חינוך - פירוט",
+  education_type: "סוג חינוך",
+  education_type_other_text: "סוג חינוך - פירוט",
+  legal_status: "מעמד משפטי",
+  legal_status_other_text: "מעמד משפטי - פירוט",
+  teaching_language: "שפת לימודים",
+  teaching_language_other_text: "שפת לימודים - פירוט",
+  founded_year: "שנת ייסוד",
   finance_software: "תוכנת כספים",
   finance_software_other_text: "תוכנת כספים - פירוט",
   school_phone: "טלפון בית הספר",
@@ -3282,6 +3289,7 @@ export default function SchoolPage() {
     finance_contact_chativa_day_off: [], finance_same_person: true,
     education_authority: "", sector: "", supervision: "",
     grade_levels: [], study_days: [], student_count: "",
+    ...Object.fromEntries(PROFILE_FIELD_KEYS.map(k => [k, ""])),
   });
   const [saving, setSaving] = useState(false);
   const [triedSave, setTriedSave] = useState(false);
@@ -3881,6 +3889,7 @@ export default function SchoolPage() {
       grade_levels: school.grade_levels || [],
       study_days: school.study_days || [],
       student_count: school.student_count ?? "",
+      ...Object.fromEntries(PROFILE_FIELD_KEYS.map(k => [k, school[k] == null ? "" : String(school[k])])),
       advisor_pending_types: school.advisor_pending_types || [],
     };
     setEditForm(formData);
@@ -3942,6 +3951,11 @@ export default function SchoolPage() {
   }
 
   async function submitFullRequest() {
+    if (!isValidFoundedYear(editForm.founded_year)) {
+      setTriedSave(true);
+      setSaveError(FOUNDED_YEAR_ERROR);
+      return;
+    }
     const changes = {};
     Object.keys(editForm).forEach(f => {
       if (f === "stage") return; // derived from the Gefen accounts — never requested directly
@@ -4007,7 +4021,7 @@ export default function SchoolPage() {
       ? validateContactPhone(editForm.secretary_chativa_phone) : "";
     const financeChativaPhoneErr = (isSixYear && !editForm.finance_same_person)
       ? validateContactPhone(editForm.finance_contact_chativa_phone) : "";
-    if (!editForm.name || validateSymbol(editForm.symbol) || schoolPhoneErr || principalPhoneErr || secretaryPhoneErr || financePhoneErr || principalChativaPhoneErr || secretaryChativaPhoneErr || financeChativaPhoneErr) {
+    if (!editForm.name || validateSymbol(editForm.symbol) || !isValidFoundedYear(editForm.founded_year) || schoolPhoneErr || principalPhoneErr || secretaryPhoneErr || financePhoneErr || principalChativaPhoneErr || secretaryChativaPhoneErr || financeChativaPhoneErr) {
       setSaveError("יש שגיאות בטופס — אנא בדוק את השדות המסומנים.");
       return false;
     }
@@ -4122,7 +4136,7 @@ export default function SchoolPage() {
       const studentCountValue = editForm.student_count === "" || editForm.student_count == null
         ? null
         : parseInt(editForm.student_count, 10);
-      await axios.put(`/schools/${schoolId}`, { ...editForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue,
+      await axios.put(`/schools/${schoolId}`, { ...editForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue, founded_year: foundedYearForApi(editForm.founded_year),
         advisor_pending_types: pendingToSave.length ? pendingToSave : null }, SCHOOL_CARD_SURFACE);
       if (managingAdvisors && (meetingDraftsDirty || opts.markSeparate)) {
         for (const [year, d] of Object.entries(drafts)) {
@@ -4190,7 +4204,7 @@ export default function SchoolPage() {
         ...editForm,
         ...chativaSync,
         ...legacyCoordinatorSync,
-        student_count: studentCountValue,
+        student_count: studentCountValue, founded_year: foundedYearForApi(editForm.founded_year),
         advisor_pending_types: pendingToSave.length ? pendingToSave : null,
         advisor_schools: updatedAdvisors.map(adv => ({ advisor_id: adv.id, profiles: adv })),
         // Keep the display-mode "גישה" row in sync — otherwise it keeps showing the
@@ -4950,6 +4964,9 @@ export default function SchoolPage() {
                         onChange={e => setEditForm(p => ({ ...p, student_count: e.target.value.replace(/\D/g, "") }))}
                         inputMode="numeric" autoComplete="off" />
                     </div>
+
+                    <SchoolProfileFieldTiles form={editForm} setForm={setEditForm} idPrefix="edit"
+                      tileCls={tileCls} labelCls={tileLabelCls} fieldCls={editFieldCls} showErrors={triedSave} />
                   </div>
                   </div>
                   </div>
@@ -5503,6 +5520,16 @@ export default function SchoolPage() {
                     <div className={tileCls}>
                       <p className={tileLabelCls}>מס' תלמידים</p>
                       <p className={tileValueCls}>{school?.student_count ?? "—"}</p>
+                    </div>
+                    {PROFILE_SELECT_FIELDS.map(f => (
+                      <div key={f.key} className={tileCls}>
+                        <p className={tileLabelCls}>{f.label}</p>
+                        <p className={tileValueCls}>{profileFieldLabel(school, f.key) || "—"}</p>
+                      </div>
+                    ))}
+                    <div className={tileCls}>
+                      <p className={tileLabelCls}>{FOUNDED_YEAR_LABEL}</p>
+                      <p className={tileValueCls}>{school?.founded_year ?? "—"}</p>
                     </div>
                   </div>
                   </div>

@@ -71,6 +71,9 @@ import GefenCurrentCoordinatorsPrompt, { shouldAskSeparateMeetings } from "../co
 import { PLAN_TYPES, SEPARATE_KEY, normalizePlan, planSummary, planTypeSummary, planTypesForCard, spreadPlan } from "../constants/meetingPlan";
 import DateField from "../components/DateField";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
+import SchoolProfileFieldTiles from "../components/SchoolProfileFieldTiles";
+import { FOUNDED_YEAR_ERROR, PROFILE_FIELD_KEYS, PROFILE_OTHER, PROFILE_SELECT_FIELDS, PROFILE_SELECT_KEYS, foundedYearForApi, isValidFoundedYear, matchProfileSelect, profileFieldLabel, profileOptions } from "../constants/schoolProfileFields";
+import { GRADE_LEVEL_OPTIONS, GRADE_ORDER } from "../constants/gradeLevels";
 
 // Tags school-data writes with the screen they came from, for the school card's "תיעוד פעולות"
 // log (backend school_activity.py).
@@ -328,6 +331,8 @@ const ADMIN_IDENTITY_COLUMNS = [
   { key: "district",            label: "מחוז" },
   { key: "education_authority", label: "רשות חינוך" },
   { key: "sector",              label: "מגזר" },
+  ...PROFILE_SELECT_FIELDS.map(f => ({ key: f.key, label: f.label })),
+  { key: "founded_year",        label: "שנת ייסוד" },
   { key: "client_status",       label: "סטטוס לקוח" },
   { key: "finance_software",    label: "תוכנת כספים" },
   { key: "advisor_gefen",       label: "יועץ מלווה [גפן]" },
@@ -459,7 +464,7 @@ const ADMIN_CONTACT_KEY_SET = new Set(ADMIN_CONTACT_KEYS);
 
 // Columns added after users already had saved admin prefs — hidden by default, like the
 // meeting breakdown columns (the back-fill effect also adds them hidden for saved prefs).
-const ADMIN_HIDDEN_BY_DEFAULT_KEYS = ["education_authority", "sector", "client_status", "ministry_stage", "meeting_plan", ...ADMIN_CONTACT_KEYS];
+const ADMIN_HIDDEN_BY_DEFAULT_KEYS = ["education_authority", "sector", ...PROFILE_SELECT_KEYS, "founded_year", "client_status", "ministry_stage", "meeting_plan", ...ADMIN_CONTACT_KEYS];
 
 // "חשבונות במערכת גפן" of the table's selected year (resolved_gefen_accounts, from the year
 // data); falls back to the school list's current-year value until that loads.
@@ -536,7 +541,7 @@ const BULK_OVERWRITE_YEAR_ADMIN_FIELDS = new Set([
   // Edited through MeetingPlanModal, not inline — see openMeetingPlan / applyMeetingPlanBulk.
   "meeting_plan",
 ]);
-const BULK_OVERWRITE_SCHOOL_FIELDS = new Set(["finance_software", "finance_software_other_text", "education_authority", "sector", "ministry_stage", "ministry_stage_other_text"]);
+const BULK_OVERWRITE_SCHOOL_FIELDS = new Set(["finance_software", "finance_software_other_text", "education_authority", "sector", "ministry_stage", "ministry_stage_other_text", ...PROFILE_FIELD_KEYS]);
 const BULK_ADVISOR_FIELDS = new Set(["advisor_gefen", "advisor_current", "advisor_district"]);
 
 function bulkFieldKind(key) {
@@ -579,6 +584,7 @@ const ADMIN_COLUMN_FMT = {
   order_amount_gefen: "money", rate: "money", payment_received: "money",
   payment_requests_sent: "money", receipts_sent: "money", hours_ordered: "int",
   control_letter_received_date: "date", control_letter_target_date: "date", control_letter_days_to_answer: "int",
+  founded_year: "int",
 };
 const ADMIN_FILTER_META = [
   ADMIN_NAME_META,
@@ -604,6 +610,8 @@ function adminFilterValues(school, yad, quarterly) {
     district: school.district || null,
     education_authority: school.education_authority || null,
     sector: school.sector || null,
+    ...Object.fromEntries(PROFILE_SELECT_KEYS.map(k => [k, profileFieldLabel(school, k) || null])),
+    founded_year: school.founded_year ?? null,
     client_status: optionLabel(CLIENT_STATUS_OPTIONS, yad.client_status),
     finance_software: financeSoftwareDisplay(school) || null,
     advisor_gefen: advisorColumnNames(school, "gefen"),
@@ -807,9 +815,6 @@ const SUPERVISION_OPTIONS = [
   { value: "חרדי", label: "חרדי" },
 ];
 
-const GRADE_LEVEL_OPTIONS = ["א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט", "י", "יא", "יב"].map(
-  (label) => ({ value: label, label })
-);
 
 const ROLE_SORT_ORDER = { owner: 0, manager: 1, advisor: 2 };
 function sortByRole(arr) { return [...arr].sort((a, b) => (ROLE_SORT_ORDER[a.role] ?? 3) - (ROLE_SORT_ORDER[b.role] ?? 3)); }
@@ -898,7 +903,7 @@ function validateSymbol(val) {
   return "";
 }
 
-const EMPTY_FORM = { name: "", symbol: "", city: "", authority: "", stage: "", ministry_stage: "", ministry_stage_other_text: "", finance_software: "", finance_software_other_text: "", principal_name: "", principal_phone: "", principal_email: "", secretary_name: "", secretary_phone: "", secretary_email: "", finance_contact_name: "", finance_contact_phone: "", finance_contact_email: "", school_phone: "", address: "", district: "", restrict_access_to: null, extra_contacts: [], principal_day_off: [], secretary_day_off: [], finance_contact_day_off: [], meeting_coordinator: null, meeting_coordinators: {}, gefen_files_responsible: {}, principal_chativa_name: "", principal_chativa_phone: "", principal_chativa_email: "", principal_chativa_day_off: [], principal_same_person: true, secretary_chativa_name: "", secretary_chativa_phone: "", secretary_chativa_email: "", secretary_chativa_day_off: [], secretary_same_person: true, finance_contact_chativa_name: "", finance_contact_chativa_phone: "", finance_contact_chativa_email: "", finance_contact_chativa_day_off: [], finance_same_person: true, education_authority: "", sector: "", supervision: "", grade_levels: [], study_days: [], student_count: "", advisor_pending_types: [] };
+const EMPTY_FORM = { name: "", symbol: "", city: "", authority: "", stage: "", ministry_stage: "", ministry_stage_other_text: "", finance_software: "", finance_software_other_text: "", principal_name: "", principal_phone: "", principal_email: "", secretary_name: "", secretary_phone: "", secretary_email: "", finance_contact_name: "", finance_contact_phone: "", finance_contact_email: "", school_phone: "", address: "", district: "", restrict_access_to: null, extra_contacts: [], principal_day_off: [], secretary_day_off: [], finance_contact_day_off: [], meeting_coordinator: null, meeting_coordinators: {}, gefen_files_responsible: {}, principal_chativa_name: "", principal_chativa_phone: "", principal_chativa_email: "", principal_chativa_day_off: [], principal_same_person: true, secretary_chativa_name: "", secretary_chativa_phone: "", secretary_chativa_email: "", secretary_chativa_day_off: [], secretary_same_person: true, finance_contact_chativa_name: "", finance_contact_chativa_phone: "", finance_contact_chativa_email: "", finance_contact_chativa_day_off: [], finance_same_person: true, education_authority: "", sector: "", supervision: "", grade_levels: [], study_days: [], student_count: "", advisor_pending_types: [], ...Object.fromEntries(PROFILE_FIELD_KEYS.map(k => [k, ""])) };
 
 const IMPORT_FIELD_CONFIG = [
   { key: "name",                  label: "שם בית ספר",          required: true },
@@ -944,9 +949,13 @@ const IMPORT_FIELD_CONFIG = [
   { key: "education_authority",    label: "רשות חינוך",           required: false },
   { key: "sector",                label: "מגזר",                 required: false, hint: "יהודי / ערבי / צ'רקסי / בדואי / דרוזי" },
   { key: "supervision",           label: "פיקוח",                required: false, hint: "ממלכתי / ממלכתי דתי / חרדי" },
-  { key: "grade_levels",          label: "שכבות לימוד",          required: false, hint: "רשימה מופרדת בפסיקים מתוך א,ב,ג,ד,ה,ו,ז,ח,ט,י,יא,יב" },
+  { key: "grade_levels",          label: "שכבות לימוד",          required: false, hint: "טווח (גן-ו, ט-יד) או רשימה מופרדת בפסיקים מתוך גן,א,ב,...,יב,יג,יד" },
   { key: "study_days",            label: "ימי לימוד",            required: false, hint: "רשימה מופרדת בפסיקים מתוך א,ב,ג,ד,ה,ו,ש" },
   { key: "student_count",         label: "מס' תלמידים",          required: false, hint: "מספר בלבד" },
+  { key: "education_type",        label: "סוג חינוך",            required: false, hint: "רגיל / מיוחד (כל ערך אחר יישמר כ\"אחר\" עם הטקסט)" },
+  { key: "legal_status",          label: "מעמד משפטי",           required: false, hint: "רשמי / פטור / מוכר שאינו רשמי / תרבותי-ייחודי (כל ערך אחר יישמר כ\"אחר\" עם הטקסט)" },
+  { key: "teaching_language",     label: "שפת לימודים",          required: false, hint: "עברית / ערבית / אנגלית / יידיש (כל ערך אחר יישמר כ\"אחר\" עם הטקסט)" },
+  { key: "founded_year",          label: "שנת ייסוד",            required: false, hint: "4 ספרות, למשל 1985" },
   { key: "meeting_allocation_gefen",    label: "הקצאת פגישות [גפן]",    required: false, hint: "מספר" },
   { key: "meeting_allocation_current",  label: "הקצאת פגישות [שוטף]",   required: false, hint: "מספר" },
   { key: "meeting_allocation_district", label: "הקצאת פגישות [מחוז]",   required: false, hint: "מספר" },
@@ -1106,8 +1115,7 @@ function resolveCoordinator(raw, school) {
 }
 
 // --- list-valued columns: grade levels & study days -------------------------
-const GRADE_ORDER = ["א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט", "י", "יא", "יב"];
-const GRADE_BY_DIGIT = { "1": "א", "2": "ב", "3": "ג", "4": "ד", "5": "ה", "6": "ו", "7": "ז", "8": "ח", "9": "ט", "10": "י", "11": "יא", "12": "יב" };
+const GRADE_BY_DIGIT = { "1": "א", "2": "ב", "3": "ג", "4": "ד", "5": "ה", "6": "ו", "7": "ז", "8": "ח", "9": "ט", "10": "י", "11": "יא", "12": "יב", "13": "יג", "14": "יד" };
 function normGradeToken(tok) {
   const s = String(tok || "").replace(/כית(ות|ה)?/g, "").replace(/["'׳״]/g, "").replace(/\s+/g, "").trim();
   if (!s) return null;
@@ -1948,6 +1956,46 @@ const SchoolRow = memo(function SchoolRow({
           </>
         );
         if (key === "stage") return bc(adminAccountsLabel(school, yad) || "—");
+        if (PROFILE_SELECT_KEYS.includes(key)) {
+          const label = colLabel;
+          const otherKey = `${key}_other_text`;
+          return bc(
+            <>
+              <label htmlFor={`${key}-${rowKey}`} className="sr-only">{label}</label>
+              <select id={`${key}-${rowKey}`} className={`${ADMIN_FIELD_CLS} w-32`}
+                value={school[key] || ""}
+                onChange={e => handlers.onSaveSchoolField(school.id, key, e.target.value || null)}>
+                <option value="">בחר</option>
+                {profileOptions(key).map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+              </select>
+              {school[key] === PROFILE_OTHER && (
+                <AdminAutosaveInput
+                  key={`${rowKey}-${key}-other`}
+                  type="text"
+                  value={school[otherKey] ?? null}
+                  onCommit={v => handlers.onSaveSchoolField(school.id, otherKey, v)}
+                  ariaLabel={`${label} - אחר, פירוט`}
+                  className={`${ADMIN_INPUT_CLS} w-32 mt-1`}
+                />
+              )}
+            </>
+          );
+        }
+        if (key === "founded_year") return bc(
+          <AdminAutosaveInput
+            key={`${rowKey}-founded-year`}
+            value={school.founded_year ?? null}
+            // An unfinished / invalid year is never sent — only a full 4-digit year (or empty) —
+            // and on blur the cell goes back to the saved year instead of showing unsaved text.
+            parse={raw => (isValidFoundedYear(raw) ? foundedYearForApi(raw) : (school.founded_year ?? null))}
+            format={v => (v ?? "")}
+            onCommit={v => handlers.onSaveSchoolField(school.id, "founded_year", v)}
+            ariaLabel="שנת ייסוד"
+            title={FOUNDED_YEAR_ERROR}
+            inputMode="numeric"
+            className={`${ADMIN_INPUT_CLS} w-20`}
+          />
+        );
         if (key === "ministry_stage") return bc(
           <>
             <label htmlFor={`ministry-stage-${rowKey}`} className="sr-only">שלב חינוך</label>
@@ -3443,7 +3491,7 @@ export default function AdminPage() {
     const confirmRemoval = opts?.confirmRemoval === true;
     setTriedSave(true);
     setSchoolConflict(null);
-    if (!schoolForm.name || validateSymbol(schoolForm.symbol)) return;
+    if (!schoolForm.name || validateSymbol(schoolForm.symbol) || !isValidFoundedYear(schoolForm.founded_year)) return;
     if (!editingSchool && schools.some(s => s.symbol === schoolForm.symbol)) return;
     const requiredServiceTypes = activeServiceTypes(yearAdminForm.service_type);
     const pendingDraft = schoolForm.advisor_pending_types || [];
@@ -3561,7 +3609,7 @@ export default function AdminPage() {
           window.alert(err.response?.data?.detail || "שגיאה בעדכון היועצים המלווים");
           return false;
         }
-        await axios.put(`/schools/${editingSchool.id}`, { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue, ...pendingPayload }, surface("admin_modal"));
+        await axios.put(`/schools/${editingSchool.id}`, { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue, founded_year: foundedYearForApi(schoolForm.founded_year), ...pendingPayload }, surface("admin_modal"));
         // Only when this school's ליווי row actually loaded, and only the changed fields —
         // see yearAdminOriginal. While loading/failed the fields are locked and nothing is sent.
         if (yearAdminLoadState === "loaded" && yearAdminLoadForRef.current === editingSchool.id) {
@@ -3580,7 +3628,7 @@ export default function AdminPage() {
       } else {
         let res;
         try {
-          res = await axios.post("/schools/", { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, stage: null, student_count: studentCountValue, ...pendingPayload }, surface("admin_modal"));
+          res = await axios.post("/schools/", { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, stage: null, student_count: studentCountValue, founded_year: foundedYearForApi(schoolForm.founded_year), ...pendingPayload }, surface("admin_modal"));
         } catch (err) {
           const detail = err?.response?.data?.detail;
           if (err?.response?.status === 409 && detail?.code === "duplicate_symbol") {
@@ -3682,6 +3730,7 @@ export default function AdminPage() {
       grade_levels: school.grade_levels || [],
       study_days: school.study_days || [],
       student_count: school.student_count ?? "",
+      ...Object.fromEntries(PROFILE_FIELD_KEYS.map(k => [k, school[k] == null ? "" : String(school[k])])),
       advisor_pending_types: school.advisor_pending_types || [],
     });
     setTriedSave(false);
@@ -4177,6 +4226,18 @@ export default function AdminPage() {
       if (isBlankOrError(raw)) raw = "";
       if (f.key === "finance_software") { financeSoftwareRaw = raw; return; }
       if (f.key === "ministry_stage") { ministryStageRaw = raw; return; }
+      if (PROFILE_SELECT_KEYS.includes(f.key)) {
+        // Free text at heart like the ministry stage — unknown wording becomes "אחר" + the text.
+        if (raw) Object.assign(school, matchProfileSelect(f.key, raw));
+        return;
+      }
+      if (f.key === "founded_year") {
+        if (!raw) return;
+        const year = raw.replace(/\.0+$/, "");
+        if (isValidFoundedYear(year)) school.founded_year = Number(year);
+        else rawByKey.founded_year = raw; // resolve in the problems modal
+        return;
+      }
       if (f.key === "general_notes") { generalNotes = raw; return; }
       if (IMPORT_ADVISOR_KEYS[f.key]) { advisorRaw[IMPORT_ADVISOR_KEYS[f.key]] = raw; return; }
       if (CLOSED_FIELD_SPECS[f.key]) { rawByKey[f.key] = raw; return; }
@@ -4218,6 +4279,9 @@ export default function AdminPage() {
     }
     if ("student_count" in rawByKey) {
       fieldIssues.push({ field: "student_count", label: "מס' תלמידים", target: "school", kind: "number", raw: rawByKey.student_count });
+    }
+    if ("founded_year" in rawByKey) {
+      fieldIssues.push({ field: "founded_year", label: "שנת ייסוד", target: "school", kind: "year", raw: rawByKey.founded_year });
     }
 
     // Presence of imported חט"ב contact data is the signal that this role is split for this
@@ -4357,6 +4421,9 @@ export default function AdminPage() {
         ...(r.final.advisorIdsByType?.current || []),
         ...(r.final.advisorIdsByType?.district || []),
       ])];
+      // An empty founded year (the problems modal's "leave empty") must never wipe the year an
+      // existing school already has — the PUT clears a profile field when it is sent as null.
+      if (school.founded_year == null) delete school.founded_year;
       const existingSchoolId = r.final.existingSchoolId;
       // Updating an existing (duplicate-symbol) school never needs coordinators re-supplied —
       // PUT only overwrites whatever fields this row actually provides.
@@ -5015,6 +5082,9 @@ export default function AdminPage() {
                         onChange={e => setSchoolForm(p => ({ ...p, student_count: e.target.value.replace(/\D/g, "") }))}
                         inputMode="numeric" />
                     </div>
+
+                    <SchoolProfileFieldTiles form={schoolForm} setForm={setSchoolForm} idPrefix="school"
+                      tileCls={TILE_CLS} labelCls={TILE_LABEL_CLS} showErrors={triedSave} />
                   </div>
 
                   {/* Contact table — אנשי קשר */}
