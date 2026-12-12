@@ -14,6 +14,7 @@ the country (the Ministry of Education's official file), plus each organization'
 """
 import logging
 import re
+import time
 
 import school_activity
 
@@ -279,6 +280,7 @@ def publish(db, records: list[dict], source_label: str) -> dict:
     missing (never deletes — orgs may have copies of them)."""
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
+    clear_directory_cache()
     existing = {r["symbol"]: r for r in fetch_all_directory(db)}
     rows = [{**r, "source_label": source_label, "missing_since": None, "updated_at": now} for r in records]
     for i in range(0, len(rows), 500):
@@ -496,6 +498,56 @@ def _search_term(q: str | None) -> str:
     "ע"ש" / "ממ"ד" match whichever quote character the stored name uses."""
     term = _SEARCH_STRIP.sub(" ", q or "").strip()
     return _QUOTE_CHARS.sub("_", term)
+
+
+# The whole directory for the "מאגר בתי ספר" screen (filtered/sorted in the browser, like the home
+# screen's school list). The directory changes only on a superadmin publish, so this worker keeps
+# it for a few minutes; publish clears it here (other workers catch up within the TTL).
+_ALL_CACHE_SECONDS = 600
+_all_cache: dict = {"at": 0.0, "rows": None}
+
+
+def clear_directory_cache() -> None:
+    _all_cache["rows"] = None
+
+
+def _all_directory_rows(db) -> list[dict]:
+    now = time.monotonic()
+    if _all_cache["rows"] is None or now - _all_cache["at"] > _ALL_CACHE_SECONDS:
+        rows = (
+            db.table("school_directory").select(DIRECTORY_SELECT).is_("missing_since", "null")
+            .order("name").order("symbol").execute().data or []
+        )
+        _all_cache.update(rows=rows, at=now)
+    return _all_cache["rows"]
+
+
+def all_directory_items(db, org_id: str) -> list[dict]:
+    """Every live directory entry, each merged with the org's own copy (whose values win) —
+    the same rows search_directory returns, without paging."""
+    entries = _all_directory_rows(db)
+    link_rows = (
+        db.table("school_directory_links").select("school_id, directory_id")
+        .eq("org_id", org_id).execute().data or []
+    )
+    links = {r["directory_id"]: r["school_id"] for r in link_rows}
+    copies = {}
+    if links:
+        # The org's whole list in one request — faster than ~1,000 ids in chunked in_() filters.
+        linked = set(links.values())
+        copy_rows = (
+            db.table("schools").select(COPY_SELECT).eq("org_id", org_id)
+            .neq("status", "entity").execute().data or []
+        )
+        copies = {r["id"]: r for r in copy_rows if r["id"] in linked}
+    met = schools_with_meetings(db, [c["id"] for c in copies.values() if c.get("status") != "active"])
+    items = []
+    for e in entries:
+        copy = copies.get(links.get(e["id"]))
+        if copy and copy.get("status") == "deleted":
+            copy = None
+        items.append(_merge_item(e, copy, met=bool(copy and copy["id"] in met)))
+    return items
 
 
 def search_directory(db, org_id: str, q: str | None, filters: dict, page: int, page_size: int = 50) -> dict:

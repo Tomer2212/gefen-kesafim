@@ -4102,8 +4102,8 @@ def _activate_temp_access_row(db, row: dict) -> str:
 
 
 def process_temp_advisor_access(db) -> dict:
-    """Cron-driven (piggybacks on /tasks/process-scheduled-tasks, same 15-min tick as every
-    other scheduled evaluation in this app — see task-scheduled-tasks.yml) — activates
+    """Cron-driven (piggybacks on /tasks/process-scheduled-tasks — pg_cron job
+    'tasks-process-scheduled-tasks', every 5 minutes) — activates
     pending grants whose start date has arrived, and revokes advisor_schools access whose
     temp_access_expires_at has passed. Never touches a permanent (null-expiry) row."""
     now_iso = datetime.now(timezone.utc).isoformat()

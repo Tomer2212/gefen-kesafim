@@ -1,5 +1,7 @@
 name: Process Scheduled Tasks
 
+# DISABLED in GitHub since 2026-12-12 — pg_cron job 'tasks-process-scheduled-tasks' (every 5 min)
+# is the trigger. Don't re-enable alongside it: activation has no claim, so two runs could send twice.
 on:
   schedule:
     # Every 15 minutes — evaluates tasks that were created ahead of time with a future

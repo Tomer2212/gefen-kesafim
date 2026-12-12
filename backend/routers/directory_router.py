@@ -6,6 +6,8 @@ Org users (only where organizations.directory_enabled): search the directory, op
 adopt it (create / reuse the org's private copy). Managers: move a copy into the client list
 ("הוסף לרשימת הלקוחות") or back ("החזר למאגר").
 """
+import gzip
+import json
 import logging
 import shutil
 import tempfile
@@ -15,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Response, UploadFile
 from pydantic import BaseModel
 
 import school_directory
@@ -98,6 +100,24 @@ def search_directory_schools(
                    "supervision": supervision, "sector": sector, "district": district}
         return school_directory.search_directory(db, user["org_id"], q, filters, page)
     return _with_retry("search_directory_schools", run)
+
+
+@router.get("/schools-all")
+def all_directory_schools(
+    user: Annotated[dict, Depends(get_current_user)],
+    accept_encoding: Annotated[str | None, Header()] = None,
+):
+    """The whole directory for the "מאגר בתי ספר" screen, which filters and sorts it in the
+    browser like the home screen. ~5MB of JSON, so it is sent gzip-compressed (~0.5MB)."""
+    def run(db):
+        _require_enabled(db, user)
+        return school_directory.all_directory_items(db, user["org_id"])
+    items = _with_retry("all_directory_schools", run)
+    body = json.dumps({"items": items}, ensure_ascii=False, separators=(",", ":")).encode()
+    if "gzip" not in (accept_encoding or ""):
+        return Response(content=body, media_type="application/json")
+    return Response(content=gzip.compress(body, compresslevel=5), media_type="application/json",
+                    headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
 
 
 @router.get("/picker")

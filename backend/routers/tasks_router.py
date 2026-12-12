@@ -4869,7 +4869,7 @@ def _try_activate_scheduled_task(db, task: dict) -> dict:
     already uses pre-creation, just re-run live. If any matched school currently has a problem,
     activation is held entirely: status stays 'scheduled', nothing is sent to ANY school (not
     just the problem ones), and — only on the false→true transition of has_meeting_send_problems,
-    to avoid renotifying every 15-minute tick — a single notification is created for the task's
+    to avoid renotifying every cron tick — a single notification is created for the task's
     creator. Once the underlying data is fixed (via the dedicated 'בעיות' screen for meeting
     tasks, a direct fix on the school card, or /retry-now), the very next call naturally proceeds
     past this check and sends — no separate 'resolved' bookkeeping needed, it self-heals by

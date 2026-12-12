@@ -34,6 +34,7 @@ def test_org_endpoints_require_directory_enabled(make_client, admin_db):
         client = make_client(ORG_B_MANAGER_USER)
         assert client.get("/directory/enabled").json() == {"enabled": False}
         assert client.get("/directory/schools").status_code == 403
+        assert client.get("/directory/schools-all").status_code == 403
         assert client.get("/directory/picker", params={"q": "אורט"}).status_code == 403
         assert client.post("/directory/schools/00000000-0000-0000-0000-000000000000/adopt").status_code == 403
         files = {"file": ("x.xlsx", b"x", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")}
@@ -49,6 +50,26 @@ def test_client_list_is_org_scoped(make_client):
     assert res.status_code == 400, res.text
     advisor = {**ORG_B_MANAGER_USER, "role": "advisor"}
     assert make_client(advisor).post(f"/directory/client-list/{ORG_B_SCHOOL_ID}", json={"action": "return"}).status_code == 403
+
+
+def test_full_directory_list_is_org_scoped(make_client, admin_db):
+    # The whole-directory list merges each entry with the caller's OWN copy only: org A sees its
+    # clients, org B never gets a school id (or a "client" tag) that belongs to org A.
+    org_a_ids = {s["id"] for s in admin_db.table("schools").select("id").eq("org_id", ORG_A_ID).execute().data}
+    res_a = make_client(ORG_A_MANAGER_USER).get("/directory/schools-all")
+    assert res_a.status_code == 200, res_a.text
+    items_a = res_a.json()["items"]
+    assert any(i["tag"] == "client" and i["school_id"] in org_a_ids for i in items_a)
+    before = admin_db.table("organizations").select("directory_enabled").eq("id", ORG_B_ID).execute().data[0]["directory_enabled"]
+    admin_db.table("organizations").update({"directory_enabled": True}).eq("id", ORG_B_ID).execute()
+    try:
+        res_b = make_client(ORG_B_MANAGER_USER).get("/directory/schools-all")
+        assert res_b.status_code == 200, res_b.text
+        items_b = res_b.json()["items"]
+        assert len(items_b) == len(items_a)
+        assert not any(i["school_id"] in org_a_ids for i in items_b)
+    finally:
+        admin_db.table("organizations").update({"directory_enabled": before}).eq("id", ORG_B_ID).execute()
 
 
 @pytest.fixture

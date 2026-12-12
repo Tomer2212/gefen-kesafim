@@ -8,6 +8,23 @@ import DateField from "../DateField";
 
 export const TEXT_FMTS = new Set(["text", "textMulti"]);
 
+// One shared collator: `localeCompare(..., "he", options)` builds a new one per call, which made
+// sorting ~6,000 values (the school directory) take ~0.6 s instead of ~10 ms. Same order.
+const HE_COLLATOR = new Intl.Collator("he", { numeric: true });
+
+// A values-mode filter's selection as a Set (cached per selection array), so filtering N rows
+// against a selection of N values is linear, not N×N.
+const selectedSets = new WeakMap();
+function selectedSet(selected) {
+  let set = selectedSets.get(selected);
+  if (!set) { set = new Set(selected); selectedSets.set(selected, set); }
+  return set;
+}
+
+// The header menu lists at most this many values (the search box finds the rest); "בחר הכל" and
+// the search still cover every value. Above any org's school count, so the home screen is unchanged.
+const VALUE_LIST_LIMIT = 1000;
+
 // Non-empty status values in a fixed order, used to ordinally encode control_letter_status
 // for sort/filter (like closure/goal columns' true/false/null → 2/1/0 encoding) — the empty
 // "בחר" placeholder is never a real value, so it's excluded and maps to blank (null) instead.
@@ -124,7 +141,8 @@ export function describeColumnFilter(spec, fmt, allValues = []) {
   const isTextLike = fmt === "text" || fmt === "textMulti";
   if (spec.mode === "values") {
     const selected = spec.selected || [];
-    const excluded = allValues.filter(v => !selected.includes(v));
+    const sel = selectedSet(selected);
+    const excluded = allValues.filter(v => !sel.has(v));
     const useExcluded = excluded.length > 0 && excluded.length < selected.length;
     const labels = (useExcluded ? excluded : selected).map(v =>
       v === "__BLANK__" ? "(ריקים)" : formatFilterValueLabel(isTextLike ? v : Number(v), fmt)
@@ -217,8 +235,9 @@ export function passesOneColumnFilter(rawValue, spec, fmt) {
       ? rawValue.filter(x => x !== null && x !== undefined && x !== "")
       : [];
     if (spec.mode === "values") {
-      if (arr.length === 0) return spec.selected.includes("__BLANK__");
-      return arr.some(x => spec.selected.includes(String(x)));
+      const sel = selectedSet(spec.selected);
+      if (arr.length === 0) return sel.has("__BLANK__");
+      return arr.some(x => sel.has(String(x)));
     }
     if (arr.length === 0) return false;
     return arr.some(x => {
@@ -231,8 +250,9 @@ export function passesOneColumnFilter(rawValue, spec, fmt) {
   const isText = fmt === "text";
   const isBlank = rawValue === null || rawValue === undefined || (isText && rawValue === "");
   if (spec.mode === "values") {
-    if (isBlank) return spec.selected.includes("__BLANK__");
-    return spec.selected.includes(String(rawValue));
+    const sel = selectedSet(spec.selected);
+    if (isBlank) return sel.has("__BLANK__");
+    return sel.has(String(rawValue));
   }
   // mode === "custom" — blanks never satisfy an operator
   if (isBlank) return false;
@@ -274,7 +294,7 @@ export function buildRowComparator(sortSpecs, metaList = []) {
       if (bBlank) return -1;
       if (va === vb) continue;
       const cmp = TEXT_FMTS.has(fmt)
-        ? String(va).localeCompare(String(vb), "he", { numeric: true })
+        ? HE_COLLATOR.compare(String(va), String(vb))
         : (va < vb ? -1 : 1);
       return dir === "asc" ? cmp : -cmp;
     }
@@ -379,7 +399,7 @@ export function ColumnHeaderFilter({ colDef, columnFilters, setColumnFilters, so
     }
     const list = [...seen.values()].sort((a, b) =>
       isTextLike
-        ? String(a.label).localeCompare(String(b.label), "he", { numeric: true })
+        ? HE_COLLATOR.compare(String(a.label), String(b.label))
         : a.raw - b.raw
     );
     if (hasBlank) list.push({ value: "__BLANK__", raw: null, label: "(ריקים)" });
@@ -443,16 +463,21 @@ export function ColumnHeaderFilter({ colDef, columnFilters, setColumnFilters, so
   // those matching values participate in the selection. "(ריקים)" is shown unfiltered only
   // when there is no query.
   const trimmedQuery = searchQuery.trim();
-  const filteredDistinctValues = trimmedQuery
-    ? distinctValues.filter(v => textMatchesQuery(v.label, trimmedQuery))
-    : distinctValues;
+  const filteredDistinctValues = useMemo(
+    () => (trimmedQuery ? distinctValues.filter(v => textMatchesQuery(v.label, trimmedQuery)) : distinctValues),
+    [distinctValues, trimmedQuery],
+  );
+  const draftSet = useMemo(() => new Set(draftSelected), [draftSelected]);
+  const allFilteredSelected = filteredDistinctValues.length > 0 && filteredDistinctValues.every(v => draftSet.has(v.value));
 
   function toggleSelectAll() {
-    setDraftSelected(prev =>
-      filteredDistinctValues.every(v => prev.includes(v.value))
-        ? prev.filter(v => !filteredDistinctValues.some(fv => fv.value === v))
-        : [...new Set([...prev, ...filteredDistinctValues.map(v => v.value)])]
-    );
+    setDraftSelected(prev => {
+      if (allFilteredSelected) {
+        const shown = new Set(filteredDistinctValues.map(fv => fv.value));
+        return prev.filter(v => !shown.has(v));
+      }
+      return [...new Set([...prev, ...filteredDistinctValues.map(v => v.value)])];
+    });
   }
 
   function confirmValues() {
@@ -461,10 +486,12 @@ export function ColumnHeaderFilter({ colDef, columnFilters, setColumnFilters, so
       const allValues = distinctValues.map(v => v.value);
       // With a search query: the selection is exactly the checked values among the matches
       // (hidden, non-matching values are ignored). Without a query: the checked values.
+      const allSet = new Set(allValues);
       const selected = trimmedQuery
-        ? filteredDistinctValues.filter(v => draftSelected.includes(v.value)).map(v => v.value)
-        : draftSelected.filter(v => allValues.includes(v));
-      const isAll = allValues.length > 0 && allValues.every(v => selected.includes(v));
+        ? filteredDistinctValues.filter(v => draftSet.has(v.value)).map(v => v.value)
+        : draftSelected.filter(v => allSet.has(v));
+      const selectedLookup = new Set(selected);
+      const isAll = allValues.length > 0 && allValues.every(v => selectedLookup.has(v));
       if (selected.length === 0 || isAll) delete next[key];
       else next[key] = { mode: "values", selected };
       return next;
@@ -603,7 +630,7 @@ export function ColumnHeaderFilter({ colDef, columnFilters, setColumnFilters, so
               <label className="flex items-center gap-2.5 px-4 py-1.5 border-b border-slate-100 hover:bg-blue-50 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={filteredDistinctValues.length > 0 && filteredDistinctValues.every(v => draftSelected.includes(v.value))}
+                  checked={allFilteredSelected}
                   onChange={toggleSelectAll}
                   className="w-3.5 h-3.5 rounded accent-blue-600 flex-shrink-0"
                 />
@@ -613,17 +640,22 @@ export function ColumnHeaderFilter({ colDef, columnFilters, setColumnFilters, so
                 {filteredDistinctValues.length === 0 ? (
                   <p className="text-xs text-slate-400 px-4 py-3 text-center">אין ערכים להצגה</p>
                 ) : (
-                  filteredDistinctValues.map(v => (
+                  filteredDistinctValues.slice(0, VALUE_LIST_LIMIT).map(v => (
                     <label key={v.value} className="flex items-center gap-2.5 px-4 py-1.5 hover:bg-blue-50 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={draftSelected.includes(v.value)}
+                        checked={draftSet.has(v.value)}
                         onChange={() => toggleValue(v.value)}
                         className="w-3.5 h-3.5 rounded accent-blue-600 flex-shrink-0"
                       />
                       <span className="text-sm text-slate-700">{v.label}</span>
                     </label>
                   ))
+                )}
+                {filteredDistinctValues.length > VALUE_LIST_LIMIT && (
+                  <p className="text-xs text-slate-400 px-4 py-2">
+                    מוצגים {VALUE_LIST_LIMIT.toLocaleString("he-IL")} ערכים ראשונים מתוך {filteredDistinctValues.length.toLocaleString("he-IL")} — הקלידו בחיפוש כדי למצוא ערך
+                  </p>
                 )}
               </div>
               <div className="p-2 flex items-center gap-2">
