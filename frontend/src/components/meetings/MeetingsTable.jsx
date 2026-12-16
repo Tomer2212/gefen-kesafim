@@ -117,6 +117,7 @@ export function MeetingsTable({
   aiSummaryEnabled = true,
   hideReminderColumn = false, entityMode = false,
   clientSurface,
+  onDisplayedMeetingsChange,
 }) {
   // Excel-style per-column filter + stacked multi-column sort (see meetingColumnMenu.jsx).
   // Local state only — intentionally not persisted, resets on remount / tab change.
@@ -255,6 +256,9 @@ export function MeetingsTable({
     .filter(r => passesMeetingColumnFilters(r.filterValues, columnFilters))
     .sort(buildMeetingRowComparator(sortSpecs))
     .map(r => r.m), [rows, columnFilters, sortSpecs]);
+
+  // The page's export buttons download exactly these rows (the header filters/sort live here).
+  useEffect(() => { onDisplayedMeetingsChange?.(sortedMeetings); }, [sortedMeetings, onDisplayedMeetingsChange]);
 
   // Shared props for every header menu. Spread (not an inline wrapper component) so
   // MeetingColumnMenu keeps a stable identity across re-renders and its open/draft state

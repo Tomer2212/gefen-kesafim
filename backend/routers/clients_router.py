@@ -38,7 +38,7 @@ def _require_entity(db, user: dict, entity_id: str) -> dict:
 
 
 def _row_out(row: dict) -> dict:
-    out = {k: row.get(k) for k in ("id", "name", "client_type", "entity_key", "is_client", "extra_contacts", "status")}
+    out = {k: row.get(k) for k in ("id", "name", "client_type", "entity_key", "is_client", "extra_contacts", "status", "district", "authority")}
     out["label"] = client_entities.client_label(row)
     return out
 

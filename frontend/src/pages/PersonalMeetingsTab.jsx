@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useBlocker } from "react-router-dom";
 import axios from "axios";
-import * as XLSX from "xlsx";
 import { DeleteMeetingModal } from "../components/meetings/DeleteMeetingModal";
-import { MeetingsBulkActionBar } from "../components/meetings/MeetingsBulkActionBar";
 import { MeetingsTable } from "../components/meetings/MeetingsTable";
+import MeetingsExportButtons from "../components/meetings/MeetingsExportButtons";
+import { buildSchoolMeetingsTable } from "../components/meetings/meetingsExport";
 import { MeetingSummaryModal } from "../components/meetings/MeetingSummaryModal";
 import { SchoolPickerModal, SchoolPickerPopover, schoolLabel } from "../components/meetings/SchoolPickerCell";
 import { StageScopeModal } from "../components/meetings/StageScopeModal";
-import { MEETING_STATUS_OPTIONS, MEETING_TYPE_OPTIONS, MEETING_SERVICE_TYPE_OPTIONS, STATUS_MAP, formatMeetingDate, defaultMeetingServiceType, personalDefaultServiceType } from "../components/meetings/constants";
+import { MEETING_STATUS_OPTIONS, formatMeetingDate, defaultMeetingServiceType, personalDefaultServiceType } from "../components/meetings/constants";
 import { AcademicYearSelector } from "../components/AcademicYearSelector";
 import { DEFAULT_ACADEMIC_YEAR, getAcademicYearStartDate } from "../constants/academicYears";
 import MeetingNavigationGuardModal from "../components/meetings/MeetingNavigationGuardModal";
@@ -72,9 +72,9 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
 
   const [schools, setSchools] = useState([]);
   const [selectable, setSelectable] = useState(false);
-  const [dotsOpen, setDotsOpen] = useState(false);
-  const dotsRef = useRef(null);
   const [selectedIds, setSelectedIds] = useState({});
+  // Rows the table shows after its header filters/sort (the marked-rows export keeps their order).
+  const [tableShownMeetings, setTableShownMeetings] = useState([]);
   const { openMeetingNotes } = useMeetingNotes();
   function openMeetingNotesFor(meeting) {
     openMeetingNotes({
@@ -138,13 +138,6 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
     const today = localToday();
     setFilters(f => (f.date_from === today && f.date_to === today ? f : { ...f, date_from: today, date_to: today }));
   });
-
-  // Click-outside for 3-dot
-  useEffect(() => {
-    function h(e) { if (!dotsRef.current?.contains(e.target)) setDotsOpen(false); }
-    if (dotsOpen) document.addEventListener("mousedown", h);
-    return () => document.removeEventListener("mousedown", h);
-  }, [dotsOpen]);
 
   async function loadMeetings(activeFilters, { silent } = {}) {
     if (!silent) setLoading(true);
@@ -338,18 +331,18 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
   function toggleSelect(id) {
     setSelectedIds(prev => ({ ...prev, [id]: !prev[id] }));
   }
+  // The header checkbox marks the rows the table shows (after its header filters), like its own state.
   function toggleSelectAll() {
-    const allSelected = displayedMeetings.length > 0 && displayedMeetings.every(m => selectedIds[m.id]);
+    const allSelected = tableShownMeetings.length > 0 && tableShownMeetings.every(m => selectedIds[m.id]);
     if (allSelected) {
-      setSelectedIds(prev => { const n = { ...prev }; displayedMeetings.forEach(m => delete n[m.id]); return n; });
+      setSelectedIds(prev => { const n = { ...prev }; tableShownMeetings.forEach(m => delete n[m.id]); return n; });
     } else {
-      setSelectedIds(prev => { const n = { ...prev }; displayedMeetings.forEach(m => { n[m.id] = true; }); return n; });
+      setSelectedIds(prev => { const n = { ...prev }; tableShownMeetings.forEach(m => { n[m.id] = true; }); return n; });
     }
   }
-  const selectedCount = Object.values(selectedIds).filter(Boolean).length;
 
   async function bulkDelete() {
-    const ids = Object.keys(selectedIds).filter(id => selectedIds[id]);
+    const ids = markedShown.map(m => m.id);
     const results = await Promise.allSettled(ids.map(id => {
       const m = meetings.find(x => x.id === id);
       return m ? axios.delete(`/schools/${m.school_id}/meetings/${id}`) : Promise.reject();
@@ -365,8 +358,7 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
   }
 
   async function sendBulkStatusReminders() {
-    const eligible = displayedMeetings.filter(m =>
-      selectedIds[m.id] &&
+    const eligible = markedShown.filter(m =>
       m.status === "scheduled" &&
       m.meeting_date <= localToday() &&
       m.end_time &&
@@ -378,52 +370,6 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
     );
     const sent = results.filter(r => r.status === "fulfilled").length;
     addReminderToast(`נשלחו תזכורות ל-${sent} פגישות`);
-  }
-
-  function exportSelectedToExcel() {
-    const selected = displayedMeetings.filter(m => selectedIds[m.id]);
-    const headers = ["שם מוסד", "סמל", "תאריך", "שעה", "סטטוס", "מיקום", "סוג", "עיר"];
-    const rows = selected.map(m => [
-      m.school_name || "", m.school_symbol || "",
-      m.meeting_date ? formatMeetingDate(m.meeting_date) : "",
-      m.meeting_time || "",
-      STATUS_MAP[m.status]?.label || m.status || "",
-      MEETING_TYPE_OPTIONS.find(o => o.value === m.meeting_type)?.label || m.meeting_type || "",
-      MEETING_SERVICE_TYPE_OPTIONS.find(o => o.value === m.meeting_service_type)?.label || m.meeting_service_type || "",
-      m.school_city || "",
-    ]);
-    const wsData = [headers, ...rows];
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
-    ws["!cols"] = headers.map(() => ({ wch: 20 }));
-    ws["!views"] = [{ rightToLeft: true, workbookViewId: 0 }];
-    const wb = XLSX.utils.book_new();
-    wb.Workbook = { Views: [{ RTL: true }] };
-    XLSX.utils.book_append_sheet(wb, ws, "הפגישות שלי");
-    XLSX.writeFile(wb, "הפגישות_שלי.xlsx");
-  }
-
-  async function exportSelectedToPdf() {
-    const selected = displayedMeetings.filter(m => selectedIds[m.id]);
-    const headers = ["שם מוסד", "סמל", "תאריך", "שעה", "סטטוס", "מיקום", "סוג", "עיר"];
-    const rows = selected.map(m => [
-      m.school_name || "", m.school_symbol || "",
-      m.meeting_date ? formatMeetingDate(m.meeting_date) : "",
-      m.meeting_time || "",
-      STATUS_MAP[m.status]?.label || m.status || "",
-      MEETING_TYPE_OPTIONS.find(o => o.value === m.meeting_type)?.label || m.meeting_type || "",
-      MEETING_SERVICE_TYPE_OPTIONS.find(o => o.value === m.meeting_service_type)?.label || m.meeting_service_type || "",
-      m.school_city || "",
-    ]);
-    try {
-      const res = await axios.post(
-        "/schools/export-pdf",
-        { title: `הפגישות שלי (${selected.length})`, headers, rows },
-        { responseType: "blob" },
-      );
-      const url = URL.createObjectURL(new Blob([res.data], { type: "application/pdf" }));
-      const a = document.createElement("a"); a.href = url; a.download = "הפגישות_שלי.pdf"; a.click();
-      URL.revokeObjectURL(url);
-    } catch { /* silent */ }
   }
 
   function clearFilters() {
@@ -444,6 +390,21 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
     if (districtFilter.trim()) list = list.filter(m => (m.school_district || "").includes(districtFilter.trim()));
     return list;
   }, [meetings, nameFilter, symbolFilter, cityFilter, districtFilter]);
+
+  // The table's header filters/sort live inside MeetingsTable; the downloads take its rows, and
+  // nothing while the table isn't shown (loading / error / no meetings).
+  const tableShown = !loading && !error && displayedMeetings.length > 0;
+  // "סמן פגישות": the marked meetings the table shows. The count, the downloads, the reminder and
+  // the delete all act on exactly these — a marked row later hidden by a filter is left alone.
+  // Also only meetings still in the list: the table reports its rows right after it renders, so for
+  // a moment after a filter change its copy can be the previous list.
+  const markedShown = useMemo(() => {
+    if (!tableShown) return [];
+    const current = new Set(displayedMeetings.map(m => m.id));
+    return tableShownMeetings.filter(m => selectedIds[m.id] && current.has(m.id));
+  }, [tableShown, tableShownMeetings, displayedMeetings, selectedIds]);
+  const exportMeetings = !tableShown ? [] : markedShown.length ? markedShown : tableShownMeetings;
+  const selectedCount = markedShown.length;
 
   // Non-canonical status values present in imported meetings kept as free text — added to the
   // status filter dropdown so they stay filterable.
@@ -593,25 +554,6 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
 
       {/* Main filter card */}
       <div className="glass-card rounded-xl p-4 mb-3 relative" dir="rtl">
-        {/* 3-dot menu — top-left */}
-        <div ref={dotsRef} className="absolute left-3 top-3">
-          <button type="button" aria-label="אפשרויות נוספות" onClick={() => setDotsOpen(o => !o)}
-            className={`p-1.5 rounded-lg transition-colors ${selectable ? "bg-blue-100 text-blue-600" : "text-slate-400 hover:bg-slate-100"}`}>
-            <svg aria-hidden="true" className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
-              <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
-            </svg>
-          </button>
-          {dotsOpen && (
-            <div className="absolute left-0 top-full mt-1 z-20 bg-white rounded-xl shadow-lg border border-slate-100 py-1 min-w-[130px]">
-              <button type="button"
-                onClick={() => { setSelectable(true); setSelectedIds({}); setDotsOpen(false); }}
-                className="w-full text-right px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 transition-colors">
-                סמן פגישות
-              </button>
-            </div>
-          )}
-        </div>
-
         {/* Filter fields */}
         <div className="flex flex-wrap items-end gap-4">
           <div>
@@ -660,6 +602,32 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
               </span>
             )}
           </button>
+          <MeetingsExportButtons
+            className="ms-auto self-start"
+            meetings={exportMeetings}
+            buildTable={buildSchoolMeetingsTable}
+            title={`${markedShown.length ? "הפגישות שלי — נבחרות" : "הפגישות שלי"} (${exportMeetings.length})`}
+            fileName={markedShown.length ? "הפגישות_שלי_נבחרות" : "הפגישות_שלי"}
+            selection={{
+              active: selectable, count: selectedCount,
+              onStart: () => { setSelectable(true); setSelectedIds({}); },
+              onStop: () => { setSelectedIds({}); setSelectable(false); },
+            }}
+            leadingActions={
+              <button type="button" onClick={sendBulkStatusReminders}
+                className="text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors"
+                style={{ background: "#0284c7" }}>
+                שלח תזכורת לעדכון סטטוס
+              </button>
+            }
+            trailingActions={canDeleteMeetings && (
+              <button type="button" onClick={() => setBulkDeleteConfirm(true)}
+                className="text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors"
+                style={{ background: "#dc2626" }}>
+                מחק
+              </button>
+            )}
+          />
         </div>
       </div>
 
@@ -683,17 +651,6 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
         </div>
       )}
 
-      {/* Bulk action bar */}
-      <MeetingsBulkActionBar
-        selectedCount={selectedCount}
-        canDelete={canDeleteMeetings}
-        onBulkDelete={() => setBulkDeleteConfirm(true)}
-        onClearSelection={() => { setSelectedIds({}); setSelectable(false); }}
-        onExportExcel={exportSelectedToExcel}
-        onExportPdf={exportSelectedToPdf}
-        onSendBulkReminder={sendBulkStatusReminders}
-      />
-
       {/* Table */}
       {loading ? (
         <div className="glass-card rounded-2xl p-10 flex justify-center">
@@ -716,6 +673,7 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
         <div className="relative">
           <MeetingsTable
             clientSurface="personal"
+            onDisplayedMeetingsChange={setTableShownMeetings}
             meetings={displayedMeetings}
             usersWithAccess={users || []}
             usersWithoutAccess={[]}

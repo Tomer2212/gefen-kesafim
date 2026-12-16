@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import axios from "axios";
 import { History, Phone, PhoneCall, UsersRound, CalendarDays } from "lucide-react";
@@ -9,6 +9,8 @@ import { MultiSelectChips } from "../components/MultiSelectChips";
 import { SchoolActivityModal } from "../components/SchoolActivityModal";
 import { MeetingsTable } from "../components/meetings/MeetingsTable";
 import { MeetingSummaryModal } from "../components/meetings/MeetingSummaryModal";
+import MeetingsExportButtons from "../components/meetings/MeetingsExportButtons";
+import { entityMeetingsTable, safeExportName } from "../components/meetings/meetingsExport";
 import { buildSchoolContacts } from "../components/meetings/schoolContacts";
 import { mergeMeetingsSilently } from "../components/meetings/mergeMeetings";
 import { useMeetingsPolling } from "../hooks/useMeetingsPolling";
@@ -268,6 +270,24 @@ export default function ClientPage() {
   const [canDeleteMeetings, setCanDeleteMeetings] = useState(false);
   const [showCalendarColumn, setShowCalendarColumn] = useState(false);
   const [meetings, setMeetings] = useState([]);
+  // What the table shows after its header filters/sort — what the export downloads.
+  const [displayedMeetings, setDisplayedMeetings] = useState([]);
+  // "סמן פגישות": with some marked, the downloads take only those (as in ניהול → פגישות).
+  const [selectable, setSelectable] = useState(false);
+  const [selectedIds, setSelectedIds] = useState({});
+  const toggleSelect = useCallback(id => setSelectedIds(prev => ({ ...prev, [id]: !prev[id] })), []);
+  const toggleSelectAll = useCallback(() => {
+    setSelectedIds(prev => {
+      const all = displayedMeetings.length > 0 && displayedMeetings.every(m => prev[m.id]);
+      const next = { ...prev };
+      displayedMeetings.forEach(m => { if (all) delete next[m.id]; else next[m.id] = true; });
+      return next;
+    });
+  }, [displayedMeetings]);
+  const selectedShown = useMemo(() => displayedMeetings.filter(m => selectedIds[m.id]), [displayedMeetings, selectedIds]);
+  const exportMeetings = selectedShown.length > 0 ? selectedShown : displayedMeetings;
+  function stopSelecting() { setSelectable(false); setSelectedIds({}); }
+  useEffect(() => { setSelectable(false); setSelectedIds({}); }, [clientId, academicYear]);
   const [meetingsLoading, setMeetingsLoading] = useState(false);
   const [meetingsError, setMeetingsError] = useState("");
   const [summaryModalFor, setSummaryModalFor] = useState(null);
@@ -500,6 +520,22 @@ export default function ClientPage() {
                     <button type="button" onClick={addMeeting} className="btn-blue text-sm px-4 py-2 flex items-center gap-2">
                       <span aria-hidden="true">+</span> הוסף פגישה / תיעוד עבודה
                     </button>
+                    {!meetingsLoading && !meetingsError && meetings.length > 0 && (
+                      <MeetingsExportButtons
+                        className="ms-auto"
+                        meetings={exportMeetings}
+                        buildTable={async ms => entityMeetingsTable(ms, {
+                          label: client.client_type === "district" ? "מחוז" : "בעלות",
+                          value: (client.client_type === "district" ? client.district : client.authority) || client.label,
+                        })}
+                        title={`פגישות – ${client.label} – ${academicYear} (${exportMeetings.length})`}
+                        fileName={safeExportName(`פגישות_${client.label}_${academicYear}`)}
+                        selection={{
+                          active: selectable, count: selectedShown.length,
+                          onStart: () => { setSelectable(true); setSelectedIds({}); }, onStop: stopSelecting,
+                        }}
+                      />
+                    )}
                   </div>
                   {meetingsLoading ? (
                     <div className="glass-card rounded-2xl p-10 flex justify-center">
@@ -518,6 +554,11 @@ export default function ClientPage() {
                   ) : (
                     <MeetingsTable
                       clientSurface="client_card"
+                      onDisplayedMeetingsChange={setDisplayedMeetings}
+                      selectable={selectable}
+                      selectedIds={selectedIds}
+                      onToggleSelect={toggleSelect}
+                      onToggleSelectAll={toggleSelectAll}
                       entityMode
                       hideReminderColumn
                       meetings={meetings}

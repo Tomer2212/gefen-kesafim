@@ -1,4 +1,5 @@
-import { useState, useEffect, Fragment } from "react";
+import { useState, useEffect, useId, useRef, Fragment } from "react";
+import { createPortal } from "react-dom";
 import axios from "axios";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { PartialRowUpdatesModal } from "./PartialRowUpdatesModal";
@@ -944,6 +945,15 @@ function KvuaTab({ tikhnun, activeBudgetName: propName, setActiveBudgetName: pro
   const [localName, setLocalName] = useState(null);
   const activeBudgetName = propName !== undefined ? propName : localName;
   const setActiveBudgetName = propSetter ?? setLocalName;
+  const [openRows, setOpenRows] = useState(new Set());
+  const idPrefix = useId();
+  function toggleRow(key) {
+    setOpenRows(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key); else next.add(key);
+      return next;
+    });
+  }
 
   if (!tikhnun) return <NoTikhnunNotice />;
   const allRows = tikhnun.kvua_rows ?? [];
@@ -959,6 +969,7 @@ function KvuaTab({ tikhnun, activeBudgetName: propName, setActiveBudgetName: pro
   const totalKvua    = rows.reduce((s, r) => s + (r.kvua    ?? 0), 0);
   const totalTikhnun = rows.reduce((s, r) => s + (r.tikhnun ?? 0), 0);
   const totalHefresh = rows.reduce((s, r) => s + (r.hefresh ?? 0), 0);
+  const fixedTotals = kvuaFixedTotals(allRows);
 
   const pillsEl = isMultiBudget ? (
     <div className="flex gap-2 flex-wrap" dir="rtl">
@@ -988,8 +999,11 @@ function KvuaTab({ tikhnun, activeBudgetName: propName, setActiveBudgetName: pro
     <div className="flex flex-col gap-3">
       {pillsEl}
       <div className="glass-card-dark rounded-2xl overflow-hidden">
-      <div className="table-scroll">
-        <table className="w-full text-sm border-collapse" dir="rtl">
+      {/* No height limit: the box grows and shrinks with the rows opened, never scrolls inside. */}
+      <div className="overflow-x-auto rounded-[0.875rem] border border-slate-200">
+        {/* Fixed column widths: opening a row (its panel spans all columns) never resizes them. */}
+        <table className="w-full text-sm border-collapse" dir="rtl" style={{ tableLayout: "fixed", minWidth: "760px" }}>
+          {kvuaColGroup(hasMulti ? [10, 10, 20, 20, 13, 13, 14] : [11, 23, 22, 14, 14, 16])}
           <thead>
             <tr>
               {hasMulti && <th scope="col" className="text-right px-4 py-3 text-white text-xs font-700 whitespace-nowrap sticky top-0 z-10"
@@ -1003,10 +1017,35 @@ function KvuaTab({ tikhnun, activeBudgetName: propName, setActiveBudgetName: pro
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, i) => (
-              <tr key={i} className="border-t border-slate-100" style={{ background: i % 2 === 0 ? "white" : "rgba(248,250,252,0.7)" }}>
+            {rows.map((row, i) => {
+              const rowKey = `${row.budget_type}|${row.stage}|${row.sal}|${row.tatsub}`;
+              const panelId = `${idPrefix}-kvua-plans-${i}`;
+              // "רווחת התלמיד" only shows a note, so it opens in old checks too.
+              const hasPlans = Array.isArray(row.plans) || isKvuaWelfareRow(row);
+              const isOpen = hasPlans && openRows.has(rowKey);
+              return (
+              <Fragment key={rowKey}>
+              <tr className={hasPlans ? "cursor-pointer hover:bg-blue-50/40" : undefined}
+                style={{ background: i % 2 === 0 ? "white" : "rgba(248,250,252,0.7)", borderTop: i > 0 ? KVUA_ROW_LINE : undefined }}
+                onClick={hasPlans ? () => toggleRow(rowKey) : undefined}
+                title={hasPlans ? undefined : "לפירוט התוכניות יש לעדכן את הבדיקה"}>
                 {hasMulti && <td className="px-4 py-2.5 text-right text-slate-600 text-xs">{row.budget_type}</td>}
-                <td className="px-4 py-2.5 text-right text-slate-700 text-xs">{row.stage}</td>
+                <td className="px-4 py-2.5 text-right text-slate-700 text-xs">
+                  <span className="inline-flex items-center gap-2">
+                    {hasPlans && (
+                      <button type="button" onClick={e => { e.stopPropagation(); toggleRow(rowKey); }}
+                        aria-expanded={isOpen} aria-controls={panelId}
+                        aria-label={`${isOpen ? "סגור" : "הצג"} את התוכניות של ${row.tatsub || row.sal}`}
+                        style={{ background: "none", border: "none", cursor: "pointer", padding: 0, display: "inline-flex" }}>
+                        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+                          style={{ transform: isOpen ? "rotate(180deg)" : "rotate(0deg)", transition: "transform 0.2s" }}>
+                          <path d="M4 6l4 4 4-4" stroke="#64748b" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/>
+                        </svg>
+                      </button>
+                    )}
+                    {row.stage}
+                  </span>
+                </td>
                 <td className="px-4 py-2.5 text-right text-slate-700 text-xs">{row.sal}</td>
                 <td className="px-4 py-2.5 text-right text-slate-700 text-xs">{row.tatsub}</td>
                 <td className="px-4 py-2.5 text-right text-slate-700 text-xs tabular-nums">{fmtNum(row.kvua)}</td>
@@ -1016,8 +1055,17 @@ function KvuaTab({ tikhnun, activeBudgetName: propName, setActiveBudgetName: pro
                   {fmtNum(row.hefresh)}
                 </td>
               </tr>
-            ))}
-            <tr style={{ background: "#E8EDF5" }}>
+              {isOpen && (
+                <tr>
+                  <td colSpan={hasMulti ? 7 : 6} className="p-0">
+                    <KvuaPlansPanel id={panelId} row={row} fixedTotals={fixedTotals} />
+                  </td>
+                </tr>
+              )}
+              </Fragment>
+              );
+            })}
+            <tr style={{ background: "#E8EDF5", borderTop: KVUA_ROW_LINE }}>
               {hasMulti && <td className="px-4 py-2.5" />}
               <td className="px-4 py-2.5 text-right text-sm font-700" style={{ fontWeight: 700 }} colSpan={2}>סה"כ</td>
               <td className="px-4 py-2.5" />
@@ -1033,6 +1081,281 @@ function KvuaTab({ tikhnun, activeBudgetName: propName, setActiveBudgetName: pro
       </div>
       </div>
     </div>
+  );
+}
+
+// A split plan's identity across the check's fixed-budget rows (same budget, code,
+// number, name and whole-plan amount).
+function kvuaPlanIdent(row, p) {
+  const bn = row.budget_norm ?? normalizeBudgetNameJS(row.budget_type);
+  return `${bn}|${p.rcode}|${p.mispnum}|${p.name}|${Math.round(p.split?.plan_total ?? 0)}`;
+}
+
+// {ident: the split plan's planned amount in all fixed-budget rows}; the rest of the
+// plan's amount is in flexible baskets.
+function kvuaFixedTotals(rows) {
+  const out = {};
+  for (const row of rows) {
+    for (const p of row.plans || []) {
+      if (!p.split) continue;
+      const k = kvuaPlanIdent(row, p);
+      out[k] = (out[k] ?? 0) + (p.tikhnun ?? 0);
+    }
+  }
+  return out;
+}
+
+const KVUA_PANEL_BG = "#FFFBE6";
+// Between the main table's rows (each one a sub-basket that opens).
+const KVUA_ROW_LINE = "1px solid #000";
+// One column grid for the plan tables, so "מספר מענה" and "תכנון" line up in all of them:
+// קוד, שם מענה, מספר מענה, תכנון, דיווח, הפרש, אחוז דיווח (percent of the panel's width).
+const KVUA_COLS = [5, 35, 14, 12, 12, 12, 10];
+const kvuaColGroup = cols => <colgroup>{cols.map((w, i) => <col key={i} style={{ width: `${w}%` }} />)}</colgroup>;
+const KVUA_LINE = "1px solid rgba(0,0,0,0.45)";
+
+// "רווחת התלמיד" holds fixed and flexible money together, and the Ministry's files don't
+// say which plans are on the fixed part — so its plans aren't listed.
+const KVUA_WELFARE_NOTE = "לצערנו במבנה הקבצים הנוכחי של משרד החינוך, לא ניתן לקבוע מהן התוכניות שמרכיבות את התקציב הקבוע בסל רווחת התלמיד אלא רק את סכום התקציב הקבוע שתוכנן.";
+const isKvuaWelfareRow = row => row.sal === "רווחת התלמיד" && !row.tatsub;
+
+// "הפרש" of a plan = planned but not yet reported: red, with a minus sign (0 stays plain;
+// reported beyond the plan shows a plus).
+function KvuaGap({ value }) {
+  if (value == null) return "—";
+  if (Math.abs(value) < 0.5) return <span className="text-slate-800">0</span>;
+  return (
+    <span dir="ltr" className="inline-block" style={{ color: value > 0 ? "#dc2626" : "#1e293b" }}>
+      {value > 0 ? "-" : "+"}{fmtNum(Math.abs(value))}
+    </span>
+  );
+}
+
+// The plans that make up one "תקציב קבוע" row (row.plans, built by backend/kvua_plans.py).
+function KvuaPlansPanel({ id, row, fixedTotals }) {
+  const plans = row.plans || [];
+  const hasDivuach = plans.some(p => p.divuach != null);
+  const totals = plans.reduce((t, p) => ({
+    tikhnun: t.tikhnun + (p.tikhnun ?? 0),
+    divuach: t.divuach + (p.divuach ?? 0),
+    hefresh: t.hefresh + (p.hefresh ?? 0),
+  }), { tikhnun: 0, divuach: 0, hefresh: 0 });
+  // Checks saved before the office list existed have only plans_office_total.
+  const officePlans = Array.isArray(row.office_plans) ? row.office_plans : null;
+  const officeTotal = (officePlans || []).reduce((s, p) => s + (p.tikhnun ?? 0), 0);
+  const officeOnly = plans.length === 0 && row.plans_office_total > 0;
+  const notes = [];
+  if (!officePlans && plans.length > 0 && row.plans_office_total > 0) {
+    notes.push(`עוד ${fmtNum(row.plans_office_total)} ₪ תוכננו בתת-סל זה במענים משרדיים שבית הספר לא מדווח עליהם, ולכן אינם מוצגים.`);
+  }
+  if ((row.plans_total ?? 0) > (row.kvua ?? 0) + 1) {
+    notes.push("בסל זה התקציב הקבוע והגמיש משותפים — מוצגות כל התוכניות של הסל, ולכן הסכום שלהן גבוה מהתקציב הקבוע.");
+  }
+  if (isKvuaWelfareRow(row)) {
+    return (
+      <div id={id} className="bg-slate-50 px-4 py-3" dir="rtl">
+        <p className="text-xs text-slate-700 text-right py-2">{KVUA_WELFARE_NOTE}</p>
+      </div>
+    );
+  }
+  const cell = { padding: "8px 12px", borderTop: KVUA_LINE };
+  const codeCell = { padding: "8px 6px", textAlign: "center", wordBreak: "break-word", borderTop: KVUA_LINE };
+  const bold = { ...cell, fontWeight: 700 };
+  const tableBox = { border: "1px solid #000", background: KVUA_PANEL_BG };
+  // The office table spans only קוד…תכנון of the grid, so its columns sit under the same ones above.
+  const officeShare = KVUA_COLS.slice(0, 4).reduce((s, w) => s + w, 0);
+  const officeCols = [KVUA_COLS[0] + KVUA_COLS[1], KVUA_COLS[2], KVUA_COLS[3]].map(w => (w / officeShare) * 100);
+  return (
+    <div id={id} className="bg-slate-50 px-4 py-3" dir="rtl">
+      {plans.length === 0 ? (
+        (officePlans?.length > 0) ? null : (
+          <p className="text-xs text-slate-700 text-right py-2">
+            {officeOnly ? "מענה משרדי, אין צורך בדיווח." : "אין בתת-סל זה תוכניות שבית הספר מדווח עליהן."}
+          </p>
+        )
+      ) : (
+        <>
+        {officePlans && <h4 className="text-xs text-slate-800 text-right mb-2" style={{ fontWeight: 700 }}>מענים חייבים בדיווח</h4>}
+        <div className="overflow-x-auto rounded-lg" style={tableBox}>
+          <table className="w-full text-xs border-collapse" dir="rtl" style={{ tableLayout: "fixed" }}>
+            {kvuaColGroup(KVUA_COLS)}
+            <thead>
+              <tr>
+                {["קוד", "שם מענה", "מספר מענה", "תכנון", "דיווח", "הפרש", "אחוז דיווח"].map((h, hi) => (
+                  <th key={h} scope="col" className="text-right text-slate-800"
+                    style={{ fontWeight: 700, ...(hi === 0 ? { padding: "8px 6px", textAlign: "center" } : { padding: "8px 12px" }) }}>
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {plans.map((p, pi) => {
+                const split = p.split;
+                // Newer checks carry the fixed / flexible parts; older ones are worked out from the rows.
+                const fixedAll = split ? (split.fixed_total ?? fixedTotals[kvuaPlanIdent(row, p)] ?? p.tikhnun ?? 0) : 0;
+                const fixedOther = Math.max(0, fixedAll - (p.tikhnun ?? 0));
+                const flexible = split ? (split.flexible_total ?? Math.max(0, (split.plan_total ?? 0) - fixedAll)) : 0;
+                const hasOther = fixedOther > 0.5;
+                const whole = split?.plan_divuach;
+                // Reports fill the plan's fixed part first, up to its planned amount; the rest is flexible.
+                const fixedReported = whole == null ? null : (flexible > 0.5 ? Math.min(whole, fixedAll) : whole);
+                const flexReported = whole == null ? 0 : Math.max(0, whole - fixedReported);
+                return (
+                <tr key={`${p.mispnum}|${p.rcode}|${p.name}|${pi}`}>
+                  <td className="text-slate-800" style={codeCell}>{p.rcode}</td>
+                  <td className="text-right text-slate-800" style={cell}>
+                    <span className="block" style={{ wordBreak: "break-word", whiteSpace: "normal" }}>{p.name}</span>
+                  </td>
+                  <td className="text-right text-slate-800" style={{ ...cell, wordBreak: "break-word" }}>{p.mispnum}</td>
+                  <td className="text-right text-slate-800 tabular-nums whitespace-nowrap" style={cell}>
+                    {fmtNum(p.tikhnun)}
+                    {split && (
+                      <KvuaInfoTip label="פירוט תכנון המענה" lines={[
+                        ["סכום המענה הכולל", split.plan_total],
+                        [hasOther ? "תקציב קבוע — תת-סל זה" : "תקציב קבוע", p.tikhnun],
+                        ...(hasOther ? [["תקציב קבוע — סלים אחרים", fixedOther]] : []),
+                        ...(flexible > 0.5 ? [["תקציב גמיש", flexible]] : []),
+                      ]} />
+                    )}
+                  </td>
+                  <td className="text-right text-slate-800 tabular-nums whitespace-nowrap" style={cell}>
+                    {p.divuach == null ? "—" : fmtNum(p.divuach)}
+                    {split && whole != null && p.divuach != null && (
+                      <KvuaInfoTip label="פירוט הדיווח על המענה" lines={[
+                        ["דיווח כללי למענה", whole],
+                        ...(hasOther
+                          ? [["מתוכו לתקציב הקבוע — תת-סל זה", p.divuach], ["מתוכו לתקציב הקבוע — סלים אחרים", Math.max(0, fixedReported - p.divuach)]]
+                          : [["מתוכו לתקציב הקבוע", p.divuach]]),
+                        ...(flexReported > 0.5 ? [["מתוכו לתקציב הגמיש", flexReported]] : []),
+                      ]} />
+                    )}
+                  </td>
+                  <td className="text-right tabular-nums" style={cell}><KvuaGap value={p.hefresh} /></td>
+                  <td className="text-right text-slate-800 tabular-nums" style={cell}>{p.pct == null ? "—" : fmtPct(p.pct, 2)}</td>
+                </tr>
+                );
+              })}
+              <tr>
+                <td colSpan={3} className="text-right" style={bold}>סה"כ</td>
+                <td className="text-right tabular-nums" style={bold}>{fmtNum(totals.tikhnun)}</td>
+                <td className="text-right tabular-nums" style={bold}>{hasDivuach ? fmtNum(totals.divuach) : "—"}</td>
+                <td className="text-right tabular-nums" style={bold}><KvuaGap value={hasDivuach ? totals.hefresh : null} /></td>
+                <td className="text-right tabular-nums" style={bold}>
+                  {hasDivuach && totals.tikhnun > 0 ? fmtPct(totals.divuach / totals.tikhnun, 2) : "—"}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        </>
+      )}
+      {!hasDivuach && plans.length > 0 && (
+        <p className="text-xs text-slate-600 text-right mt-2">לא הועלה קובץ דיווח ביצוע — מוצג התכנון בלבד.</p>
+      )}
+      {officePlans?.length > 0 && (
+        <>
+          <h4 className={`text-xs text-slate-800 text-right mb-2${plans.length > 0 ? " mt-8" : ""}`} style={{ fontWeight: 700 }}>
+            מענים משרדיים שאינם חייבים בדיווח
+          </h4>
+          <div className="overflow-x-auto rounded-lg" style={{ ...tableBox, width: `${officeShare}%` }}>
+            <table className="w-full text-xs border-collapse" dir="rtl" style={{ tableLayout: "fixed" }}>
+              {kvuaColGroup(officeCols)}
+              <thead>
+                <tr>
+                  {["שם מענה", "מספר מענה", "תכנון"].map(h => (
+                    <th key={h} scope="col" className="text-right text-slate-800"
+                      style={{ fontWeight: 700, padding: "8px 12px" }}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {officePlans.map((p, pi) => (
+                  <tr key={`${p.name}|${p.mispnum}|${pi}`}>
+                    <td className="text-right text-slate-800" style={cell}>
+                      <span className="block" style={{ wordBreak: "break-word", whiteSpace: "normal" }}>{p.name}</span>
+                    </td>
+                    <td className="text-right text-slate-800" style={{ ...cell, wordBreak: "break-word" }}>{p.mispnum}</td>
+                    <td className="text-right text-slate-800 tabular-nums whitespace-nowrap" style={cell}>
+                      {fmtNum(p.tikhnun)}
+                      {p.split && (() => {
+                        const fixedOther = Math.max(0, (p.split.fixed_total ?? 0) - (p.tikhnun ?? 0));
+                        const hasOther = fixedOther > 0.5;
+                        return (
+                          <KvuaInfoTip label="פירוט תכנון המענה" lines={[
+                            ["סכום המענה הכולל", p.split.plan_total],
+                            [hasOther ? "תקציב קבוע — תת-סל זה" : "תקציב קבוע", p.tikhnun],
+                            ...(hasOther ? [["תקציב קבוע — סלים אחרים", fixedOther]] : []),
+                            ...((p.split.flexible_total ?? 0) > 0.5 ? [["תקציב גמיש", p.split.flexible_total]] : []),
+                          ]} />
+                        );
+                      })()}
+                    </td>
+                  </tr>
+                ))}
+                <tr>
+                  <td colSpan={2} className="text-right" style={bold}>סה"כ</td>
+                  <td className="text-right tabular-nums" style={bold}>{fmtNum(officeTotal)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+      {notes.map(n => <p key={n} className="text-xs text-slate-600 text-right mt-2">{n}</p>)}
+    </div>
+  );
+}
+
+// ⓘ with a small two-column table (title on the right, amount on the left). Drawn in a
+// portal above the page, so no scroll box or card around the cell can clip it.
+function KvuaInfoTip({ label, lines, caption }) {
+  const ref = useRef(null);
+  const [pos, setPos] = useState(null);
+  const tipId = useId();
+  function show() {
+    const r = ref.current?.getBoundingClientRect();
+    // Above the ⓘ; below it when there is no room above (top of the window).
+    if (r) setPos({ left: r.left + r.width / 2, ...(r.top < 140 ? { below: r.bottom } : { above: r.top }) });
+  }
+  const hide = () => setPos(null);
+  // Fixed position is taken once, so scrolling while it is open would leave it behind.
+  useEffect(() => {
+    if (!pos) return undefined;
+    window.addEventListener("scroll", hide, true);
+    return () => window.removeEventListener("scroll", hide, true);
+  }, [pos]);
+  return (
+    <span className="inline-block align-middle" style={{ marginInlineStart: "4px" }}>
+      <span ref={ref} tabIndex={0} role="img" aria-label={label} aria-describedby={pos ? tipId : undefined}
+        onMouseEnter={show} onMouseLeave={hide} onFocus={show} onBlur={hide}
+        onKeyDown={e => { if (e.key === "Escape") hide(); }}
+        onClick={e => e.stopPropagation()}
+        className="inline-flex items-center justify-center rounded-full text-blue-600 cursor-help"
+        style={{ width: "14px", height: "14px", fontSize: "10px", border: "1px solid #93c5fd", fontWeight: 700, background: "white" }}>i</span>
+      {pos && createPortal(
+        <div id={tipId} role="tooltip" dir="rtl"
+          className="pointer-events-none bg-slate-800 text-white rounded-md px-3 py-2 shadow-lg"
+          style={{ position: "fixed", left: pos.left,
+                   ...(pos.below != null
+                     ? { top: pos.below + 8, transform: "translateX(-50%)" }
+                     : { top: pos.above - 8, transform: "translate(-50%, -100%)" }),
+                   zIndex: 1000, fontSize: "11px", lineHeight: 1.5, minWidth: "210px" }}>
+          <table style={{ borderCollapse: "collapse", width: "100%" }}>
+            <tbody>
+              {lines.map(([title, amount]) => (
+                <tr key={title}>
+                  <td style={{ textAlign: "right", paddingInlineEnd: "16px", whiteSpace: "nowrap" }}>{title}:</td>
+                  <td style={{ textAlign: "left", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums", fontWeight: 700 }}>{fmtNum(amount)} ₪</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {caption && <div style={{ marginTop: "4px", color: "#cbd5e1", whiteSpace: "normal", maxWidth: "240px" }}>{caption}</div>}
+        </div>,
+        document.body,
+      )}
+    </span>
   );
 }
 

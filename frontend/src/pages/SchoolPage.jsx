@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useRef, useState } from "react";
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate, useParams, useLocation, useBlocker, useSearchParams } from "react-router-dom";
 import axios from "axios";
@@ -41,6 +41,8 @@ import { DatePickerPopover } from "../components/meetings/DatePickerPopover";
 import { DeleteMeetingModal } from "../components/meetings/DeleteMeetingModal";
 import { MeetingRow } from "../components/meetings/MeetingRow";
 import { MeetingsTable } from "../components/meetings/MeetingsTable";
+import MeetingsExportButtons from "../components/meetings/MeetingsExportButtons";
+import { buildSchoolMeetingsTable, safeExportName } from "../components/meetings/meetingsExport";
 import { MeetingSummaryModal } from "../components/meetings/MeetingSummaryModal";
 import { MeetingTypeSelect } from "../components/meetings/MeetingTypeSelect";
 import MeetingNavigationGuardModal from "../components/meetings/MeetingNavigationGuardModal";
@@ -3175,6 +3177,23 @@ export default function SchoolPage() {
 
   // Meetings state
   const [meetings, setMeetings] = useState([]);
+  // What the meetings table shows after its header filters/sort — what the export downloads.
+  const [displayedMeetings, setDisplayedMeetings] = useState([]);
+  // "סמן פגישות": with some marked, the downloads take only those (as in ניהול → פגישות).
+  const [meetingsSelectable, setMeetingsSelectable] = useState(false);
+  const [selectedMeetingIds, setSelectedMeetingIds] = useState({});
+  const toggleMeetingSelect = useCallback(id => setSelectedMeetingIds(prev => ({ ...prev, [id]: !prev[id] })), []);
+  const toggleMeetingSelectAll = useCallback(() => {
+    setSelectedMeetingIds(prev => {
+      const all = displayedMeetings.length > 0 && displayedMeetings.every(m => prev[m.id]);
+      const next = { ...prev };
+      displayedMeetings.forEach(m => { if (all) delete next[m.id]; else next[m.id] = true; });
+      return next;
+    });
+  }, [displayedMeetings]);
+  const markedMeetings = useMemo(() => displayedMeetings.filter(m => selectedMeetingIds[m.id]), [displayedMeetings, selectedMeetingIds]);
+  const exportMeetings = markedMeetings.length > 0 ? markedMeetings : displayedMeetings;
+  useEffect(() => { setMeetingsSelectable(false); setSelectedMeetingIds({}); }, [schoolId, academicYear]);
   const [meetingsLoading, setMeetingsLoading] = useState(true);
   const { openMeetingNotes } = useMeetingNotes();
   // School is implicit on this page (not carried per-meeting like in the admin/personal
@@ -5942,6 +5961,20 @@ export default function SchoolPage() {
                   className="btn-blue text-sm px-4 py-2 flex items-center gap-2">
                   <span aria-hidden="true">+</span> הוסף פגישה
                 </button>
+                {!meetingsLoading && !meetingsError && meetings.length > 0 && (
+                  <MeetingsExportButtons
+                    className="ms-auto"
+                    meetings={exportMeetings}
+                    buildTable={buildSchoolMeetingsTable}
+                    title={`פגישות – ${school?.name || ""} – ${academicYear} (${exportMeetings.length})`}
+                    fileName={safeExportName(`פגישות_${school?.name || ""}_${academicYear}`)}
+                    selection={{
+                      active: meetingsSelectable, count: markedMeetings.length,
+                      onStart: () => { setMeetingsSelectable(true); setSelectedMeetingIds({}); },
+                      onStop: () => { setMeetingsSelectable(false); setSelectedMeetingIds({}); },
+                    }}
+                  />
+                )}
               </div>
 
               {/* Empty state */}
@@ -6013,6 +6046,11 @@ export default function SchoolPage() {
                 })()}
                 <MeetingsTable
                   clientSurface="school_card"
+                  onDisplayedMeetingsChange={setDisplayedMeetings}
+                  selectable={meetingsSelectable}
+                  selectedIds={selectedMeetingIds}
+                  onToggleSelect={toggleMeetingSelect}
+                  onToggleSelectAll={toggleMeetingSelectAll}
                   meetings={meetings}
                   usersWithAccess={users.filter(u => u.role === "owner" || u.role === "manager" || advisorHasAccess(u.id))}
                   usersWithoutAccess={users.filter(u => u.role === "advisor" && !advisorHasAccess(u.id))}

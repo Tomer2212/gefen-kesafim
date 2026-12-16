@@ -22,6 +22,8 @@ from bidi.algorithm import get_display
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, UploadFile, File, Form
 from fastapi.responses import Response
 from openpyxl import load_workbook, Workbook
+from openpyxl.styles import Font
+from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, field_validator
 from reportlab.lib import colors as rl_colors
 from reportlab.lib.pagesizes import A4, landscape as rl_landscape
@@ -117,6 +119,30 @@ def _he(text: str) -> str:
     return s
 
 
+def _he_wrapped(text, font: str, size: float, max_w: float) -> str:
+    """A cell's text broken into lines that fit max_w, each line reordered for display.
+
+    Table string cells never wrap, so a long value ran over its neighbors. The lines are cut
+    in logical order first — reordering the whole text and then cutting would list a Hebrew
+    cell's lines bottom-up.
+    """
+    s = str(text) if text else ""
+    if not s or pdfmetrics.stringWidth(s, font, size) <= max_w:
+        return _he(s)
+    lines: list[str] = []
+    for part in s.split("\n"):
+        line = ""
+        for word in part.split():
+            candidate = f"{line} {word}" if line else word
+            if line and pdfmetrics.stringWidth(candidate, font, size) > max_w:
+                lines.append(line)
+                line = word
+            else:
+                line = candidate
+        lines.append(line)
+    return "\n".join(_he(line) for line in lines)
+
+
 def _build_schools_pdf(title: str, headers: list[str], rows: list[list[str]]) -> bytes:
     font, font_bold = _ensure_export_fonts()
     buf = io.BytesIO()
@@ -128,8 +154,9 @@ def _build_schools_pdf(title: str, headers: list[str], rows: list[list[str]]) ->
     )
     page_w = page_size[0] - 3 * cm
     col_w = page_w / max(len(headers), 1)
-    t_headers = [_he(h) for h in reversed(headers)]
-    t_rows = [[_he(str(c)) for c in reversed(row)] for row in rows]
+    text_w = col_w - 16  # LEFTPADDING + RIGHTPADDING below
+    t_headers = [_he_wrapped(h, font_bold, 9, text_w) for h in reversed(headers)]
+    t_rows = [[_he_wrapped(c, font, 9, text_w) for c in reversed(row)] for row in rows]
     tbl = Table([t_headers, *t_rows], colWidths=[col_w] * len(headers), repeatRows=1)
     tbl.setStyle(TableStyle([
         ("FONTNAME",       (0, 0), (-1, 0),  font_bold),
@@ -14126,3 +14153,111 @@ def export_schools_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": 'attachment; filename="schools.pdf"'},
     )
+
+
+class TableXlsxExportIn(BaseModel):
+    headers: list[str]
+    rows: list[list[str]]
+    bold_columns: list[int] = []
+    sheet_name: str = "פגישות"
+
+
+def _build_table_xlsx(headers: list[str], rows: list[list[str]], bold_columns: list[int], sheet_name: str) -> bytes:
+    """An RTL sheet whose every column is exactly as wide as its widest cell.
+
+    Built here (not in the browser) because the browser's xlsx library can't write bold cells.
+    """
+    wb = Workbook()
+    ws = wb.active
+    ws.title = (re.sub(r"[\\/?*\[\]:]", "", sheet_name or "") or "גיליון")[:31]
+    ws.sheet_view.rightToLeft = True
+    bold_cols = {i for i in bold_columns if 0 <= i < len(headers)}
+    ws.append([str(h) for h in headers])
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for row in rows:
+        # A plain whole number (e.g. a school symbol) is written as a number, or Excel flags every
+        # such cell as "number stored as text"; a leading zero stays text so it isn't lost.
+        ws.append([
+            int(c) if isinstance(c, str) and c.isascii() and c.isdigit() and len(c) <= 15 and not (len(c) > 1 and c[0] == "0")
+            else ("" if c is None else str(c))
+            for c in row[:len(headers)]
+        ])
+    for i in bold_cols:
+        for (cell,) in ws.iter_rows(min_row=2, min_col=i + 1, max_col=i + 1):
+            cell.font = Font(bold=True)
+    for i, header in enumerate(headers):
+        widest = max([len(str(header))] + [len(str(r[i])) for r in rows if i < len(r) and r[i] is not None])
+        ws.column_dimensions[get_column_letter(i + 1)].width = min(widest + 2, 255)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@router.post("/export-xlsx")
+def export_table_xlsx(
+    body: TableXlsxExportIn,
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    return Response(
+        content=_build_table_xlsx(body.headers, body.rows, body.bold_columns, body.sheet_name),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="export.xlsx"'},
+    )
+
+
+class MeetingsExportInfoIn(BaseModel):
+    school_ids: list[str]
+
+
+@router.post("/meetings/export-info")
+def meetings_export_info(
+    body: MeetingsExportInfoIn,
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    """Per school of exported meetings: the name as in the national directory (the org's own
+    name when the school isn't linked to it), symbol, ownership and district as on the card.
+    Only the caller's org schools are answered."""
+    ids = list({sid for sid in body.school_ids if sid})[:5000]
+    if not ids:
+        return {}
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            schools = (
+                db.table("schools").select("id, name, symbol, authority, district")
+                .eq("org_id", user["org_id"]).in_("id", ids).execute().data or []
+            )
+            break
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("meetings_export_info attempt 1 failed: %s — resetting and retrying", exc)
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("meetings_export_info failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    directory_names: dict[str, str] = {}
+    try:
+        db = get_admin_client()
+        links = (
+            db.table("school_directory_links").select("school_id, directory_id")
+            .eq("org_id", user["org_id"]).in_("school_id", [s["id"] for s in schools]).execute().data or []
+        ) if schools else []
+        dir_ids = list({l["directory_id"] for l in links if l.get("directory_id")})
+        names = {
+            d["id"]: d.get("name")
+            for d in (db.table("school_directory").select("id, name").in_("id", dir_ids).execute().data or [])
+        } if dir_ids else {}
+        directory_names = {l["school_id"]: names[l["directory_id"]] for l in links if names.get(l.get("directory_id"))}
+    except Exception as exc:
+        logger.warning("meetings_export_info directory names failed (non-fatal): %s", exc)
+    return {
+        s["id"]: {
+            "name": directory_names.get(s["id"]) or s.get("name") or "",
+            "symbol": s.get("symbol") or "",
+            "authority": s.get("authority") or "",
+            "district": s.get("district") or "",
+        }
+        for s in schools
+    }

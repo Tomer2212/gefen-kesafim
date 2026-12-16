@@ -285,6 +285,136 @@ def _write_kvua(ws, tikhnun: dict, stage_override: str | None = None):
     c.number_format = _MONEY_FMT; c.alignment = _ALIGN_R
     c.font = _RED_FONT if total_h < 0 else _NRM_BOLD
 
+    _write_kvua_plans(ws, kvua_rows, total_ri + 2, stage_override)
+
+
+_KVUA_PLAN_HEADERS = ["קוד", "שם מענה", "מספר מענה", "תכנון", "דיווח", "הפרש", "אחוז דיווח"]
+_KVUA_OFFICE_HEADERS = ["שם מענה", "מספר מענה", "תכנון"]
+_KVUA_REPORTED_TITLE = "מענים חייבים בדיווח"
+_KVUA_OFFICE_TITLE = "מענים משרדיים שאינם חייבים בדיווח"
+# "רווחת התלמיד" holds fixed and flexible money together and the files don't say which
+# plans are on the fixed part, so its plans aren't listed (same text as the screen).
+_KVUA_WELFARE_NOTE = ("לצערנו במבנה הקבצים הנוכחי של משרד החינוך, לא ניתן לקבוע מהן התוכניות שמרכיבות "
+                      "את התקציב הקבוע בסל רווחת התלמיד אלא רק את סכום התקציב הקבוע שתוכנן.")
+
+
+def _kvua_is_welfare(row: dict) -> bool:
+    return row.get("sal") == "רווחת התלמיד" and not row.get("tatsub")
+
+
+def _kvua_row_title(row: dict, stage_override: str | None) -> str:
+    parts = [_resolve_stage_label(row.get("stage", ""), stage_override), row.get("sal", "")]
+    title = " · ".join(p for p in parts if p)
+    return f"{title} › {row['tatsub']}" if row.get("tatsub") else title
+
+
+def _kvua_plan_notes(row: dict) -> list[str]:
+    """The same notes the screen shows under a row's plans."""
+    notes = []
+    office = (row.get("plans_office_total") or 0) > 0
+    if "office_plans" in row:
+        # Office answers have their own table; nothing to say about them here.
+        if not row.get("plans") and not row["office_plans"]:
+            notes.append("אין בתת-סל זה תוכניות שבית הספר מדווח עליהן.")
+    elif not row.get("plans"):
+        notes.append("מענה משרדי, אין צורך בדיווח." if office
+                     else "אין בתת-סל זה תוכניות שבית הספר מדווח עליהן.")
+    elif office:
+        notes.append(f"עוד {int(round(row['plans_office_total'])):,} ₪ תוכננו בתת-סל זה במענים משרדיים "
+                     "שבית הספר לא מדווח עליהם, ולכן אינם מוצגים.")
+    if (row.get("plans_total") or 0) > (row.get("kvua") or 0) + 1:
+        notes.append("בסל זה התקציב הקבוע והגמיש משותפים — מוצגות כל התוכניות של הסל.")
+    if any(p.get("split") for p in row.get("plans") or []):
+        notes.append("* מענה שחלקו בסל אחר — הדיווח נזקף קודם לתקציב הקבוע של המענה, עד גובה התכנון שלו.")
+    return notes
+
+
+def _kvua_plan_totals(plans: list) -> tuple:
+    """(planned, reported or None, difference or None, pct or None) of a row's plans."""
+    has_div = any(p.get("divuach") is not None for p in plans)
+    tot_t = sum(p.get("tikhnun") or 0 for p in plans)
+    if not has_div:
+        return tot_t, None, None, None
+    tot_d = sum(p.get("divuach") or 0 for p in plans)
+    return tot_t, tot_d, tot_t - tot_d, (tot_d / tot_t if tot_t > 0 else None)
+
+
+def _write_kvua_plans(ws, kvua_rows: list, start_ri: int, stage_override: str | None = None):
+    """The plans of each fixed-budget row (row["plans"], from backend/kvua_plans.py),
+    under the main table. Checks saved before the drill-down have no "plans"."""
+    if not any("plans" in r for r in kvua_rows):
+        return
+    ri = start_ri
+    c = ws.cell(ri, 1, "פירוט התוכניות לפי תת-סל"); c.font = _NRM_BOLD; c.alignment = _ALIGN_R
+    ri += 1
+    for row in kvua_rows:
+        if "plans" not in row:
+            continue
+        ri += 1
+        c = ws.cell(ri, 1, _kvua_row_title(row, stage_override)); c.font = _NRM_BOLD; c.alignment = _ALIGN_R
+        ri += 1
+        if _kvua_is_welfare(row):
+            ws.cell(ri, 1, _KVUA_WELFARE_NOTE).alignment = _ALIGN_R
+            ri += 1
+            continue
+        plans = row.get("plans") or []
+        office_plans = row.get("office_plans") or []
+        if plans:
+            if "office_plans" in row:
+                c = ws.cell(ri, 1, _KVUA_REPORTED_TITLE); c.font = _NRM_BOLD; c.alignment = _ALIGN_R
+                ri += 1
+            for ci, h in enumerate(_KVUA_PLAN_HEADERS, 1):
+                _hdr(ws, ri, ci, h)
+            ri += 1
+            for p in plans:
+                ws.cell(ri, 1, p.get("rcode", "")).alignment = _ALIGN_R
+                c = ws.cell(ri, 2, p.get("name", "") + (" *" if p.get("split") else ""))
+                c.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
+                ws.cell(ri, 3, p.get("mispnum", "")).alignment = _ALIGN_R
+                for ci, key in ((4, "tikhnun"), (5, "divuach"), (6, "hefresh")):
+                    v = p.get(key)
+                    c = ws.cell(ri, ci, _fmt_num(v) if v is not None else "—")
+                    c.number_format = _MONEY_FMT; c.alignment = _ALIGN_R
+                    if key == "hefresh" and v is not None and v < 0:
+                        c.font = _RED_FONT
+                c = ws.cell(ri, 7, p.get("pct") if p.get("pct") is not None else "—")
+                c.number_format = _PCT2_FMT; c.alignment = _ALIGN_R
+                ri += 1
+            tot_t, tot_d, tot_h, tot_pct = _kvua_plan_totals(plans)
+            for ci in range(1, len(_KVUA_PLAN_HEADERS) + 1):
+                ws.cell(ri, ci).fill = _GRAY_ROW
+            c = ws.cell(ri, 1, 'סה"כ'); c.font = _NRM_BOLD; c.alignment = _ALIGN_R
+            for ci, v in ((4, tot_t), (5, tot_d), (6, tot_h)):
+                c = ws.cell(ri, ci, _fmt_num(v) if v is not None else "—")
+                c.number_format = _MONEY_FMT; c.alignment = _ALIGN_R; c.font = _NRM_BOLD
+            c = ws.cell(ri, 7, tot_pct if tot_pct is not None else "—")
+            c.number_format = _PCT2_FMT; c.alignment = _ALIGN_R; c.font = _NRM_BOLD
+            ri += 1
+        for note in _kvua_plan_notes(row):
+            ws.cell(ri, 1, note).alignment = _ALIGN_R
+            ri += 1
+        if office_plans:
+            if plans:
+                ri += 2
+            c = ws.cell(ri, 1, _KVUA_OFFICE_TITLE); c.font = _NRM_BOLD; c.alignment = _ALIGN_R
+            ri += 1
+            for ci, h in enumerate(_KVUA_OFFICE_HEADERS, 1):
+                _hdr(ws, ri, ci, h)
+            ri += 1
+            for p in office_plans:
+                c = ws.cell(ri, 1, p.get("name", ""))
+                c.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
+                ws.cell(ri, 2, p.get("mispnum", "")).alignment = _ALIGN_R
+                c = ws.cell(ri, 3, _fmt_num(p.get("tikhnun") or 0))
+                c.number_format = _MONEY_FMT; c.alignment = _ALIGN_R
+                ri += 1
+            for ci in range(1, len(_KVUA_OFFICE_HEADERS) + 1):
+                ws.cell(ri, ci).fill = _GRAY_ROW
+            c = ws.cell(ri, 1, 'סה"כ'); c.font = _NRM_BOLD; c.alignment = _ALIGN_R
+            c = ws.cell(ri, 3, _fmt_num(sum(p.get("tikhnun") or 0 for p in office_plans)))
+            c.number_format = _MONEY_FMT; c.alignment = _ALIGN_R; c.font = _NRM_BOLD
+            ri += 1
+
 
 def _write_partial(ws, tikhnun: dict):
     partial_rows = tikhnun.get("partial_rows", [])
@@ -567,6 +697,66 @@ def build_tikhnun_section_story(tikhnun: dict, section: str, multiplier: str = "
         tbl = Table(data, colWidths=list(reversed(col_widths)))
         tbl.setStyle(_tbl_style(len(headers), len(data), total_row=len(data)-1))
         story.append(tbl)
+
+        # The plans of each row (row["plans"]); checks saved before it have none.
+        if any("plans" in r for r in kvua_rows):
+            style_sub = ParagraphStyle("tkh_kvua_sub", fontName=font_bold, fontSize=10, alignment=2)
+            style_note = ParagraphStyle("tkh_kvua_note", fontName=font_name, fontSize=8, alignment=2,
+                                        textColor=colors.HexColor("#64748b"))
+            style_note_bold = ParagraphStyle("tkh_kvua_note_b", fontName=font_bold, fontSize=9, alignment=2)
+            story.append(Spacer(1, 0.6*cm))
+            story.append(Paragraph(rtl("פירוט התוכניות לפי תת-סל"), style_title))
+            plan_widths = [1.5*cm, 6*cm, 2*cm, 2.2*cm, 2.2*cm, 2.2*cm, 1.8*cm]
+            name_width = plan_widths[1] - 12
+            dash = lambda v, f: f(v) if v is not None else "—"
+            for row in kvua_rows:
+                if "plans" not in row:
+                    continue
+                story.append(Spacer(1, 0.4*cm))
+                story.append(Paragraph(rtl(_kvua_row_title(row, stage_override)), style_sub))
+                story.append(Spacer(1, 0.15*cm))
+                if _kvua_is_welfare(row):
+                    story.append(Paragraph(rtl(_KVUA_WELFARE_NOTE), style_note))
+                    continue
+                plans = row.get("plans") or []
+                office_plans = row.get("office_plans") or []
+                if plans:
+                    if "office_plans" in row:
+                        story.append(Paragraph(rtl(_KVUA_REPORTED_TITLE), style_note_bold))
+                        story.append(Spacer(1, 0.1*cm))
+                    pdata = [[rtl(h) for h in _KVUA_PLAN_HEADERS]]
+                    for p in plans:
+                        name = p.get("name", "") + (" *" if p.get("split") else "")
+                        name_lines = _wrap_lines(name, name_width, font_name, 8)
+                        pdata.append([rtl(p.get("rcode", "")), "\n".join(rtl(line) for line in name_lines),
+                                      rtl(p.get("mispnum", "")), fmt_money(p.get("tikhnun")),
+                                      dash(p.get("divuach"), fmt_money), dash(p.get("hefresh"), fmt_money),
+                                      dash(p.get("pct"), fmt_pct)])
+                    tot_t, tot_d, tot_h, tot_pct = _kvua_plan_totals(plans)
+                    pdata.append([rtl('סה"כ'), "", "", fmt_money(tot_t), dash(tot_d, fmt_money),
+                                  dash(tot_h, fmt_money), dash(tot_pct, fmt_pct)])
+                    pdata = _rev(pdata)
+                    ptbl = Table(pdata, colWidths=list(reversed(plan_widths)))
+                    ptbl.setStyle(_tbl_style(len(_KVUA_PLAN_HEADERS), len(pdata), total_row=len(pdata)-1))
+                    story.append(ptbl)
+                for note in _kvua_plan_notes(row):
+                    story.append(Spacer(1, 0.1*cm))
+                    story.append(Paragraph(rtl(note), style_note))
+                if office_plans:
+                    story.append(Spacer(1, 0.6*cm if plans else 0.1*cm))
+                    story.append(Paragraph(rtl(_KVUA_OFFICE_TITLE), style_note_bold))
+                    story.append(Spacer(1, 0.1*cm))
+                    owidths = [plan_widths[1] + plan_widths[0], plan_widths[2], plan_widths[3]]
+                    odata = [[rtl(h) for h in _KVUA_OFFICE_HEADERS]]
+                    for p in office_plans:
+                        name_lines = _wrap_lines(p.get("name", ""), owidths[0] - 12, font_name, 8)
+                        odata.append(["\n".join(rtl(line) for line in name_lines),
+                                      rtl(p.get("mispnum", "")), fmt_money(p.get("tikhnun"))])
+                    odata.append([rtl('סה"כ'), "", fmt_money(sum(p.get("tikhnun") or 0 for p in office_plans))])
+                    odata = _rev(odata)
+                    otbl = Table(odata, colWidths=list(reversed(owidths)))
+                    otbl.setStyle(_tbl_style(len(_KVUA_OFFICE_HEADERS), len(odata), total_row=len(odata)-1))
+                    story.append(otbl)
 
     elif section == "partial":
         story.append(Paragraph(rtl("טרם דווח"), style_title))

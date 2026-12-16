@@ -43,6 +43,7 @@ from logic.schoolcash_processor import load_schoolcash
 from logic.reconciler import BEINAYIM_ONLY, TIKKON_ONLY, reconcile, _lists_for_year
 from logic.tikhnun_processor import load_tikhnun, cross_reference_doch, build_tikhnun_result
 from logic.tikhnun_exporter import export_tikhnun_excel, export_tikhnun_pdf
+from kvua_plans import attach_kvua_plans
 
 router = APIRouter()
 
@@ -2402,8 +2403,8 @@ def _build_finance_ichud_budget_map(
             try:
                 wb = _lw(str(fpath), read_only=True)
                 for sheet_name in wb.sheetnames:
-                    budget_norm = _norm_bname(sheet_name)
-                    if not budget_norm or budget_norm == sheet_name:
+                    budget_norm = _payscool_sheet_budget(wb[sheet_name], sheet_name)
+                    if not budget_norm or budget_norm not in _KNOWN_BUDGET_NAMES:
                         continue
 
                     covered_set.add(budget_norm)
@@ -2628,7 +2629,11 @@ def _finalize_tikhnun_metrics(
 
     # Rebuild partial_rows
     _balance_warnings: dict[str, dict] = {}
+    # {(budget_norm, plan_key, report_code): reported} of every plan (not only the
+    # partial ones) — the "תקציב קבוע" drill-down reads it. None = no doch.
+    _plan_divuach: dict | None = None
     if doch_budget_norms and results_clean and "partial_rows" in tikhnun_result:
+        _plan_divuach = {}
         from collections import defaultdict as _defdict
 
         def _pk_perut(r):
@@ -2775,6 +2780,7 @@ def _finalize_tikhnun_metrics(
                 if _trail:
                     divuach = exec_sums.get(budget_norm, {}).get(_trail, divuach)
             _credited[budget_norm] = _credited.get(budget_norm, 0.0) + divuach
+            _plan_divuach[(budget_norm, pkey, g["rcode"])] = divuach
             hefresh     = tikhnun_v - divuach
             if hefresh < 1:
                 continue
@@ -2843,6 +2849,11 @@ def _finalize_tikhnun_metrics(
             L_i = float(ov.get("planned") or 0)
             ov["fixed_gap_abs"]      = fixed_gap
             ov["flexible_remaining"] = H_i - L_i - fixed_gap
+
+    try:
+        attach_kvua_plans(tikhnun_result, perut_rows, _plan_divuach, doch_budget_norms)
+    except Exception as exc:
+        logger.warning("kvua plans drill-down failed (non-fatal): %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -2950,6 +2961,32 @@ def _split_finance_kesafim(finance_paths: list, results_clean: list, academic_ye
     }
 
 
+def _payscool_sheet_budget(ws, sheet_name: str) -> str:
+    """The normalized budget of one PaySchool sheet. The title above the column header
+    ("תקציב גפ"ן-₪39,004.67", row 2) names it whatever the sheet is called — sheets are
+    often renamed ("Data", "data", ...), and reading the sheet name alone lost every finance
+    row of such a file (school 160481, 9.12.26). With no title naming a known budget it is
+    exactly what it was before: normalize_budget_name(sheet_name), the raw name when that
+    names no budget."""
+    from zihuy_core import normalize_budget_name as _nb
+    try:
+        for row in ws.iter_rows(max_row=6, values_only=True):
+            cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
+            if "סעיף" in cells:
+                break
+            # Only the "תקציב <name>-<amount>" title: other cells above the header (a school
+            # name, say) may contain a budget word by chance.
+            for cell in cells:
+                if not cell.startswith("תקציב"):
+                    continue
+                budget = _nb(cell.rsplit("-", 1)[0] if "-" in cell else cell)
+                if budget in _KNOWN_BUDGET_NAMES:
+                    return budget
+    except Exception as exc:
+        logger.warning("_payscool_sheet_budget: title of %s unreadable: %s", sheet_name, exc)
+    return _nb(sheet_name)
+
+
 def _load_payscool_sheet_df(fpath, sheet_name: str):
     """Load one PaySchool sheet as a reconcilable DataFrame (report_code + ichud).
     Replicates load_payscool logic for a named sheet. Returns None if unusable.
@@ -3006,10 +3043,9 @@ def _split_finance_payscool(finance_paths: list, results_clean: list, academic_y
     for fpath in finance_paths:
         try:
             wb = openpyxl.load_workbook(str(fpath), read_only=True)
-            sheet_names = wb.sheetnames
+            sheet_budgets = [(s, _payscool_sheet_budget(wb[s], s)) for s in wb.sheetnames]
             wb.close()
-            for sname in sheet_names:
-                budget_norm = _nb(sname)
+            for sname, budget_norm in sheet_budgets:
                 if not budget_norm:
                     continue
                 df = _load_payscool_sheet_df(fpath, sname)
@@ -3235,7 +3271,9 @@ def _run_per_combo_reconciliation(
         doch_sub = gefen_splits.get(combo)
         fin_sub  = finance_splits.get(combo)
 
-        if doch_sub is None or doch_sub.empty:
+        doch_empty = doch_sub is None or doch_sub.empty
+        fin_empty  = fin_sub is None or fin_sub.empty
+        if doch_empty and fin_empty:
             per_combo[key] = {
                 "budget": budget_norm, "stage": stage,
                 "not_checked": False,
@@ -3244,7 +3282,7 @@ def _run_per_combo_reconciliation(
             }
             continue
 
-        if fin_sub is None or fin_sub.empty:
+        if fin_empty:
             # Finance file doesn't cover this budget — mark as not checked (not a false "0 discrepancies")
             per_combo[key] = {
                 "budget": budget_norm, "stage": stage,
@@ -3257,6 +3295,12 @@ def _run_per_combo_reconciliation(
                 "finance_rows_checked": 0,
             }
             continue
+
+        if doch_empty:
+            # Nothing reported against this budget in Gefen (e.g. a doch listing only planned
+            # responses — school 160481, 9.12.26): every finance row of it that Gefen has
+            # nowhere is a gap. This used to answer "no gaps" without looking at finance.
+            doch_sub = df_gefen.iloc[0:0]
 
         try:
             in_fng, in_gnf, division, fin_checked = reconcile(doch_sub, fin_sub, academic_year)
@@ -3281,10 +3325,13 @@ def _run_per_combo_reconciliation(
                 "finance_rows_checked": fin_checked,
             }
         except Exception as exc:
-            logger.warning("per-combo reconciliation failed for %s: %s", key, exc)
+            # Never a silent "no gaps": the screen and downloads print this text instead.
+            logger.warning("per-combo reconciliation failed for %s: %s", key, exc, exc_info=True)
             per_combo[key] = {
                 "budget": budget_norm, "stage": stage,
-                "not_checked": False,
+                "not_checked": True,
+                "not_checked_reason": "error",
+                "not_checked_text": f"לא ניתן היה לבצע השוואה עבור תקציב {budget_norm} — שגיאה בעיבוד הקבצים",
                 "in_finance_not_gefen": [], "in_gefen_not_finance": [],
                 "division": "both", "finance_rows_checked": 0,
             }

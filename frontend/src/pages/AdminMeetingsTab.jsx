@@ -1,11 +1,11 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import axios from "axios";
-import * as XLSX from "xlsx";
 import { DeleteMeetingModal } from "../components/meetings/DeleteMeetingModal";
-import { MeetingsBulkActionBar } from "../components/meetings/MeetingsBulkActionBar";
 import { MeetingsTable } from "../components/meetings/MeetingsTable";
 import { MeetingSummaryModal } from "../components/meetings/MeetingSummaryModal";
 import { SchoolPickerModal, SchoolPickerPopover, schoolLabel } from "../components/meetings/SchoolPickerCell";
+import MeetingsExportButtons from "../components/meetings/MeetingsExportButtons";
+import { buildSchoolMeetingsTable } from "../components/meetings/meetingsExport";
 import { StageScopeModal } from "../components/meetings/StageScopeModal";
 import { DirectCoordinationModal } from "../components/meetings/DirectCoordinationModal";
 import AdvisorAccessGrantModal from "../components/meetings/AdvisorAccessGrantModal";
@@ -14,7 +14,7 @@ import BlockedDatesModal from "../components/meetings/BlockedDatesModal";
 import ImportMeetingsModal from "../components/meetings/ImportMeetingsModal";
 import ImportValueMappingModal from "../components/meetings/ImportValueMappingModal";
 import { AdvisorFinderModal } from "../components/meetings/AdvisorFinderModal";
-import { MEETING_STATUS_OPTIONS, MEETING_TYPE_OPTIONS, MEETING_SERVICE_TYPE_OPTIONS, STATUS_MAP, formatMeetingDate, defaultMeetingServiceType, resolveDefaultAdvisorIds } from "../components/meetings/constants";
+import { MEETING_STATUS_OPTIONS, MEETING_TYPE_OPTIONS, MEETING_SERVICE_TYPE_OPTIONS, formatMeetingDate, defaultMeetingServiceType, resolveDefaultAdvisorIds } from "../components/meetings/constants";
 import { AcademicYearSelector } from "../components/AcademicYearSelector";
 import { DEFAULT_ACADEMIC_YEAR, getAcademicYearStartDate } from "../constants/academicYears";
 import { getMissingCriticalFields, isMeetingIncomplete } from "../components/meetings/meetingCompleteness";
@@ -91,9 +91,9 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
   useMeetingDirectorySchools(meetings, schools, setSchools, schoolsLoaded);
 
   const [selectable, setSelectable] = useState(false);
-  const [dotsOpen, setDotsOpen] = useState(false);
-  const dotsRef = useRef(null);
   const [selectedIds, setSelectedIds] = useState({});
+  // Rows the table shows after its header filters/sort (see exportMeetings).
+  const [tableShownMeetings, setTableShownMeetings] = useState([]);
   const { openMeetingNotes } = useMeetingNotes();
   function openMeetingNotesFor(meeting) {
     openMeetingNotes({
@@ -267,16 +267,6 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
       setSchoolsLoaded(true);
     }
   }
-
-  // Close 3-dot dropdown on outside click
-  useEffect(() => {
-    if (!dotsOpen) return;
-    function handler(e) {
-      if (dotsRef.current && !dotsRef.current.contains(e.target)) setDotsOpen(false);
-    }
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [dotsOpen]);
 
   // Persist all filter/search state to sessionStorage on every change
   useEffect(() => {
@@ -617,15 +607,29 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
   function toggleSelect(id) {
     setSelectedIds(prev => ({ ...prev, [id]: !prev[id] }));
   }
+  // The header checkbox marks the rows the table shows (after its header filters), like its own state.
   function toggleSelectAll() {
-    const allSelected = displayedMeetings.length > 0 && displayedMeetings.every(m => selectedIds[m.id]);
+    const allSelected = tableShownMeetings.length > 0 && tableShownMeetings.every(m => selectedIds[m.id]);
     if (allSelected) {
-      setSelectedIds(prev => { const n = { ...prev }; displayedMeetings.forEach(m => delete n[m.id]); return n; });
+      setSelectedIds(prev => { const n = { ...prev }; tableShownMeetings.forEach(m => delete n[m.id]); return n; });
     } else {
-      setSelectedIds(prev => { const n = { ...prev }; displayedMeetings.forEach(m => { n[m.id] = true; }); return n; });
+      setSelectedIds(prev => { const n = { ...prev }; tableShownMeetings.forEach(m => { n[m.id] = true; }); return n; });
     }
   }
-  const selectedCount = Object.values(selectedIds).filter(Boolean).length;
+  // The table's header filters/sort live inside MeetingsTable; the export takes its rows from
+  // there, and nothing while the table isn't shown (loading / error / no meetings).
+  const tableShown = !loading && !(error && meetings.length === 0) && displayedMeetings.length > 0;
+  // "סמן פגישות": the marked meetings the table shows. The count, the downloads, the reminder and
+  // the delete all act on exactly these — a marked row later hidden by a filter is left alone.
+  // Also only meetings still in the list: the table reports its rows right after it renders, so for
+  // a moment after a filter change its copy can be the previous list.
+  const markedShown = useMemo(() => {
+    if (!tableShown) return [];
+    const current = new Set(displayedMeetings.map(m => m.id));
+    return tableShownMeetings.filter(m => selectedIds[m.id] && current.has(m.id));
+  }, [tableShown, tableShownMeetings, displayedMeetings, selectedIds]);
+  const exportMeetings = !tableShown ? [] : markedShown.length ? markedShown : tableShownMeetings;
+  const selectedCount = markedShown.length;
 
   async function sendStatusReminder(meeting, force = false) {
     try {
@@ -647,8 +651,7 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
   }
 
   async function sendBulkStatusReminders() {
-    const eligible = displayedMeetings.filter(m =>
-      selectedIds[m.id] &&
+    const eligible = markedShown.filter(m =>
       m.status === "scheduled" &&
       m.meeting_date <= todayLocal() &&
       m.end_time &&
@@ -665,65 +668,11 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
     addReminderToast(`נשלחו תזכורות ל-${sent} פגישות`);
   }
 
-  function exportSelectedToExcel() {
-    const selected = displayedMeetings.filter(m => selectedIds[m.id]);
-    const headers = ["שם מוסד", "סמל", "תאריך", "שעה", "סטטוס", "מיקום", "סוג", "יועצים", "עיר"];
-    const rows = selected.map(m => [
-      m.school_name || "",
-      m.school_symbol || "",
-      m.meeting_date ? formatMeetingDate(m.meeting_date) : "",
-      m.meeting_time || "",
-      STATUS_MAP[m.status]?.label || m.status || "",
-      MEETING_TYPE_OPTIONS.find(o => o.value === m.meeting_type)?.label || m.meeting_type || "",
-      MEETING_SERVICE_TYPE_OPTIONS.find(o => o.value === m.meeting_service_type)?.label || m.meeting_service_type || "",
-      (m.advisor_profiles || []).map(p => p?.full_name || p?.email || "").filter(Boolean).join(", "),
-      m.school_city || "",
-    ]);
-    const wsData = [headers, ...rows];
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
-    ws["!cols"] = headers.map(() => ({ wch: 20 }));
-    ws["!views"] = [{ rightToLeft: true, workbookViewId: 0 }];
-    const wb = XLSX.utils.book_new();
-    wb.Workbook = { Views: [{ RTL: true }] };
-    XLSX.utils.book_append_sheet(wb, ws, "פגישות");
-    XLSX.writeFile(wb, "פגישות_נבחרות.xlsx");
-  }
 
-  async function exportSelectedToPdf() {
-    const selected = displayedMeetings.filter(m => selectedIds[m.id]);
-    const headers = ["שם מוסד", "סמל", "תאריך", "שעה", "סטטוס", "מיקום", "סוג", "יועצים", "עיר"];
-    const rows = selected.map(m => [
-      m.school_name || "",
-      m.school_symbol || "",
-      m.meeting_date ? formatMeetingDate(m.meeting_date) : "",
-      m.meeting_time || "",
-      STATUS_MAP[m.status]?.label || m.status || "",
-      MEETING_TYPE_OPTIONS.find(o => o.value === m.meeting_type)?.label || m.meeting_type || "",
-      MEETING_SERVICE_TYPE_OPTIONS.find(o => o.value === m.meeting_service_type)?.label || m.meeting_service_type || "",
-      (m.advisor_profiles || []).map(p => p?.full_name || p?.email || "").filter(Boolean).join(", "),
-      m.school_city || "",
-    ]);
-    try {
-      const res = await axios.post(
-        "/schools/export-pdf",
-        { title: `פגישות נבחרות (${selected.length})`, headers, rows },
-        { responseType: "blob" },
-      );
-      const url = URL.createObjectURL(new Blob([res.data], { type: "application/pdf" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "פגישות_נבחרות.pdf";
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch {
-      // silently ignore
-    }
-  }
-
-  const sharedSelectedCount = meetings.filter(m => selectedIds[m.id] && (m.advisor_ids || []).length > 1).length;
+  const sharedSelectedCount = markedShown.filter(m => (m.advisor_ids || []).length > 1).length;
 
   async function bulkDelete() {
-    const ids = Object.keys(selectedIds).filter(id => selectedIds[id]);
+    const ids = markedShown.map(m => m.id);
     const results = await Promise.allSettled(ids.map(id => {
       const m = meetings.find(x => x.id === id);
       return m ? axios.delete(`/schools/${m.school_id}/meetings/${id}`, { params: { confirm_all: true } }) : Promise.reject();
@@ -749,54 +698,6 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
     setSelectedIds({});
   }
 
-  function meetingToRow(m) {
-    return [
-      formatMeetingDate(m.meeting_date),
-      STATUS_MAP[m.status]?.label || m.status || "",
-      schoolLabel({ name: m.school_name, symbol: m.school_symbol, city: m.school_city }),
-      m.start_time || "",
-      m.end_time || "",
-      (m.advisor_profiles || []).map(p => p.full_name || p.email).join(", "),
-      (m.participants || []).map(p => p.name).join(", "),
-      MEETING_TYPE_OPTIONS.find(o => o.value === m.meeting_type)?.label || m.meeting_type || "",
-      MEETING_SERVICE_TYPE_OPTIONS.find(o => o.value === m.meeting_service_type)?.label || m.meeting_service_type || "",
-      m.notes || "",
-      m.reminder_enabled ? "פעיל" : "כבוי",
-    ];
-  }
-
-  const EXPORT_HEADERS = ["תאריך", "סטטוס", "שם מוסד", "התחלה", "סיום", "יועץ מבצע", "משתתפים", "מיקום", "סוג", "הערות", "תזכורת"];
-
-  function exportMeetingsToExcel() {
-    const rows = displayedMeetings.map(meetingToRow);
-    const wsData = [EXPORT_HEADERS, ...rows];
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
-    ws["!cols"] = EXPORT_HEADERS.map(() => ({ wch: 22 }));
-    ws["!views"] = [{ rightToLeft: true, workbookViewId: 0 }];
-    const wb = XLSX.utils.book_new();
-    wb.Workbook = { Views: [{ RTL: true }] };
-    XLSX.utils.book_append_sheet(wb, ws, "פגישות");
-    XLSX.writeFile(wb, "פגישות.xlsx");
-  }
-
-  async function exportMeetingsToPdf() {
-    const rows = displayedMeetings.map(meetingToRow);
-    try {
-      const res = await axios.post(
-        "/schools/export-pdf",
-        { title: `פגישות (${displayedMeetings.length})`, headers: EXPORT_HEADERS, rows },
-        { responseType: "blob" },
-      );
-      const url = URL.createObjectURL(new Blob([res.data], { type: "application/pdf" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "פגישות.pdf";
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch {
-      // silently ignore
-    }
-  }
 
   const advancedFilterCount = (cityFilter ? 1 : 0) + (districtFilter ? 1 : 0);
   const currentSchoolPickerMeeting = schoolPickerFor && schoolPickerFor !== "new"
@@ -1037,31 +938,6 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
 
       {/* Always-visible base filter panel */}
       <div className="glass-card rounded-xl p-4 mb-3 relative" dir="rtl">
-        {/* 3-dot menu — top-left corner */}
-        <div ref={dotsRef} className="absolute left-3 top-3">
-          <button
-            type="button"
-            aria-label="אפשרויות נוספות"
-            onClick={() => setDotsOpen(o => !o)}
-            className={`p-1.5 rounded-lg transition-colors ${selectable ? "bg-blue-100 text-blue-600" : "text-slate-400 hover:bg-slate-100"}`}
-          >
-            <svg aria-hidden="true" className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
-              <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
-            </svg>
-          </button>
-          {dotsOpen && (
-            <div className="absolute left-0 top-full mt-1 z-20 bg-white rounded-xl shadow-lg border border-slate-100 py-1 min-w-[130px]">
-              <button
-                type="button"
-                onClick={() => { setSelectable(true); setSelectedIds({}); setDotsOpen(false); }}
-                className="w-full text-right px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 transition-colors"
-              >
-                סמן פגישות
-              </button>
-            </div>
-          )}
-        </div>
-
         {/* Filter fields + נקה סינון in the same flex row */}
         <div className="flex flex-wrap items-end gap-4">
           <div>
@@ -1120,6 +996,32 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
               </span>
             )}
           </button>
+          <MeetingsExportButtons
+            className="ms-auto self-start"
+            meetings={exportMeetings}
+            buildTable={buildSchoolMeetingsTable}
+            title={`${markedShown.length ? "פגישות נבחרות" : "פגישות"} (${exportMeetings.length})`}
+            fileName={markedShown.length ? "פגישות_נבחרות" : "פגישות"}
+            selection={{
+              active: selectable, count: selectedCount,
+              onStart: () => { setSelectable(true); setSelectedIds({}); },
+              onStop: () => { setSelectedIds({}); setSelectable(false); },
+            }}
+            leadingActions={
+              <button type="button" onClick={sendBulkStatusReminders}
+                className="text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors"
+                style={{ background: "#0284c7" }}>
+                שלח תזכורת לעדכון סטטוס
+              </button>
+            }
+            trailingActions={canDeleteMeetings && (
+              <button type="button" onClick={() => setBulkDeleteConfirm(true)}
+                className="text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors"
+                style={{ background: "#dc2626" }}>
+                מחק
+              </button>
+            )}
+          />
         </div>
       </div>
 
@@ -1143,16 +1045,6 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
         </div>
       )}
 
-      <MeetingsBulkActionBar
-        selectedCount={selectedCount}
-        canDelete={canDeleteMeetings}
-        onBulkDelete={() => setBulkDeleteConfirm(true)}
-        onClearSelection={() => { setSelectedIds({}); setSelectable(false); }}
-        onExportExcel={exportSelectedToExcel}
-        onExportPdf={exportSelectedToPdf}
-        onSendBulkReminder={sendBulkStatusReminders}
-      />
-
       {loading ? (
         <div className="glass-card rounded-2xl p-10 flex justify-center">
           <div role="status" aria-label="טוען פגישות"><div aria-hidden="true" className="spinner w-8 h-8" /></div>
@@ -1173,6 +1065,7 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
           {error && <p role="alert" className="text-red-600 text-sm mb-2">{error}</p>}
           <MeetingsTable
             clientSurface="admin"
+            onDisplayedMeetingsChange={setTableShownMeetings}
             meetings={displayedMeetings}
             usersWithAccessFor={usersWithAccessFor}
             usersWithoutAccessFor={usersWithoutAccessFor}
@@ -1219,28 +1112,6 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
         </div>
       )}
 
-      <div className="flex items-center gap-2 mt-4">
-        <button type="button" onClick={exportMeetingsToPdf}
-          className="text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors flex items-center gap-1.5"
-          style={{ background: "#b45309" }} aria-label="הורד PDF">
-          <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="7 10 12 15 17 10"/>
-            <line x1="12" y1="15" x2="12" y2="3"/>
-          </svg>
-          PDF
-        </button>
-        <button type="button" onClick={exportMeetingsToExcel}
-          className="text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors flex items-center gap-1.5"
-          style={{ background: "#166534" }} aria-label="הורד Excel">
-          <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="7 10 12 15 17 10"/>
-            <line x1="12" y1="15" x2="12" y2="3"/>
-          </svg>
-          Excel
-        </button>
-      </div>
     </div>
   );
 });

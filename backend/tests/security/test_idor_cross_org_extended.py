@@ -2628,3 +2628,20 @@ def test_round_requests_preview_own_org_works_and_drops_strangers(org_b_client, 
     assert [s["school_id"] for s in resp.json()["schools"]] == [ORG_B_SCHOOL_ID]
     # A dry run: no link is minted.
     assert admin_db.table("meeting_booking_tokens").select("id", count="exact").eq("school_id", ORG_B_SCHOOL_ID).execute().count == tokens_before
+
+
+# Meetings download — POST /schools/meetings/export-info (school name/symbol/ownership/district per school id).
+
+def test_meetings_export_info_cross_org_returns_nothing(org_a_client):
+    resp = org_a_client.post("/schools/meetings/export-info", json={"school_ids": [ORG_B_SCHOOL_ID]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {}
+
+
+def test_meetings_export_info_own_org_works_and_drops_strangers(org_b_client):
+    resp = org_b_client.post("/schools/meetings/export-info", json={"school_ids": [ORG_B_SCHOOL_ID, ORG_A_SCHOOL_ID]})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert list(data) == [ORG_B_SCHOOL_ID]
+    assert set(data[ORG_B_SCHOOL_ID]) == {"name", "symbol", "authority", "district"}
+    assert data[ORG_B_SCHOOL_ID]["name"]
