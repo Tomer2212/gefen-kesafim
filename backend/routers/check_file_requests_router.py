@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel
 
+import school_directory
 import task_logic
 from academic_years import ACADEMIC_YEARS, DEFAULT_ACADEMIC_YEAR, resolve_inherited_year_admin
 from auth import get_current_user
@@ -328,7 +329,8 @@ def _build_row(*, school: dict, user: dict, academic_year: str, batch_id: str, r
     expires_at = _link_expiry()
     upload_url = f"{os.getenv('APP_URL', '')}/check-upload/{token}"
     email_html = render_email(
-        body_html, recipient_name=recipient.get("name"), school_name=school.get("name") or "",
+        # {school_name} = the official directory name (set by the caller), never the org's nickname.
+        body_html, recipient_name=recipient.get("name"), school_name=school.get("official_name") or school.get("name") or "",
         sender_name=sender_name, expires_date=_date_label(expires_at),
         files=[i["label"] for i in snapshot["items"]], upload_url=upload_url,
         opt_out_link=_opt_out_link(recipient["email"]) if opt_out else None,
@@ -447,6 +449,7 @@ def send_check_file_request(school_id: str, body: SendRequestIn, user: Annotated
     year = _valid_year(body.academic_year)
     db = get_admin_client()
     school = _load_school(db, user, school_id)
+    school_directory.with_official_names(db, school["org_id"], [school])
 
     body_html = sanitize_rich_html(body.body_html, "נוסח ההודעה ארוך מדי") or ""
     missing = _missing_tokens(body_html)
@@ -622,6 +625,7 @@ def request_missing_check_files(school_id: str, request_id: str, user: Annotated
     in the monthly limit like any request."""
     db = get_admin_client()
     school = _load_school(db, user, school_id)
+    school_directory.with_official_names(db, school["org_id"], [school])
     rows = db.table("check_file_requests").select("*").eq("id", request_id).eq("school_id", school_id).execute().data
     if not rows:
         raise HTTPException(status_code=404, detail="הבקשה לא נמצאה")
@@ -698,7 +702,7 @@ def _load_public_context(token: str) -> tuple[dict, dict]:
             row = rows[0]
             if _now() > datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00")):
                 raise HTTPException(status_code=410, detail="פג תוקפו של קישור זה")
-            schools = db.table("schools").select("id, name, stage, finance_software, symbol").eq("id", row["school_id"]).execute().data
+            schools = db.table("schools").select("id, org_id, name, stage, finance_software, symbol").eq("id", row["school_id"]).execute().data
             if not schools:
                 raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
             return row, schools[0]
@@ -732,7 +736,8 @@ def get_check_upload_checklist(token: str):
     has_plan_file = any(f.get("identified_type") == "tikhnun" for f in uploaded)
     year = row["academic_year"]
     return {
-        "school_name": school["name"],
+        # Shown to the school: its official directory name, never the org's internal nickname.
+        "school_name": school_directory.official_name(db, school.get("org_id"), school),
         "expires_at": row["expires_at"],
         "expires_date": _date_label(row["expires_at"]),
         "years": [{

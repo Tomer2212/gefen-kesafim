@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 import booking_lock
 import booking_requests
 import graph_client
+import school_directory
 import meeting_activity
 import meeting_rounds
 import meeting_rules
@@ -645,9 +646,10 @@ def get_booking_info(token: str):
     db = get_admin_client()
     token_row = _get_valid_token(db, token, allow_closed=True)
     if token_row.get("closed_message"):
-        school_res = db.table("schools").select("name").eq("id", token_row["school_id"]).execute()
+        school_res = db.table("schools").select("id, org_id, name").eq("id", token_row["school_id"]).execute()
+        closed_school = (school_res.data or [{}])[0]
         return {"mode": "closed", "message": token_row["closed_message"],
-                "school_name": (school_res.data or [{}])[0].get("name")}
+                "school_name": school_directory.official_name(db, closed_school.get("org_id"), closed_school) or None}
 
     # Round-7: record the first time this link is actually opened — a 100%-reliable "link
     # clicked" signal for TaskPanel's send-status tooltip (unlike email-open pixel tracking,
@@ -659,10 +661,12 @@ def get_booking_info(token: str):
         except Exception as exc:
             logger.warning("failed to record first_viewed_at for token %s (non-fatal): %s", token_row["id"], exc)
 
-    school_res = db.table("schools").select("id, name").eq("id", token_row["school_id"]).execute()
+    school_res = db.table("schools").select("id, org_id, name").eq("id", token_row["school_id"]).execute()
     if not school_res.data:
         raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
     school = school_res.data[0]
+    # The page is the school's: its official directory name, never the org's internal nickname.
+    school_name = school_directory.official_name(db, school.get("org_id"), school)
 
     if _is_range_mode(token_row):
         rule = token_row.get("_round_rule")
@@ -673,7 +677,7 @@ def get_booking_info(token: str):
             not booked_keys and all(_round_blocking(token_row, r) and not _range_existing_meeting(db, token_row, r)
                                     and not _round_has_meeting(rule, r) for r in all_ranges)
         )):
-            return {"mode": "closed", "message": NOT_NEEDED_MESSAGE, "school_name": school["name"]}
+            return {"mode": "closed", "message": NOT_NEEDED_MESSAGE, "school_name": school_name}
         advisor_ids = token_row.get("advisor_ids") or [token_row["advisor_id"]]
         advisor_res = db.table("profiles").select("id, full_name").in_("id", advisor_ids).execute()
         advisor_names_by_id = {a["id"]: a["full_name"] for a in (advisor_res.data or [])}
@@ -715,7 +719,7 @@ def get_booking_info(token: str):
             ranges.append({**r, "booked": is_booked, "existing_meeting": existing, "existing_meeting_fyi": existing_fyi, "advisor_names": range_advisor_names})
         return {
             "mode": "ranges",
-            "school_name": school["name"],
+            "school_name": school_name,
             "advisor_names": advisor_names,
             "ranges": ranges,
         }
@@ -725,7 +729,7 @@ def get_booking_info(token: str):
 
     return {
         "mode": "months",
-        "school_name": school["name"],
+        "school_name": school_name,
         "advisor_name": advisor_name,
         "open_months": _open_months(token_row),
         "scheduling_window": token_row["scheduling_window"],

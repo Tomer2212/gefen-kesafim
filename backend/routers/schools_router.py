@@ -6489,15 +6489,16 @@ def process_booking_email_queue(request: Request):
                 opt_out_link = f"{os.getenv('APP_URL', '')}/tasks/opt-out?email={email_lower}&token={task_logic.make_optout_token(email_lower)}"
 
             booking_url = f"{os.getenv('APP_URL', '')}/book/{token_row['token']}"
+            official_school_name = school_directory.official_name(db, row["org_id"], school)
             html = booking_logic.build_booking_request_email_html(
                 recipient_name=recipient_name,
-                school_name=school["name"],
+                school_name=official_school_name,
                 advisor_name=advisor.get("full_name") or "",
                 months=token_row["months"],
                 booking_url=booking_url,
                 opt_out_link=opt_out_link,
             )
-            subject = f"קביעת פגישה - {school['name']}"
+            subject = f"קביעת פגישה - {official_school_name}"
             booking_logic.send_booking_request_email(row["org_id"], row["advisor_id"], to_email, subject, html)
 
             db.table("meeting_booking_email_queue").update({
@@ -9339,7 +9340,9 @@ def download_school_file(
 
 def _build_meeting_subject(db, school_id: str, participants: list[dict] | None, primary_contact_key: str | None,
                             meeting_service_type: str | None = None) -> str:
-    """Outlook event subject: "<service type> - <school>, <city> - <contact name> - <contact phone>".
+    """Outlook event subject: "<service type> - <school> - <symbol> - <city> - <contact name> - <contact phone>".
+    The event is shared with the school's invited contacts, so <school> is the official directory
+    name (school_directory.official_name), never the org's internal nickname; any empty part is left out.
     The service-type prefix is omitted entirely when the meeting has none set — never shows
     an empty leading " - ".
 
@@ -9348,12 +9351,12 @@ def _build_meeting_subject(db, school_id: str, participants: list[dict] | None, 
     otherwise `primary_contact_key` (explicitly chosen by the user via a disambiguation
     dialog on the frontend — e.g. multiple participants with no single principal, or both
     principals selected together for a six-year school) picks which one. Falls back to
-    just "<school>, <city>" if there's no participant to resolve.
+    just "<school> - <symbol> - <city>" if there's no participant to resolve.
     """
     try:
         row = (
             db.table("schools")
-            .select("name, city, principal_name, principal_phone, principal_chativa_name, "
+            .select("id, org_id, name, symbol, city, principal_name, principal_phone, principal_chativa_name, "
                      "principal_chativa_phone, secretary_name, secretary_phone, "
                      "secretary_chativa_name, secretary_chativa_phone, "
                      "finance_contact_name, finance_contact_phone, "
@@ -9365,9 +9368,8 @@ def _build_meeting_subject(db, school_id: str, participants: list[dict] | None, 
     except Exception:
         school = {}
 
-    school_name = school.get("name") or ""
-    city = school.get("city") or ""
-    base = f"{school_name}, {city}" if city else school_name
+    school_name = school_directory.official_name(db, school.get("org_id"), school) if school else ""
+    base = " - ".join(p for p in (school_name, (school.get("symbol") or "").strip(), (school.get("city") or "").strip()) if p)
 
     contact_map = {
         "principal": (school.get("principal_name"), school.get("principal_phone")),
@@ -11964,6 +11966,9 @@ def send_direct_coordination_request(
 
     import task_logic  # local import — task_logic imports from this module at module level
 
+    # What the school reads in the email: its official directory name, never the org's nickname.
+    official_school_name = school_directory.official_name(db, user["org_id"], school)
+
     def _resolve_slot(base: str, stage_scope: str | None) -> str | None:
         if base == "district" or school.get("stage") != "sheshshnati":
             return base
@@ -12135,9 +12140,9 @@ def send_direct_coordination_request(
             opt_out_link = f"{os.getenv('APP_URL', '')}/tasks/opt-out?email={email_lower}&token={task_logic.make_optout_token(email_lower)}"
         group_advisor_names = [advisor_names_map[aid] for aid in group_advisor_ids]
         html = booking_logic.build_direct_coordination_email_html(
-            coordinator["name"], school["name"], group_advisor_names, group_ranges, booking_url, opt_out_link,
+            coordinator["name"], official_school_name, group_advisor_names, group_ranges, booking_url, opt_out_link,
         )
-        subject = f"בקשה לתיאום פגישה - {school['name']}"
+        subject = f"בקשה לתיאום פגישה - {official_school_name}"
         try:
             booking_logic.send_booking_request_email(user["org_id"], group_advisor_ids[0], email, subject, html)
         except Exception as exc:
@@ -14237,21 +14242,7 @@ def meetings_export_info(
             else:
                 logger.error("meetings_export_info failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
-    directory_names: dict[str, str] = {}
-    try:
-        db = get_admin_client()
-        links = (
-            db.table("school_directory_links").select("school_id, directory_id")
-            .eq("org_id", user["org_id"]).in_("school_id", [s["id"] for s in schools]).execute().data or []
-        ) if schools else []
-        dir_ids = list({l["directory_id"] for l in links if l.get("directory_id")})
-        names = {
-            d["id"]: d.get("name")
-            for d in (db.table("school_directory").select("id, name").in_("id", dir_ids).execute().data or [])
-        } if dir_ids else {}
-        directory_names = {l["school_id"]: names[l["directory_id"]] for l in links if names.get(l.get("directory_id"))}
-    except Exception as exc:
-        logger.warning("meetings_export_info directory names failed (non-fatal): %s", exc)
+    directory_names = school_directory.official_names(get_admin_client(), user["org_id"], schools)  # never raises
     return {
         s["id"]: {
             "name": directory_names.get(s["id"]) or s.get("name") or "",

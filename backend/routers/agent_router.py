@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 import advisor_pending
 import booking_logic
 import booking_token_logic
+import school_directory
 import school_profile_fields
 import task_logic
 from academic_years import DEFAULT_ACADEMIC_YEAR
@@ -259,6 +260,7 @@ SYSTEM_PROMPT = f"""אתה "סוכן ניהול" — עוזר AI בתוך אזו
 - `recipient_role` אחד מ: principal (מנהל/ת), secretary (מנהלנית), finance_contact (איש/אשת קשר פיננסי), meeting_coordinator (אחראי/ת לתיאום פגישות, כפי שהוגדר לכל בית ספר בנפרד).
 - `channel`: כרגע **Outlook (email_outlook) חסום זמנית** עקב הגבלת שליחה שהטילה Microsoft על הטננט (בטיפול מול התמיכה) — **העדף `email_resend` כברירת מחדל** אלא אם המשתמש מבקש Outlook במפורש ומודע למגבלה. `whatsapp_twilio` עדיין לא זמין בפועל (תשתית בלבד).
 - גוף ההודעה תומך ב-`{{school_name}}` (שם בית הספר) ו-`{{booking_link}}` (לינק אמיתי לקביעת פגישה מהיומן של היועץ הפתור — רק אם צריך).
+- **לעולם אל תכתוב שם של בית ספר כטקסט בנושא או בגוף ההודעה** — תמיד `{{school_name}}`. השמות שאתה רואה הם הכינויים הפנימיים של הארגון; `{{school_name}}` מוחלף בשליחה בשם הרשמי של בית הספר ממאגר בתי הספר, שהוא השם היחיד שבית הספר אמור לראות.
 
 **אם ובאם ההודעה מכילה `{{booking_link}}`** — לפני שליחה, לכל בית ספר צריך יועץ מלווה פתור וחלון זמנים מוגדר:
 - יועץ מלווה יחיד → נבחר אוטומטית. יותר מאחד → ציין בעברית את שמות כל המועמדים ושאל איזה מהם, וחכה לתשובה. אפשר גם override מפורש (`resolve_task_advisor`) גם כשאין עמימות.
@@ -730,7 +732,8 @@ def _exec_create_and_send_task(org_id: str, user_id: str, tool_input: dict) -> t
         # Bypasses _tasks_router._build_booking_link (which auto-picks the first advisor and a
         # hardcoded window) — this flow already resolved advisor+window per-school with the
         # manager's explicit input, so it calls the token machinery directly with those values.
-        schools_full = {s["id"]: s for s in db.table("schools").select("*").in_("id", school_ids).execute().data or []}
+        schools_full = {s["id"]: s for s in school_directory.with_official_names(
+            db, org_id, db.table("schools").select("*").in_("id", school_ids).execute().data or [])}
         recipient_role = message_config.get("recipient_role")
         channel = message_config.get("channel")
         body_template = message_config.get("body_template") or ""

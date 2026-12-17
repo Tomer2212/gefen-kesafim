@@ -59,16 +59,16 @@ def test_replaced_principal_keeps_snapshot_name_without_new_phone():
 
 def test_snapshot_phone_wins():
     subject = _subject([{"key": "principal", "name": "מנהל ותיק", "phone": "050-1111111"}])
-    assert subject == "בית ספר, עיר - מנהל ותיק - 050-1111111"
+    assert subject == "בית ספר - עיר - מנהל ותיק - 050-1111111"
 
 
 def test_same_person_uses_current_phone():
     subject = _subject([{"key": "secretary", "name": " מנהלנית "}])
-    assert subject == "בית ספר, עיר - מנהלנית - 050-3333333"
+    assert subject == "בית ספר - עיר - מנהלנית - 050-3333333"
 
 
 def test_no_participants_is_school_and_city():
-    assert _subject([]) == "בית ספר, עיר"
+    assert _subject([]) == "בית ספר - עיר"
 
 
 def test_duplicate_role_key_uses_first_saved_participant():
@@ -77,10 +77,10 @@ def test_duplicate_role_key_uses_first_saved_participant():
         [{"key": "principal", "name": "מנהל חדש"}, {"key": "principal", "name": "מנהל ותיק"}],
         key="principal",
     )
-    assert subject == "בית ספר, עיר - מנהל חדש - 050-2222222"
+    assert subject == "בית ספר - עיר - מנהל חדש - 050-2222222"
 
 
 def test_tasks_domain_key_resolves_phone_when_same_person():
     school = {**SCHOOL, "finance_contact_name": "רו\"ח", "finance_contact_phone": "050-4444444"}
     subject = _subject([{"key": "finance_contact", "name": "רו\"ח"}], school=school)
-    assert subject == "בית ספר, עיר - רו\"ח - 050-4444444"
+    assert subject == "בית ספר - עיר - רו\"ח - 050-4444444"

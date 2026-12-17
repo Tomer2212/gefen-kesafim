@@ -389,6 +389,97 @@ def ensure_linked(db, org_id: str, school_id: str, symbol: str | None, actor_id:
     return is_linked(db, school_id)
 
 
+def official_names(db, org_id: str | None, schools: list[dict]) -> dict:
+    """{school_id: name} — the name a SCHOOL sees (emails, calendar invites, public link pages).
+    An org's own `schools.name` is often an internal nickname ("614347 - 1/1 - קול אליהו"), so
+    anything sent or shown to a school uses the directory's official name instead:
+    1. the school's directory link (this org's) → school_directory.name (also an entry that
+       went missing from the latest file — its last official name);
+    2. no link: its symbol, when only this school of the org has it and the entry isn't linked
+       to another school of the org (the same rule linking uses);
+    3. else the org's own name (districts/ownerships, schools the directory doesn't know).
+    `schools` = rows with at least `id` (`name` is the fallback if the lookup fails). Never raises."""
+    fallback = {s["id"]: s.get("name") or "" for s in schools if s.get("id")}
+    ids = list(fallback)
+    if not ids or not org_id:
+        return fallback
+    try:
+        rows = (
+            db.table("schools").select("id, name, symbol, client_type")
+            .eq("org_id", org_id).in_("id", ids).execute().data or []
+        )
+        names = {r["id"]: r.get("name") or "" for r in rows}
+        links = (
+            db.table("school_directory_links").select("school_id, directory_id")
+            .eq("org_id", org_id).in_("school_id", ids).execute().data or []
+        )
+        directory_by_school = {l["school_id"]: l["directory_id"] for l in links if l.get("directory_id")}
+
+        unlinked = {
+            r["id"]: (r.get("symbol") or "").strip() for r in rows
+            if r["id"] not in directory_by_school and (r.get("client_type") or "school") == "school"
+            and (r.get("symbol") or "").strip()
+        }
+        by_symbol: dict[str, dict] = {}
+        if unlinked:
+            symbols = list(set(unlinked.values()))
+            org_rows = (
+                db.table("schools").select("id, symbol")
+                .eq("org_id", org_id).neq("status", "deleted").in_("symbol", symbols).execute().data or []
+            )
+            per_symbol: dict[str, int] = {}
+            for r in org_rows:
+                sym = (r.get("symbol") or "").strip()
+                per_symbol[sym] = per_symbol.get(sym, 0) + 1
+            entries = db.table("school_directory").select("id, symbol, name").in_("symbol", symbols).execute().data or []
+            taken = {
+                l["directory_id"] for l in (
+                    db.table("school_directory_links").select("directory_id")
+                    .eq("org_id", org_id).in_("directory_id", [e["id"] for e in entries]).execute().data or []
+                )
+            } if entries else set()
+            by_symbol = {
+                e["symbol"]: e for e in entries
+                if per_symbol.get(e["symbol"], 0) == 1 and e["id"] not in taken
+            }
+
+        directory_ids = list(set(directory_by_school.values()))
+        directory_names = {
+            d["id"]: d.get("name") for d in (
+                db.table("school_directory").select("id, name").in_("id", directory_ids).execute().data or []
+            )
+        } if directory_ids else {}
+
+        result = dict(fallback)
+        for sid in ids:
+            official = None
+            if sid in directory_by_school:
+                official = directory_names.get(directory_by_school[sid])
+            elif sid in unlinked and unlinked[sid] in by_symbol:
+                official = by_symbol[unlinked[sid]].get("name")
+            result[sid] = (official or "").strip() or names.get(sid) or fallback[sid]
+        return result
+    except Exception as exc:
+        logger.warning("official school names lookup failed (non-fatal, org names used): %s", exc)
+        return fallback
+
+
+def official_name(db, org_id: str | None, school: dict) -> str:
+    """official_names for one school row (needs `id`; `name` is the fallback)."""
+    if not school or not school.get("id"):
+        return (school or {}).get("name") or ""
+    return official_names(db, org_id, [school]).get(school["id"]) or school.get("name") or ""
+
+
+def with_official_names(db, org_id: str | None, schools: list[dict]) -> list[dict]:
+    """Sets `official_name` on each row in place (read by tasks_router's {school_name} tag)."""
+    names = official_names(db, org_id, schools)
+    for s in schools:
+        if s.get("id"):
+            s["official_name"] = names.get(s["id"]) or s.get("name") or ""
+    return schools
+
+
 def return_to_directory(db, school_id: str, org_id: str, actor_id: str | None, source: str | None) -> None:
     """The one way a linked school leaves the client list (or the recycle bin): it becomes an
     ordinary directory copy — every meeting and detail kept, open to every user of the org like

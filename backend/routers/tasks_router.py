@@ -39,6 +39,7 @@ import rich_html
 import booking_token_logic
 import graph_client
 import school_activity
+import school_directory
 import slot_policy
 import booking_lock
 import task_logic
@@ -2881,6 +2882,12 @@ def delete_task(task_id: str, user: Annotated[dict, Depends(get_current_user)]):
     return {"ok": True}
 
 
+def _school_facing_name(school: dict) -> str:
+    """{school_name} as the school sees it: the official directory name
+    (school_directory.with_official_names), never the org's internal nickname."""
+    return school.get("official_name") or school.get("name") or ""
+
+
 def _render_template(template: str, school: dict, booking_link: str | None = None, opt_out_link: str | None = None,
                       meetings_list: str | None = None, recipient_name: str | None = None,
                       advisor_names: str | None = None, keep_tokens: bool = False) -> str:
@@ -2892,7 +2899,7 @@ def _render_template(template: str, school: dict, booking_link: str | None = Non
     template text itself, e.g. "מבוקש לתאם עם {advisor_names} את"). Effectively always non-empty
     for meeting tasks in practice — _build_meeting_ranges refuses to build a booking link at
     all when no advisor resolves for any range, so ranges_data never reaches this function empty."""
-    text = (template or "").replace("{school_name}", school.get("name") or "")
+    text = (template or "").replace("{school_name}", _school_facing_name(school))
     if "{recipient_name}" in text:
         text = text.replace("{recipient_name}", recipient_name or "")
     if "{advisor_names}" in text:
@@ -3093,7 +3100,7 @@ def _rich_body_to_email_html(rich_body: str, school: dict, *, recipient_name: st
     the inner HTML; the caller wraps it with _email_shell."""
     def esc(v):
         return html.escape(v or "", quote=False)
-    body = (rich_body.replace("{school_name}", esc(school.get("name")))
+    body = (rich_body.replace("{school_name}", esc(_school_facing_name(school)))
             .replace("{recipient_name}", esc(recipient_name))
             .replace("{advisor_names}", esc(advisor_names)))
     rewriter = _RichEmailRewriter()
@@ -3676,6 +3683,7 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
     academic_year = task.get("academic_year") or DEFAULT_ACADEMIC_YEAR
 
     schools = db.table("schools").select("*").in_("id", school_ids).execute().data or []
+    school_directory.with_official_names(db, org_id, schools)
     year_rows = (
         db.table("school_year_admin_data")
         .select("school_id, client_status, meeting_duration_gefen, meeting_duration_current, meeting_duration_district, "

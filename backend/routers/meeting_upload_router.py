@@ -13,6 +13,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
+import school_directory
 from auth import get_current_user
 from supabase_client import get_admin_client, reset_admin_client
 from academic_years import DEFAULT_ACADEMIC_YEAR, get_academic_year_date_range, resolve_requested_upload_years
@@ -428,7 +429,7 @@ def get_meeting_upload_checklist(token: str):
         raise HTTPException(status_code=404, detail="הפגישה לא נמצאה")
     meeting = meeting_res.data[0]
 
-    school_res = db.table("schools").select("id, name, stage, finance_software").eq("id", meeting["school_id"]).execute()
+    school_res = db.table("schools").select("id, org_id, name, stage, finance_software").eq("id", meeting["school_id"]).execute()
     if not school_res.data:
         raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
     school = school_res.data[0]
@@ -467,7 +468,8 @@ def get_meeting_upload_checklist(token: str):
         })
 
     return {
-        "school_name": school["name"],
+        # Shown to the school: its official directory name, never the org's internal nickname.
+        "school_name": school_directory.official_name(db, school.get("org_id"), school),
         "meeting_date": meeting["meeting_date"],
         "years": years_out,
     }
@@ -965,6 +967,7 @@ def request_missing_files(meeting_id: str, user: Annotated[dict, Depends(get_cur
 
     sent, failed_count = 0, 0
     subject = "חסרים קבצים לפגישה הקרובה"
+    official_school_name = school_directory.official_name(db, school.get("org_id"), school)
     for p, scope, missing_items in requests:
         email_addr = p["email"]
         # One recipient's failure must not stop the others from getting theirs.
@@ -984,7 +987,7 @@ def request_missing_files(meeting_id: str, user: Annotated[dict, Depends(get_cur
         html = f"""
 <html><body dir="rtl" style="font-family: Arial, sans-serif; font-size: 14px; color: #1e293b;">
 <p>שלום,</p>
-<p>קיבלנו חלק מהקבצים לפגישה הקרובה בבית הספר <b>{school['name']}</b> — תודה!
+<p>קיבלנו חלק מהקבצים לפגישה הקרובה בבית הספר <b>{official_school_name}</b> — תודה!
 מתברר שעדיין חסרים הקבצים הבאים:</p>
 <ul>{items_html}</ul>
 {year_html}
