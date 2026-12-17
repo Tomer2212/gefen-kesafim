@@ -68,6 +68,8 @@ import { MINISTRY_STAGE_OPTIONS, MINISTRY_STAGE_OTHER, ministryStageLabel, match
 import { DISTRICT_OPTIONS } from "../constants/clientEntities";
 import MeetingPlanModal from "../components/meetingPlan/MeetingPlanModal";
 import GefenCurrentCoordinatorsPrompt, { shouldAskSeparateMeetings } from "../components/meetingPlan/GefenCurrentCoordinatorsPrompt";
+import { DuplicateContactPhonesModal } from "../components/DuplicateContactPhonesModal";
+import { duplicatePhonesToConfirm, duplicatePhonesKey } from "../components/contactPhoneDuplicates";
 import { PLAN_TYPES, SEPARATE_KEY, normalizePlan, planSummary, planTypeSummary, planTypesForCard, spreadPlan } from "../constants/meetingPlan";
 import DateField from "../components/DateField";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
@@ -2287,10 +2289,13 @@ export default function AdminPage() {
   // "פגישה אחת או נפרדות?" — asked once per coordinator choice (separateAskedForRef) on save.
   const [separatePrompt, setSeparatePrompt] = useState(false);
   const separateAskedForRef = useRef(null);
+  // One phone number on several contacts — asked once per set of repeats ("שמור בכל זאת").
+  const [phoneDupPrompt, setPhoneDupPrompt] = useState(null);
+  const phoneDupConfirmedRef = useRef(null);
   const [accessLinkedToAdvisors, setAccessLinkedToAdvisors] = useState(false);
   const [editingSchool, setEditingSchool] = useState(null);
   const [showSchoolForm, setShowSchoolForm] = useState(false);
-  useEffect(() => { if (!showSchoolForm) separateAskedForRef.current = null; }, [showSchoolForm]);
+  useEffect(() => { if (!showSchoolForm) { separateAskedForRef.current = null; phoneDupConfirmedRef.current = null; } }, [showSchoolForm]);
   const [savingSchool, setSavingSchool] = useState(false);
   const [triedSave, setTriedSave] = useState(false);
   const [schoolConflict, setSchoolConflict] = useState(null); // {existing_school_id, existing_school_name, existing_school_status} from a 409
@@ -3513,6 +3518,11 @@ export default function AdminPage() {
     if (schoolForm.school_phone && validateSchoolPhone(schoolForm.school_phone)) return;
     const requiredSlots = slotsForSchool({ ...schoolForm, stage: effectiveSchoolFormStage }, yearAdminForm.service_type);
     if (requiredSlots.some(slot => !schoolForm.meeting_coordinators?.[slot])) return;
+    const phoneDupes = duplicatePhonesToConfirm(editingSchool, { ...schoolForm, stage: effectiveSchoolFormStage });
+    if (phoneDupes.length && phoneDupConfirmedRef.current !== duplicatePhonesKey(phoneDupes)) {
+      setPhoneDupPrompt(phoneDupes);
+      return false;
+    }
     // Different גפן and שוטף coordinators: one combined meeting or separate ones? (work plan)
     let yaForm = yearAdminForm;
     if (opts?.markSeparate) {
@@ -4927,6 +4937,17 @@ export default function AdminPage() {
                       {triedSave && !schoolForm.symbol && <span className="text-xs text-red-500 block mt-0.5" role="alert">שדה חובה</span>}
                       {!editingSchool && triedSave && schoolForm.symbol && !symbolError && schools.some(s => s.symbol === schoolForm.symbol) && (
                         <span className="text-xs text-red-500 block mt-0.5" role="alert">סמל זה כבר קיים בארגון</span>
+                      )}
+                      {phoneDupPrompt && (
+                        <DuplicateContactPhonesModal
+                          groups={phoneDupPrompt}
+                          onCancel={() => setPhoneDupPrompt(null)}
+                          onConfirm={() => {
+                            phoneDupConfirmedRef.current = duplicatePhonesKey(phoneDupPrompt);
+                            setPhoneDupPrompt(null);
+                            saveSchool();
+                          }}
+                        />
                       )}
                       {separatePrompt && (
                         <GefenCurrentCoordinatorsPrompt

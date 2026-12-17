@@ -257,7 +257,7 @@ function GuideWindowItem({ id, guideKey, minimized, minimizedOrder }) {
         <div className="flex gap-2 px-5 py-3 border-t border-slate-100 flex-shrink-0" data-html2canvas-ignore="true">
           <button type="button" onClick={handleDownloadPdf} disabled={downloadingPdf}
             className="flex-1 py-2 rounded-xl font-medium text-sm transition-colors disabled:opacity-70"
-            style={{ background: pdfError ? "#fee2e2" : "#f1f5f9", color: pdfError ? "#dc2626" : "#334155" }}>
+            style={{ background: "#fef2f2", color: pdfError ? "#dc2626" : "#b91c1c", border: "1px solid #fecaca" }}>
             {downloadingPdf ? "מכין PDF..." : pdfError ? "שגיאה, נסה שוב" : "הורד PDF"}
           </button>
           <button type="button" onClick={() => navigate("/contact")}

@@ -1142,6 +1142,7 @@ export default function TaskMeetingResolutionModal({
                                     {n && <b>בעיה {n}: </b>}
                                     פגישת {choicePartLabel(q)} תיקבע עבור: <b>{describeChoice(q, picked || [])}</b>
                                     {!draftValue(key, null) && q.from_round && " (נבחר קודם בסבב)"}
+                                    {!draftValue(key, null) && q.from_filter && " (לפי הסינון של המשימה)"}
                                   </span>
                                   <button type="button" disabled={saving}
                                     onClick={() => setChangingChoices(prev => new Set(prev).add(key))}
@@ -1206,7 +1207,7 @@ export default function TaskMeetingResolutionModal({
           </button>
           <div className="flex items-center gap-2">
             {!taskId && remainingSchools.length > 0 && (
-              <button type="button" onClick={handleExport} className="text-sm px-4 py-2 rounded-xl font-medium bg-slate-100 text-slate-700 hover:bg-slate-200">
+              <button type="button" onClick={handleExport} className="text-sm px-4 py-2 rounded-xl font-medium bg-green-50 text-green-700 border border-green-200 hover:bg-green-100">
                 ייצוא לאקסל
               </button>
             )}

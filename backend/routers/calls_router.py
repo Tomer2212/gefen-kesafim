@@ -74,6 +74,38 @@ def _phone_suffix(raw) -> str | None:
     return digits or None
 
 
+# (name field, phone field, role, its חט"ב row's "same person" flag | the row's own flag)
+_CONTACT_ROWS = (
+    ("principal_name", "principal_phone", "מנהל/ת", None),
+    ("principal_chativa_name", "principal_chativa_phone", "מנהל/ת חט\"ב", "principal_same_person"),
+    ("secretary_name", "secretary_phone", "מנהלנ/ית", None),
+    ("secretary_chativa_name", "secretary_chativa_phone", "מנהלנ/ית חט\"ב", "secretary_same_person"),
+    ("finance_contact_name", "finance_contact_phone", "אחראי/ת כספים", None),
+    ("finance_contact_chativa_name", "finance_contact_chativa_phone", "אחראי/ת כספים חט\"ב", "finance_same_person"),
+)
+
+
+def _visible_contact_rows(school: dict) -> list[tuple[str, str, str]]:
+    """The card's contact rows as the card shows them — the one rule for which of a school's
+    numbers identify a call (contact map, a school's own EXM pull, contact-phone-change checks).
+    A חט"ב row counts only in a six-year school not marked "same person": otherwise the card
+    hides it and its columns may hold stale values (5 schools, 2026-12-17). A six-year "same
+    person" row covers both divisions, so its role names both — a joined role gives meeting
+    attribution no tichon/chativa signal, and the call is placed by time."""
+    six_year = school.get("stage") == "sheshshnati"
+    rows = []
+    for i, (name_field, phone_field, role, same_flag) in enumerate(_CONTACT_ROWS):
+        if same_flag:
+            if six_year and not school.get(same_flag):
+                rows.append((name_field, phone_field, role))
+            continue
+        chativa = _CONTACT_ROWS[i + 1]
+        if six_year and school.get(chativa[3]):
+            role = f"{role}, {chativa[2]}"
+        rows.append((name_field, phone_field, role))
+    return rows
+
+
 def _build_contact_map(org_id: str) -> dict:
     """OUR OWN data (schools/contacts) — not the provider's — used to resolve the
     counterpart phone number of a call to known person(s), their role, and school(s).
@@ -85,22 +117,20 @@ def _build_contact_map(org_id: str) -> dict:
         db = get_admin_client()
         rows = (
             db.table("schools")
-            .select("id, name, school_phone, principal_name, principal_phone, "
+            .select("id, name, stage, school_phone, principal_name, principal_phone, "
                      "principal_chativa_name, principal_chativa_phone, "
                      "secretary_name, secretary_phone, "
-                     "finance_contact_name, finance_contact_phone, extra_contacts")
+                     "secretary_chativa_name, secretary_chativa_phone, "
+                     "finance_contact_name, finance_contact_phone, "
+                     "finance_contact_chativa_name, finance_contact_chativa_phone, extra_contacts, "
+                     "principal_same_person, secretary_same_person, finance_same_person")
             .eq("org_id", org_id)
             .execute()
         ).data or []
         for s in rows:
             school_id = s.get("id")
             school_name = s.get("name")
-            for name_field, phone_field, role_label in (
-                ("principal_name", "principal_phone", "מנהל/ת"),
-                ("principal_chativa_name", "principal_chativa_phone", "מנהל/ת חט\"ב"),
-                ("secretary_name", "secretary_phone", "מנהלנ/ית"),
-                ("finance_contact_name", "finance_contact_phone", "אחראי/ת כספים"),
-            ):
+            for name_field, phone_field, role_label in _visible_contact_rows(s):
                 suffix = _phone_suffix(s.get(phone_field))
                 if suffix and s.get(name_field):
                     contact_map.setdefault(suffix, []).append(
@@ -297,8 +327,9 @@ def _resolve_contact_for_call(contact_map: dict, profile_phone_map: dict, resolu
     a name too — contact_role/school_id/school_name stay None in that case, same as the
     no-match case."""
     matches = contact_map.get(_phone_suffix(counterpart)) or []
-    if len(matches) <= 1:
-        m = matches[0] if matches else None
+    options = _contact_options(matches)
+    if len(options) <= 1:
+        m = options[0] if options else None
         if not m:
             profile_match = profile_phone_map.get(_phone_suffix(counterpart))
             if profile_match:
@@ -321,30 +352,111 @@ def _resolve_contact_for_call(contact_map: dict, profile_phone_map: dict, resolu
             "school_name": m["school_name"] if m else None,
             "pending_school_resolution": False,
             "candidate_schools": None,
+            "candidate_contacts": None,
         }
 
     resolution = resolutions_by_call_id.get(call_id)
-    candidate_schools = [{"id": m["school_id"], "name": m["school_name"]} for m in matches]
     if resolution and resolution.get("resolved_school_id"):
         resolved_id = resolution["resolved_school_id"]
-        resolved_match = next((m for m in matches if m["school_id"] == resolved_id), None)
+        in_school = [o for o in options if o["school_id"] == resolved_id]
+        chosen_name = _normalize_contact_name(resolution.get("resolved_contact_name"))
+        chosen = next((o for o in in_school if chosen_name and o["name"] == chosen_name), None)
+        if chosen is None and len(in_school) == 1:
+            chosen = in_school[0]
+        if chosen is None and in_school:
+            # Answered by school only (an older tab, or a manual link) while that school has
+            # several people on this number — show them all rather than guess one.
+            chosen = {
+                "name": " / ".join(o["name"] for o in in_school),
+                "role": _join_roles(r for o in in_school for r in o["roles"]),
+                "school_name": in_school[0]["school_name"],
+            }
         return {
-            "contact_name": resolved_match["name"] if resolved_match else resolution.get("contact_name"),
-            "contact_role": resolved_match["role"] if resolved_match else None,
+            "contact_name": chosen["name"] if chosen else (resolution.get("resolved_contact_name") or resolution.get("contact_name")),
+            "contact_role": chosen["role"] if chosen else resolution.get("resolved_contact_role"),
             "school_id": resolved_id,
-            "school_name": resolved_match["school_name"] if resolved_match else None,
+            "school_name": chosen["school_name"] if chosen else None,
             "pending_school_resolution": False,
             "candidate_schools": None,
+            "candidate_contacts": None,
         }
 
+    schools = _unique_schools(options)
+    if len(schools) == 1:
+        # One school, several people on the number: the SCHOOL is certain — the call belongs to
+        # it right away (its calls tab, meeting "בפועל"), and only the person is still asked.
+        return {
+            "contact_name": " / ".join(o["name"] for o in options),
+            "contact_role": _join_roles(r for o in options for r in o["roles"]),
+            "school_id": schools[0]["id"],
+            "school_name": schools[0]["name"],
+            "pending_school_resolution": False,
+            "pending_contact_resolution": True,
+            "candidate_schools": schools,
+            "candidate_contacts": options,
+        }
     return {
-        "contact_name": matches[0]["name"],
+        "contact_name": options[0]["name"],
         "contact_role": None,
         "school_id": None,
         "school_name": None,
         "pending_school_resolution": True,
-        "candidate_schools": candidate_schools,
+        "candidate_schools": schools,
+        "candidate_contacts": options,
     }
+
+
+def _normalize_contact_name(name) -> str:
+    return " ".join(str(name or "").split())
+
+
+def _join_roles(roles) -> str | None:
+    """One person in several roles → "מנהלנ/ית, אחראי/ת כספים". A joined label never equals a
+    single principal role, so it gives no tichon/chativa signal to meeting attribution."""
+    out: list[str] = []
+    for r in roles:
+        if r and r not in out:
+            out.append(r)
+    return ", ".join(out) or None
+
+
+def _contact_options(matches: list[dict]) -> list[dict]:
+    """Contact-map matches of one number grouped into PEOPLE: one option per (school, name).
+    The same person saved under several roles of one school is one option — asking "which
+    school?" with the same school twice is what this prevents (2026-12-17, 107 of 223 prompts).
+    Only 2+ options (several schools, or one school with different names) need a question."""
+    options: dict = {}
+    for m in matches:
+        name = _normalize_contact_name(m.get("name"))
+        key = f"{m.get('school_id')}|{name}"
+        opt = options.get(key)
+        if opt is None:
+            opt = options[key] = {"key": key, "school_id": m.get("school_id"),
+                                  "school_name": m.get("school_name"), "name": name, "roles": []}
+        if m.get("role") and m["role"] not in opt["roles"]:
+            opt["roles"].append(m["role"])
+    out = list(options.values())
+    for o in out:
+        o["role"] = _join_roles(o["roles"])
+    return out
+
+
+def _unique_school_list(schools) -> list[dict]:
+    """A stored candidate_schools list with each school once (rows saved before 2026-12-17
+    could hold one school twice)."""
+    seen: dict = {}
+    for s in (schools or []):
+        if s.get("id"):
+            seen.setdefault(s["id"], s)
+    return list(seen.values())
+
+
+def _unique_schools(options: list[dict]) -> list[dict]:
+    """Candidate schools of the options, each once ({id, name} — the shape old tabs read)."""
+    seen: dict = {}
+    for o in options:
+        seen.setdefault(o["school_id"], {"id": o["school_id"], "name": o["school_name"]})
+    return list(seen.values())
 
 
 def _upsert_known_agents(org_id: str, provider: str, calls: list[dict]) -> None:
@@ -873,7 +985,9 @@ def _enrich_raw_calls(org_id: str, provider: str, raw_calls: list[dict]) -> list
             "school_id": contact["school_id"],
             "school_name": contact["school_name"],
             "pending_school_resolution": contact["pending_school_resolution"],
+            "pending_contact_resolution": bool(contact.get("pending_contact_resolution")),
             "candidate_schools": contact["candidate_schools"],
+            "candidate_contacts": contact.get("candidate_contacts"),
             "linked_school_ids": manual_links_by_call_id.get(call_id, []),
             # Names of the manually linked cards, for the "שם מוסד" column.
             "linked_schools": [linked_card_by_id[sid] for sid in manual_links_by_call_id.get(call_id, []) if sid in linked_card_by_id],
@@ -1461,6 +1575,8 @@ def exclude_call_from_school(
 
 class ResolveCallContactSchoolIn(BaseModel):
     school_id: str
+    # Which person of candidate_contacts the user talked to (optional: older tabs send only the school).
+    contact_key: str | None = None
 
 
 @router.patch("/calls/{call_id}/resolve-contact-school")
@@ -1516,6 +1632,12 @@ def resolve_call_contact_school(
         candidate_ids = [s["id"] for s in (resolution.get("candidate_schools") or [])]
         if body.school_id not in candidate_ids:
             raise HTTPException(status_code=400, detail="בית הספר שנבחר אינו אחד מהמועמדים לשיחה זו")
+    chosen_contact = None
+    if body.contact_key and kind != "unknown":
+        chosen_contact = next((o for o in (resolution.get("candidate_contacts") or [])
+                               if o.get("key") == body.contact_key), None)
+        if not chosen_contact or chosen_contact.get("school_id") != body.school_id:
+            raise HTTPException(status_code=400, detail="איש הקשר שנבחר אינו אחד מהאפשרויות לשיחה זו")
 
     now_iso = datetime.now(timezone.utc).isoformat()
     for attempt in range(2):
@@ -1532,6 +1654,8 @@ def resolve_call_contact_school(
                     "resolved_school_id": body.school_id,
                     "resolved_by": user["id"],
                     "resolved_at": now_iso,
+                    **({"resolved_contact_name": chosen_contact.get("name"),
+                        "resolved_contact_role": chosen_contact.get("role")} if chosen_contact else {}),
                 })
                 .eq("id", resolution["id"])
                 .is_("resolved_school_id", "null")
@@ -1703,6 +1827,28 @@ def _mark_call_notifications_read(db, call_id: str, recipient_ids: list[str], no
     ).contains("data", {"call_id": call_id}).execute()
 
 
+def _ambiguous_prompt_wording(call: dict) -> tuple[str, str]:
+    """Title + text of an ambiguous call's notification. One school with several people on the
+    number asks WHO it was; several schools ask which school (each school named once)."""
+    schools = call.get("candidate_schools") or []
+    school_names = " ו-".join(s["name"] for s in schools if s.get("name"))
+    per_school: dict = {}
+    for c in (call.get("candidate_contacts") or []):
+        per_school[c.get("school_id")] = per_school.get(c.get("school_id"), 0) + 1
+    # "Who?" whenever a school has several people on the number (the buttons then list people).
+    if len(schools) == 1 or any(n > 1 for n in per_school.values()):
+        phone = _fmt_phone(call.get("counterpart_phone")) if call.get("counterpart_phone") else ""
+        where = f"בבית הספר {school_names}" if len(schools) == 1 else f"בבתי הספר {school_names}"
+        return (
+            f"שיחה מהמספר {phone} — יש לבחור איש קשר",
+            f"מספר הטלפון {phone} שאיתו התקיימה השיחה שמור אצל כמה אנשי קשר {where}. מיהו איש הקשר שאיתו דיברת?",
+        )
+    return (
+        f"שיחה עם {call.get('contact_name')} — יש לשייך לבית ספר",
+        f"{call.get('contact_name')} שאיתו/ה דיברת הוא/היא איש/אשת קשר גם ב{school_names}. יש לשייך את השיחה לבית הספר הנכון.",
+    )
+
+
 # Older open ambiguous calls stay in the notifications bell only — a popup about a call
 # from days ago is noise (the advisor no longer remembers it either way).
 AMBIGUOUS_PROMPT_MAX_AGE = timedelta(hours=48)
@@ -1720,7 +1866,7 @@ def list_my_ambiguous_call_prompts(user: Annotated[dict, Depends(get_current_use
             db = get_admin_client()
             rows = (
                 db.table("calls_call_contact_resolutions")
-                .select("call_id, call_time, call_direction, call_duration_seconds, counterpart_phone, contact_name, candidate_schools")
+                .select("call_id, call_time, call_direction, call_duration_seconds, counterpart_phone, contact_name, candidate_schools, candidate_contacts")
                 .eq("org_id", user["org_id"])
                 .eq("kind", "ambiguous")
                 .or_(_my_prompt_filter(user["id"]))
@@ -1745,7 +1891,8 @@ def list_my_ambiguous_call_prompts(user: Annotated[dict, Depends(get_current_use
         "duration_seconds": r.get("call_duration_seconds"),
         "contact_name": r.get("contact_name"),
         "counterpart_phone_display": _fmt_phone(r.get("counterpart_phone")) if r.get("counterpart_phone") else "",
-        "candidate_schools": r.get("candidate_schools") or [],
+        "candidate_schools": _unique_school_list(r.get("candidate_schools")),
+        "candidate_contacts": r.get("candidate_contacts") or None,
     } for r in rows]}
 
 
@@ -2402,7 +2549,7 @@ def _process_org_new_calls(db, org: dict, now: datetime) -> dict | None:
     # the next run retries them (safe: that row is unique per (org_id, call_id)).
     retry_call_ids: set[str] = set()
 
-    ambiguous_calls = [c for c in new_calls if c.get("pending_school_resolution")]
+    ambiguous_calls = [c for c in new_calls if c.get("pending_school_resolution") or c.get("pending_contact_resolution")]
     if ambiguous_calls:
         call_ids = [c["call_id"] for c in ambiguous_calls]
         try:
@@ -2445,6 +2592,7 @@ def _process_org_new_calls(db, org: dict, now: datetime) -> dict | None:
                     "contact_phone_suffix": _phone_suffix(c["counterpart_phone"]),
                     "contact_name": c["contact_name"],
                     "candidate_schools": c["candidate_schools"],
+                    "candidate_contacts": c.get("candidate_contacts"),
                     "caller_advisor_id": c.get("advisor_id"),
                     "notified_recipient_ids": recipient_ids,
                     # Set only when the handlers were asked — feeds their popups (_my_prompt_filter).
@@ -2460,16 +2608,17 @@ def _process_org_new_calls(db, org: dict, now: datetime) -> dict | None:
             if not inserted.data:
                 continue
 
-            school_names = " ו-".join(s["name"] for s in c["candidate_schools"] if s.get("name"))
+            title, text = _ambiguous_prompt_wording(c)
             notif_rows = [{
                 "recipient_id": rid,
                 "type": "call_contact_ambiguous",
                 "data": {
-                    "title": f"שיחה עם {c['contact_name']} — יש לשייך לבית ספר",
+                    "title": title,
                     "contact_name": c["contact_name"],
                     "call_id": c["call_id"],
                     "candidate_schools": c["candidate_schools"],
-                    "text": f"{c['contact_name']} שאיתו/ה דיברת הוא/היא איש/אשת קשר גם ב{school_names}. יש לשייך את השיחה לבית הספר הנכון.",
+                    "candidate_contacts": c.get("candidate_contacts"),
+                    "text": text,
                 },
             } for rid in recipient_ids]
             _create_notifications(db, notif_rows, pref_key="notify_call_contact_ambiguous")

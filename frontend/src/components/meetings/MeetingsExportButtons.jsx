@@ -35,7 +35,7 @@ export default function MeetingsExportButtons({ meetings, buildTable, title, fil
     }
   }
 
-  const btnCls = "text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed";
+  const btnCls = "text-xs px-3 py-1.5 rounded-xl font-semibold transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed";
   return (
     <div className={`flex flex-wrap items-center gap-2 ${className}`}>
       {error && <span role="alert" className="text-xs text-red-600">{error}</span>}
@@ -44,12 +44,12 @@ export default function MeetingsExportButtons({ meetings, buildTable, title, fil
       )}
       {selection?.active && selection.count > 0 && leadingActions}
       <button type="button" onClick={() => download("pdf")} disabled={empty || !!busy}
-        className={btnCls} style={{ background: "#b45309" }} aria-label="הורד PDF">
+        className={`${btnCls} bg-red-50 text-red-700 border border-red-200 hover:bg-red-100`} aria-label="הורד PDF">
         <DownloadIcon />
         {busy === "pdf" ? "מכין..." : "PDF"}
       </button>
       <button type="button" onClick={() => download("excel")} disabled={empty || !!busy}
-        className={btnCls} style={{ background: "#166534" }} aria-label="הורד Excel">
+        className={`${btnCls} bg-green-50 text-green-700 border border-green-200 hover:bg-green-100`} aria-label="הורד Excel">
         <DownloadIcon />
         {busy === "excel" ? "מכין..." : "Excel"}
       </button>

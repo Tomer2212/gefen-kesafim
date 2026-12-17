@@ -737,7 +737,7 @@ export default function MeetingImportProblemsModal({ mode, durationPriority, adv
             <div className="text-xs text-slate-600 bg-slate-50 rounded-lg px-3 py-2 space-y-2">
               <p>{submitResult.freeTextAdvisorRows.length} פגישות נשמרו עם "יועץ מבצע" כטקסט חופשי, ללא שיוך למשתמש.</p>
               <button type="button" onClick={handleExportFreeTextAdvisors}
-                className="text-xs px-2.5 py-1.5 rounded-lg font-medium border border-slate-300 text-slate-700 bg-white hover:bg-slate-50">
+                className="text-xs px-2.5 py-1.5 rounded-lg font-medium bg-green-50 text-green-700 border border-green-200 hover:bg-green-100">
                 הורד אקסל — פגישות עם יועץ כטקסט חופשי
               </button>
             </div>
@@ -1040,7 +1040,7 @@ export default function MeetingImportProblemsModal({ mode, durationPriority, adv
             <button type="button" onClick={onClose} className="text-sm px-4 py-2 rounded-xl font-medium text-slate-500 hover:bg-slate-50">ביטול</button>
             {!allClear && (
               <button type="button" onClick={handleExportProblems}
-                className="text-sm px-4 py-2 rounded-xl font-medium border border-slate-300 text-slate-600 hover:bg-slate-50">
+                className="text-sm px-4 py-2 rounded-xl font-medium bg-green-50 text-green-700 border border-green-200 hover:bg-green-100">
                 ייצוא הבעיות לאקסל
               </button>
             )}

@@ -567,7 +567,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
             // Straight to the "ימי שטח" board; saving goes through the round's approval window as usual.
             <button type="button" onClick={() => setEditing("fielddays")} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">עריכת ימי השטח</button>
           )}
-          <button type="button" onClick={exportExcel} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">ייצוא לאקסל</button>
+          <button type="button" onClick={exportExcel} className="text-sm px-3 py-2 rounded-xl bg-green-50 text-green-700 border border-green-200 hover:bg-green-100">ייצוא לאקסל</button>
           <button type="button" disabled={busy} onClick={() => patchRound({ status: rnd.status === "closed" ? "active" : "closed" })} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">
             {rnd.status === "closed" ? "פתיחה מחדש" : "סגירת הסבב"}
           </button>

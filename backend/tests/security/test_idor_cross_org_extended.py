@@ -2645,3 +2645,46 @@ def test_meetings_export_info_own_org_works_and_drops_strangers(org_b_client):
     assert list(data) == [ORG_B_SCHOOL_ID]
     assert set(data[ORG_B_SCHOOL_ID]) == {"name", "symbol", "authority", "district"}
     assert data[ORG_B_SCHOOL_ID]["name"]
+
+
+# "יותר מיועץ מלווה אחד מאותו סוג" — the open questions of an existing task (GET
+# /tasks/{id}/advisor-choice-questions) and of a round being prepared (POST /rounds/advisor-choice-preview).
+
+def test_task_advisor_choice_questions_cross_org_rejected(org_b_client, admin_db):
+    foreign_task = _any_task_id(admin_db, ORG_A_ID)
+    resp = org_b_client.get(f"/tasks/{foreign_task}/advisor-choice-questions")
+    assert resp.status_code in (403, 404), resp.text
+
+
+def test_task_advisor_choice_questions_same_org_works(org_b_client, admin_db):
+    own_task = _any_task_id(admin_db, ORG_B_ID)
+    resp = org_b_client.get(f"/tasks/{own_task}/advisor-choice-questions")
+    assert resp.status_code == 200, resp.text
+    assert isinstance(resp.json()["schools"], list)
+
+
+def test_round_advisor_choice_preview_never_reads_another_orgs_school(org_b_client, org_b_round):
+    resp = org_b_client.post("/rounds/advisor-choice-preview", json={
+        "school_ids": [ORG_A_SCHOOL_ID], "requirement": {"meeting_service_type": "gefen"},
+        "start_date": "2026-12-01", "end_date": "2026-12-31",
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"schools": []}
+
+
+def test_round_advisor_choice_preview_own_org_school_works(org_b_client):
+    resp = org_b_client.post("/rounds/advisor-choice-preview", json={
+        "school_ids": [ORG_B_SCHOOL_ID], "requirement": {"meeting_service_type": "gefen"},
+        "start_date": "2026-12-01", "end_date": "2026-12-31",
+    })
+    assert resp.status_code == 200, resp.text
+    assert all(s["school_id"] == ORG_B_SCHOOL_ID for s in resp.json()["schools"])
+
+
+def test_round_advisor_choice_preview_ignores_another_orgs_round_answers(org_a_client, org_b_round):
+    resp = org_a_client.post("/rounds/advisor-choice-preview", json={
+        "school_ids": [ORG_A_SCHOOL_ID], "requirement": {"meeting_service_type": "gefen"},
+        "start_date": "2026-12-01", "end_date": "2026-12-31", "round_id": org_b_round["id"],
+    })
+    assert resp.status_code == 200, resp.text
+    assert all(s["school_id"] == ORG_A_SCHOOL_ID for s in resp.json()["schools"])

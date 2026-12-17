@@ -213,3 +213,114 @@ def test_round_row_lists_open_choice_advisors_until_chosen():
     assert row["advisor_ids"] == ["a", "b"] and row["advisor_choice_open_ids"] == ["a", "b"]
     row = meeting_rounds.school_status(cond, school, [], None, set(), None, None, None, "2026-12-05T10:00:00+00:00", {"gefen": ["b"]})
     assert row["advisor_ids"] == ["b"] and row["advisor_choice_open_ids"] == []
+
+
+# --- the audience filter already answers (task_logic.filter_advisor_choices) ---
+
+import meeting_rounds  # noqa: E402
+import task_logic  # noqa: E402
+from routers import agent_router  # noqa: E402
+
+
+def field(f, value, op="eq"):
+    return {"type": "field", "field": f, "op": op, "value": value}
+
+
+def test_filter_naming_an_advisor_answers_every_key_of_the_part():
+    choices = task_logic.filter_advisor_choices({"groups": [{"conditions": [field("advisor_gefen", ["a"])]}]})
+    assert choices["gefen"] == ["a"] and choices["gefen@tichon"] == ["a"] and choices["gefen_current"] == ["a"]
+    assert "current" not in choices
+
+
+def test_filter_answer_narrows_to_the_card():
+    choices = task_logic.filter_advisor_choices({"groups": [{"conditions": [field("advisor_gefen", ["a"])]}]})
+    ids, questions = tasks_router._chosen_default_advisors({"gefen": ["a", "b"]}, "gefen", [], None, choices)
+    assert ids == ["a"] and questions == []
+
+
+def test_filter_ne_or_a_group_without_the_advisor_says_nothing():
+    assert task_logic.filter_advisor_choices({"groups": [{"conditions": [field("advisor_gefen", ["a"], "ne")]}]}) == {}
+    assert task_logic.filter_advisor_choices({"groups": [
+        {"conditions": [field("advisor_gefen", ["a"])]},
+        {"conditions": [field("city", ["x"])]},
+    ]}) == {}
+
+
+def test_task_and_round_answers_win_over_the_filter():
+    overrides = {"s": {"advisor_choices": {"gefen": ["b"]}}}
+    assert tasks_router._effective_advisor_choices("s", overrides, None, {"gefen": ["a"]}) == {"gefen": ["b"]}
+    assert tasks_router._effective_advisor_choices("s", None, {"s": {"gefen": ["c"]}}, {"gefen": ["a"]}) == {"gefen": ["c"]}
+    assert tasks_router._effective_advisor_choices("s", None, None, {"gefen": ["a"]}) == {"gefen": ["a"]}
+
+
+def test_manual_task_has_no_filter_answer():
+    task = {"manual_school_ids": ["s"], "criteria": {"groups": [{"conditions": [field("advisor_gefen", ["a"])]}]}}
+    assert tasks_router._task_filter_choices(task) == {}
+
+
+# --- a send never guesses (reminders after a second advisor joined the card) ---
+
+def test_open_question_holds_a_stamped_condition_only():
+    stamped = cond(ask_advisor_choice=True)
+    assert tasks_router._open_advisor_choices(PLAIN, [stamped], {"gefen": ["a", "b"]}, None, {})
+    assert not tasks_router._open_advisor_choices(PLAIN, [cond()], {"gefen": ["a", "b"]}, None, {})  # older task
+    assert not tasks_router._open_advisor_choices(PLAIN, [stamped], {"gefen": ["a", "b"]}, None, {"gefen": ["a"]})
+    assert not tasks_router._open_advisor_choices(PLAIN, [stamped], {"gefen": ["a"]}, None, {})
+    manual = {**stamped, "advisor_mode": "manual", "advisor_ids": ["a"]}
+    assert not tasks_router._open_advisor_choices(PLAIN, [manual], {"gefen": ["a", "b"]}, None, {})
+
+
+# --- a general task's {booking_link} opens on the card's accompanying advisor ---
+
+def test_plain_link_type_from_filter_then_card():
+    crit = {"groups": [{"conditions": [{"type": "meeting", "meeting_service_type": "current"}]}]}
+    assert tasks_router._plain_link_service_type(crit, "gefen") == "current"
+    assert tasks_router._plain_link_service_type({"groups": []}, "gefen") == "gefen"
+    assert tasks_router._plain_link_service_type({"groups": []}, None) is None
+
+
+def test_plain_link_advisors_ask_with_two_and_none_with_no_type():
+    assert tasks_router._plain_link_advisors({"gefen": ["a"]}, "gefen", {}) == (["a"], [])
+    ids, questions = tasks_router._plain_link_advisors({"gefen": ["a", "b"]}, "gefen", {})
+    assert ids == ["a", "b"] and len(questions) == 1
+    assert tasks_router._plain_link_advisors({"gefen": ["a", "b"]}, "gefen", {"gefen": ["b"]}) == (["b"], [])
+    assert tasks_router._plain_link_advisors({"gefen": ["a"]}, None, {}) == ([], [])
+
+
+# --- rounds: the answer is asked before field days / capacity ---
+
+ROUND = {"academic_year": YEAR, "start_date": "2026-12-01", "end_date": "2026-12-31",
+         "requirement": {"meeting_service_type": "gefen", "count_per_school": 1}}
+
+
+def test_round_chosen_part_advisors():
+    assert meeting_rounds.chosen_part_advisors(["a", "b"], "gefen", {"gefen": ["b"]}) == ["b"]
+    assert meeting_rounds.chosen_part_advisors(["a", "b"], "gefen", {"gefen@tichon": ["a"]}) == ["a"]
+    assert meeting_rounds.chosen_part_advisors(["a", "b"], "current", {"gefen_current": ["a"]}) == ["a"]
+    assert meeting_rounds.chosen_part_advisors(["a", "b"], "gefen", {}) == ["a", "b"]
+    assert meeting_rounds.chosen_part_advisors(["a", "b"], "gefen", {"gefen": ["z"]}) == ["a", "b"]
+
+
+def test_round_questions_use_the_task_keys():
+    school = {**PLAIN, "advisor_gefen": ["a", "b"], "advisor_current": [], "advisor_district": []}
+    qs = meeting_rounds.advisor_choice_questions(ROUND, school, {"service_type": "gefen"}, {})
+    assert [(q["key"], q["advisor_ids"], q["chosen"]) for q in qs] == [("gefen", ["a", "b"], None)]
+    qs = meeting_rounds.advisor_choice_questions(ROUND, school, {"service_type": "gefen"}, {"gefen": ["b"]})
+    assert qs[0]["chosen"] == ["b"]
+    one = {**school, "advisor_gefen": ["a"]}
+    assert meeting_rounds.advisor_choice_questions(ROUND, one, {"service_type": "gefen"}, {}) == []
+
+
+# --- "סוכן ניהול" ---
+
+def test_agent_months_span():
+    from datetime import date
+    assert agent_router._months_span(["2027-02", "2026-12"]) == (date(2026, 12, 1), date(2027, 2, 28))
+    assert agent_router._months_span([])[1] is None
+
+
+def test_plain_link_falls_back_to_a_single_advisor_with_access_only():
+    assert tasks_router._plain_link_fallback(["a"], ["x"]) == ["a"]  # the card wins
+    assert tasks_router._plain_link_fallback([], ["x"]) == ["x"]  # a prospect: as before
+    assert tasks_router._plain_link_fallback([], ["x", "y"]) == []  # never a guess
+    assert tasks_router._plain_link_fallback([], None) == []

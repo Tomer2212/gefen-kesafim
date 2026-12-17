@@ -18,6 +18,7 @@ import AdvisorPendingPanel from "../components/AdvisorPendingPanel";
 import NotePreview from "../components/NotePreview";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
 import { CheckFileRequestsList } from "../components/checkFileRequests/CheckFileRequestsLog";
+import { ambiguousCallOptions } from "../components/calls/ambiguousCallOptions";
 
 const NOTIF_PAGE_SIZE = 25;
 const UNREAD_ONLY_KEY = "notifications_unread_only";
@@ -260,7 +261,7 @@ function SettingsModal({ onClose, role }) {
         { label: "תפקיד של משתמש בצוות שונה",              prefKey: "notify_role_changed" },
         { label: "תויגתי בהערת פגישה",                     prefKey: "notify_mention" },
         { label: "תויגתי בהערת סגירת שנה",                 prefKey: "notify_closure_mention" },
-        { label: "שיחה עם איש קשר ששייך למספר בתי ספר וממתינה לשיוך", prefKey: "notify_call_contact_ambiguous" },
+        { label: "שיחה עם מספר ששמור אצל כמה אנשי קשר וממתינה לשיוך", prefKey: "notify_call_contact_ambiguous" },
         { label: "שיחה ממספר לא מוכר שלי הממתינה לשיוך לבית ספר", prefKey: "notify_voicenter_unknown_call" },
         { label: "שיחה ממספר ארגוני שאינו משויך לאף משתמש", prefKey: "notify_voicenter_rep_unmapped" },
         { label: "בסבב פגישות שיצרתי חסר ליועצים זמן לפגישות", prefKey: "notify_round_capacity" },
@@ -272,7 +273,7 @@ function SettingsModal({ onClose, role }) {
         { label: "תפקיד של משתמש בצוות שונה",           prefKey: "notify_role_changed" },
         { label: "תויגתי בהערת פגישה",                   prefKey: "notify_mention" },
         { label: "תויגתי בהערת סגירת שנה",                 prefKey: "notify_closure_mention" },
-        { label: "שיחה עם איש קשר ששייך למספר בתי ספר וממתינה לשיוך", prefKey: "notify_call_contact_ambiguous" },
+        { label: "שיחה עם מספר ששמור אצל כמה אנשי קשר וממתינה לשיוך", prefKey: "notify_call_contact_ambiguous" },
         { label: "שיחה ממספר לא מוכר שלי הממתינה לשיוך לבית ספר", prefKey: "notify_voicenter_unknown_call" },
         { label: "שיחה ממספר ארגוני שאינו משויך לאף משתמש", prefKey: "notify_voicenter_rep_unmapped" },
         { label: "בסבב פגישות שיצרתי חסר ליועצים זמן לפגישות", prefKey: "notify_round_capacity" },
@@ -695,13 +696,13 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
     }
   }
 
-  async function handleResolveCallSchool(schoolId) {
+  async function handleResolveCallSchool(option) {
     if (submitting || resolvedSchoolId) return;
     setSubmitting(true);
     setCallResolveError("");
     try {
-      await axios.patch(`/calls/calls/${data.call_id}/resolve-contact-school`, { school_id: schoolId });
-      setResolvedSchoolId(schoolId);
+      await axios.patch(`/calls/calls/${data.call_id}/resolve-contact-school`, option.body);
+      setResolvedSchoolId(option.schoolId);
       onRead(notif.id);
       setTimeout(() => { onToggle(notif.id); onReload(); }, 2000);
     } catch (err) {
@@ -740,7 +741,7 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
         )}
       </button>
 
-      {/* Expanded: ambiguous-contact call — pick which school it belongs to */}
+      {/* Expanded: ambiguous-contact call — pick which school (or which contact) it belongs to */}
       {isExpanded && isCallResolvable && (
         <div className="px-4 pb-4 border-t border-slate-100">
           <p className="text-sm text-slate-600 leading-relaxed pt-3">{data.text}</p>
@@ -750,15 +751,16 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
             </div>
           ) : (
             <div className="mt-3 flex flex-col gap-2">
-              {(data.candidate_schools || []).map(s => (
+              {ambiguousCallOptions(data).options.map(o => (
                 <button
-                  key={s.id}
+                  key={o.key}
                   type="button"
                   disabled={submitting}
-                  onClick={() => handleResolveCallSchool(s.id)}
+                  onClick={() => handleResolveCallSchool(o)}
                   className="text-sm py-2.5 px-4 rounded-xl font-medium text-slate-700 bg-slate-100 hover:bg-blue-100 hover:text-blue-800 transition-colors disabled:opacity-50"
                 >
-                  {s.name}
+                  {o.label}
+                  {o.sub && <span className="block text-xs font-normal text-slate-500">{o.sub}</span>}
                 </button>
               ))}
             </div>

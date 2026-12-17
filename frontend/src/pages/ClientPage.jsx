@@ -18,6 +18,8 @@ import { useAiSummaryEnabled } from "../hooks/useAiSummaryEnabled";
 import { useMeetingNotes } from "../context/MeetingNotesContext";
 import { DEFAULT_ACADEMIC_YEAR } from "../constants/academicYears";
 import { ENTITY_TYPE_LABELS } from "../constants/clientEntities";
+import { DuplicateContactPhonesModal } from "../components/DuplicateContactPhonesModal";
+import { duplicatePhonesToConfirm, duplicatePhonesKey } from "../components/contactPhoneDuplicates";
 
 // District / ownership client card ("/client/:clientId") — a lighter card than the school's:
 // details (name, "לקוח של הארגון", contacts) and a meetings tab for logging work on the whole
@@ -70,6 +72,9 @@ function ContactsSection({ client, onSaved, canEditDirectly, canRequestUpdate })
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // One phone number on several contacts — asked once per set of repeats ("שמור בכל זאת").
+  const [phoneDupPrompt, setPhoneDupPrompt] = useState(null);
+  const phoneDupConfirmedRef = useRef(null);
   const contacts = client.extra_contacts || [];
   const canEdit = canEditDirectly || canRequestUpdate;
 
@@ -92,6 +97,11 @@ function ContactsSection({ client, onSaved, canEditDirectly, canRequestUpdate })
       .filter(c => c.name || c.phone || c.email);
     if (cleaned.some(c => phoneError(c.phone))) {
       setError("יש מספרי טלפון לא תקינים — יש לתקן את השדות המסומנים");
+      return;
+    }
+    const phoneDupes = duplicatePhonesToConfirm({ extra_contacts: contacts }, { extra_contacts: cleaned });
+    if (phoneDupes.length && phoneDupConfirmedRef.current !== duplicatePhonesKey(phoneDupes)) {
+      setPhoneDupPrompt(phoneDupes);
       return;
     }
     setSaving(true);
@@ -207,6 +217,17 @@ function ContactsSection({ client, onSaved, canEditDirectly, canRequestUpdate })
             </button>
           </div>
         </div>
+      )}
+      {phoneDupPrompt && (
+        <DuplicateContactPhonesModal
+          groups={phoneDupPrompt}
+          onCancel={() => setPhoneDupPrompt(null)}
+          onConfirm={() => {
+            phoneDupConfirmedRef.current = duplicatePhonesKey(phoneDupPrompt);
+            setPhoneDupPrompt(null);
+            save();
+          }}
+        />
       )}
     </section>
   );

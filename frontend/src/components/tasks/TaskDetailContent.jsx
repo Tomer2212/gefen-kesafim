@@ -8,6 +8,7 @@ import TaskCoordinatorChoiceModal from "./TaskCoordinatorChoiceModal";
 import TaskDateTimeInput from "./TaskDateTimeInput";
 import OutlookLimitModal from "./OutlookLimitModal";
 import TaskMeetingResolutionModal from "./TaskMeetingResolutionModal";
+import TaskAdvisorChoiceModal from "./TaskAdvisorChoiceModal";
 import ConditionGroupsEditor, { newConditionGroup } from "./ConditionGroupsEditor";
 import ColumnPickerButton, { loadColVisible } from "./ColumnPickerButton";
 import { describeCondition, describeConditionColumn, firstDisplayGroupConditions, formatDateDMY, resolvedTypesLabel, stageScopeLabel } from "./taskShared";
@@ -203,6 +204,12 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
   // to a general task's contact problems — see retryingGeneralTask below for that case instead.
   const [showProblemsModal, setShowProblemsModal] = useState(false);
   const [retryingGeneralTask, setRetryingGeneralTask] = useState(false);
+  // Schools a send held back because 2+ card advisors of a type and nobody chose
+  // (skip_reason advisor_choice_open) — null = closed, [] = every such school of the task.
+  const [advisorChoiceFor, setAdvisorChoiceFor] = useState(null);
+  const [advisorChoiceHeld, setAdvisorChoiceHeld] = useState([]); // [{school_id, school_name}] of the last send
+  // A general task's {booking_link} for a school with no accompanying advisor on its card (no_card_advisor).
+  const [noAdvisorHeld, setNoAdvisorHeld] = useState([]);
 
   // In-row "סנן בתי ספר" — full field-catalog parity with the audience/success-criteria builder
   // (school/contacts/financial/goals/control-letters/meetings), which is why it needs a real
@@ -365,6 +372,8 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
         confirm_outlook_limit: confirmOutlookLimit,
         ...(onlySchoolIds ? { only_school_ids: onlySchoolIds } : {}),
       });
+      setAdvisorChoiceHeld(res.data?.advisor_choice_held || []);
+      setNoAdvisorHeld(res.data?.no_advisor_held || []);
       if (onlySchoolIds) {
         const n = res.data?.queued || 0;
         setSendNotice(!n ? "לא נשלחה הודעה."
@@ -384,6 +393,8 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
       loadTask();
     } catch (err) {
       const detail = err?.response?.data?.detail;
+      if (detail?.advisor_choice_held?.length) setAdvisorChoiceHeld(detail.advisor_choice_held);
+      if (detail?.no_advisor_held?.length) setNoAdvisorHeld(detail.no_advisor_held);
       if (err?.response?.status === 409 && detail?.outlook_limit_exceeded) {
         setOutlookLimitWarning(detail);
       } else if (err?.response?.status === 409 && detail?.send_in_progress) {
@@ -429,7 +440,9 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
       } else if (err?.response?.status === 409 && detail?.broadcast_skipped) {
         const schoolName = task?.progress?.schools?.find(r => r.school_id === schoolId)?.school_name || schoolId;
         setBroadcastSkipAlert(`${schoolName} מוחרג מתזכורות גורפות — הסר את ההחרגה בעמודת "החרגות" כדי לשלוח לו תזכורת.`);
-      } else if (err?.response?.status === 409 && (detail?.already_done || detail?.out_of_round || detail?.code === "capacity_short")) {
+      } else if (err?.response?.status === 409 && detail?.code === "advisor_choice_open") {
+        setAdvisorChoiceFor([schoolId]);
+      } else if (err?.response?.status === 409 && (detail?.already_done || detail?.out_of_round || detail?.code === "capacity_short" || detail?.code === "no_card_advisor")) {
         const schoolName = task?.progress?.schools?.find(r => r.school_id === schoolId)?.school_name || schoolId;
         setBroadcastSkipAlert(`${schoolName}: ${detail.message}`);
       } else if (err?.response?.status === 409 && showSendProblems(detail, { rowSchoolId: schoolId })) {
@@ -766,6 +779,22 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
             </>
           )}
           {sendNotice && <span role="status" className="text-slate-600">{sendNotice}</span>}
+          {noAdvisorHeld.length > 0 && (
+            <span role="status" className="text-amber-700">
+              {noAdvisorHeld.length} בתי ספר לא קיבלו הודעה, כי לא מוגדר בכרטיס שלהם יועץ מלווה ואין יומן לפתוח עליו את הקישור
+              ({noAdvisorHeld.map(h => h.school_name).join(", ")}). הגדירו יועץ מלווה בכרטיס ושלחו שוב.
+            </span>
+          )}
+          {advisorChoiceHeld.length > 0 && (
+            <span role="status" className="text-amber-700">
+              {advisorChoiceHeld.length} בתי ספר לא קיבלו הודעה, כי מוגדר בהם יותר מיועץ מלווה אחד מאותו סוג ולא נבחר עם מי הפגישה
+              ({advisorChoiceHeld.map(h => h.school_name).join(", ")}).{" "}
+              <button type="button" onClick={() => setAdvisorChoiceFor(advisorChoiceHeld.map(h => h.school_id))}
+                className="text-blue-600 hover:underline font-medium">
+                בחרו יועץ
+              </button>
+            </span>
+          )}
           {task.message_summary.pending > 0 && (
             <span className="text-amber-600">ממתינות: <b>{task.message_summary.pending}</b></span>
           )}
@@ -906,7 +935,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
         <button
           type="button"
           onClick={exportToExcel}
-          className="text-xs px-3 py-1.5 rounded-lg font-medium bg-emerald-50 text-emerald-700 hover:bg-emerald-100 whitespace-nowrap"
+          className="text-xs px-3 py-1.5 rounded-lg font-medium bg-green-50 text-green-700 border border-green-200 hover:bg-green-100 whitespace-nowrap"
         >
           ייצוא לאקסל
         </button>
@@ -1115,6 +1144,19 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
                               לא נשלח: ליועץ חסר זמן לפגישות בחודש הזה בסבב. אפשר לאשר שליחה בכל זאת בלוח הסבב, באזור "שעות ליועצים".
                             </div>
                           </span>
+                        ) : r.skip_reason === "advisor_choice_open" ? (
+                          <button type="button" onClick={() => setAdvisorChoiceFor([r.school_id])}
+                            className="text-amber-600 font-medium text-xs hover:underline"
+                            title="בכרטיס מוגדר יותר מיועץ מלווה אחד מאותו סוג, ולא נבחר עם מי הפגישה — לא נשלח קישור. לחצו כדי לבחור.">
+                            יש לבחור יועץ
+                          </button>
+                        ) : r.skip_reason === "no_card_advisor" ? (
+                          <span className="relative group inline-block">
+                            <span className="text-amber-600 font-medium text-xs cursor-default">אין יועץ מלווה</span>
+                            <div className="pointer-events-none absolute -top-2 right-full mr-1 opacity-0 group-hover:opacity-100 transition-opacity bg-amber-400 text-amber-950 text-[11px] font-medium px-2 py-1.5 rounded-md shadow-lg whitespace-nowrap z-10 text-right">
+                              לא מוגדר יועץ מלווה בכרטיס בית הספר — אין יומן לפתוח עליו קישור, ולכן לא נשלח. יש להגדיר יועץ בכרטיס.
+                            </div>
+                          </span>
                         ) : r.skip_reason === "advisor_pending" ? (
                           <span className="relative group inline-block">
                             <span className="text-amber-600 font-medium text-xs cursor-default">יועץ טרם הוגדר</span>
@@ -1143,6 +1185,21 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
                         <span className="text-amber-600 font-bold text-xs" title="נשלח דרך Outlook — ממתין לאישור שהמייל אכן הגיע (לא רק שהתקבל לשליחה)">⏳ ממתין לאישור</span>
                       ) : (
                         <span className="text-amber-600 font-bold text-xs">⏳ ממתין</span>
+                      )}
+                      {/* An earlier message reached the school, but the last send (a reminder) held it
+                          for its advisor — the note is cleared once a message goes out again. */}
+                      {r.send_status && r.skip_reason === "advisor_choice_open" && (
+                        <button type="button" onClick={() => setAdvisorChoiceFor([r.school_id])}
+                          className="block mx-auto mt-0.5 text-amber-600 font-medium text-[11px] hover:underline"
+                          title="התזכורת האחרונה לא נשלחה: בכרטיס מוגדר יותר מיועץ מלווה אחד מאותו סוג ולא נבחר עם מי הפגישה. לחצו כדי לבחור.">
+                          תזכורת לא נשלחה — יש לבחור יועץ
+                        </button>
+                      )}
+                      {r.send_status && r.skip_reason === "no_card_advisor" && (
+                        <span className="block mt-0.5 text-amber-600 font-medium text-[11px]"
+                          title="התזכורת האחרונה לא נשלחה: לא מוגדר יועץ מלווה בכרטיס בית הספר, ולכן אין יומן לפתוח עליו קישור.">
+                          תזכורת לא נשלחה — אין יועץ מלווה
+                        </span>
                       )}
                     </td>
                   )}
@@ -1343,6 +1400,20 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
           onRetry={async ids => {
             setCoordinatorConflicts(null);
             await retrySend(ids);
+          }}
+        />
+      )}
+      {advisorChoiceFor && (
+        <TaskAdvisorChoiceModal
+          taskId={taskId}
+          onlySchoolIds={advisorChoiceFor.length ? advisorChoiceFor : null}
+          onClose={() => setAdvisorChoiceFor(null)}
+          onDone={() => {
+            const ids = advisorChoiceFor;
+            setAdvisorChoiceFor(null);
+            setAdvisorChoiceHeld([]);
+            setSendNotice(`הבחירה נשמרה. ${ids.length === 1 ? "אפשר לשלוח לבית הספר שוב מהשורה שלו." : "אפשר לשלוח להם שוב (שליחה לכולם או מהשורה של כל בית ספר)."}`);
+            loadTask();
           }}
         />
       )}

@@ -117,7 +117,7 @@ export default function PersonalAttendanceTab({ userName = "" }) {
           filenamePrefix: "שעון_נוכחות_שלי",
         })
       }
-      className="text-sm px-3 py-1.5 rounded-lg bg-green-600 text-white hover:bg-green-700"
+      className="text-sm px-3 py-1.5 rounded-lg bg-green-50 text-green-700 border border-green-200 hover:bg-green-100"
     >
       ייצוא לאקסל — החודש הזה
     </button>

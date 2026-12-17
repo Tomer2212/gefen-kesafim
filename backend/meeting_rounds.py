@@ -147,6 +147,40 @@ def _advisor_ids_for(school: dict, types: list[str]) -> list[str]:
     return out
 
 
+def chosen_part_advisors(card_ids: list[str], part: str, choices: dict | None) -> list[str]:
+    """One part's card advisors narrowed by the round's answer to "which of them" (advisor_choices
+    of the school — any division key, or the combined גפן+שוטף key for a גפן/שוטף part). No answer
+    (or one naming nobody still on the card) = all of them, as before."""
+    if len(card_ids) < 2 or not choices:
+        return card_ids
+    keys = {part, "gefen_current"} if part in ("gefen", "current") else {part}
+    picked = {a for k, ids in choices.items() if str(k).partition("@")[0] in keys for a in ids or []}
+    return [a for a in card_ids if a in picked] or card_ids
+
+
+def advisor_choice_questions(rnd: dict, school: dict, year_row: dict | None, choices: dict | None) -> list[dict]:
+    """The round's "which of the card's advisors" questions for one school — exactly the keys its
+    tasks ask (_check_meeting_problems / _build_meeting_ranges: the round's parts after exclusions,
+    per division range), each with `chosen` from `choices` (None = still open). Asked in the round
+    setup's "יועצים" step, before the round's field days and capacity are worked out."""
+    cond = round_condition(rnd)
+    expanded, _reason = task_logic.expand_for_school_reason(cond, school, year_row)
+    lists = task_logic.school_advisor_lists(school)
+    out: dict[str, dict] = {}
+    for c in expanded:
+        if c.get("added_by_round"):
+            continue
+        for scope in task_logic.range_split_scopes(school, task_logic.effective_stage_scope(c, school)):
+            for part, ids in task_logic.advisor_choice_parts(lists, c["meeting_service_type"], c.get("exclude_advisor_ids")):
+                key = task_logic.advisor_choice_key(part, scope)
+                if len(ids) < 2 or key in out:
+                    continue
+                chosen = [a for a in (choices or {}).get(key) or [] if a in ids]
+                out[key] = {"key": key, "part": part, "part_label": task_logic.ADVISOR_CHOICE_PART_LABELS[part],
+                            "stage_scope": scope, "advisor_ids": ids, "chosen": chosen or None}
+    return list(out.values())
+
+
 def marks_per_meeting(rnd: dict, school_id: str) -> bool:
     """The round marks this school's meetings as physical / remote one by one (school_plan[sid][part]
     ["physical"], rounds set up by month). Older rounds mark whole schools (physical_school_ids)."""

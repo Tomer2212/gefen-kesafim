@@ -59,6 +59,8 @@ import { MINISTRY_STAGE_OPTIONS, MINISTRY_STAGE_OTHER, ministryStageLabel } from
 import { ACCOUNTS_REQUEST_PREFIX, accountLabel, accountsDraftEqual, accountsDraftFromView, accountsPayload, deriveStage, draftLabels, logAccountDivision, removedAccounts, schoolAccounts, validateCoversList, viewTabAccounts } from "../constants/gefenAccounts";
 import { GefenAccountsEditor } from "../components/GefenAccountsEditor";
 import { GefenAccountsRemovalModal } from "../components/GefenAccountsRemovalModal";
+import { DuplicateContactPhonesModal } from "../components/DuplicateContactPhonesModal";
+import { duplicatePhonesToConfirm, duplicatePhonesKey } from "../components/contactPhoneDuplicates";
 import { SLOT_LABELS, slotsForSchool } from "../components/meetings/meetingCoordinatorSlots";
 import { GEFEN_FILES_SLOT_LABELS, gefenFilesSlotsForSchool, resolveGefenFilesResponsibleForSlot } from "../components/meetings/gefenFilesResponsibleSlots";
 import { QuestionTooltip } from "../components/QuestionTooltip";
@@ -2998,6 +3000,9 @@ export default function SchoolPage() {
   // "פגישה אחת או נפרדות?" — asked once per coordinator choice (separateAskedForRef) on save.
   const [separatePrompt, setSeparatePrompt] = useState(false);
   const separateAskedForRef = useRef(null);
+  // One phone number on several contacts — asked once per set of repeats ("שמור בכל זאת").
+  const [phoneDupPrompt, setPhoneDupPrompt] = useState(null);
+  const phoneDupConfirmedRef = useRef(null);
   const [removalBusy, setRemovalBusy] = useState(false);
   useEffect(() => {
     // Switching the card's year mid-edit: the field now edits that year's list.
@@ -3324,11 +3329,15 @@ export default function SchoolPage() {
   function setMeetingField(f, v) {
     setMeetingDrafts(p => ({ ...p, [academicYear]: { ...(p[academicYear] || {}), [f]: v } }));
   }
-  const sameValue = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  // Key order ignored: the DB (jsonb) returns object keys in its own order, so a draft edited and
+  // then changed back must still equal the saved value (gefen_programs rows, meeting_plan).
+  const stableJson = v => JSON.stringify(v ?? null, (_k, x) => (x && typeof x === "object" && !Array.isArray(x)
+    ? Object.fromEntries(Object.keys(x).sort().map(k => [k, x[k]])) : x));
+  const sameValue = (a, b) => stableJson(a) === stableJson(b);
   // Another year's draft can't be compared with what's on screen — having one is enough.
   const meetingDraftsDirty = Object.entries(meetingDrafts).some(([y, d]) =>
     Object.keys(d).some(f => y !== academicYear || !sameValue(d[f], yearAdminData[f])));
-  useEffect(() => { if (!isEditing) { setMeetingDrafts({}); separateAskedForRef.current = null; } }, [isEditing]);
+  useEffect(() => { if (!isEditing) { setMeetingDrafts({}); separateAskedForRef.current = null; phoneDupConfirmedRef.current = null; } }, [isEditing]);
   useEffect(() => { setMeetingDrafts({}); }, [schoolId]);
 
   const isDirty = isEditing && originalForm !== null && (
@@ -3975,6 +3984,11 @@ export default function SchoolPage() {
       setSaveError(FOUNDED_YEAR_ERROR);
       return;
     }
+    const phoneDupes = duplicatePhonesToConfirm(originalForm, editForm);
+    if (phoneDupes.length && phoneDupConfirmedRef.current !== duplicatePhonesKey(phoneDupes)) {
+      setPhoneDupPrompt(phoneDupes);
+      return;
+    }
     const changes = {};
     Object.keys(editForm).forEach(f => {
       if (f === "stage") return; // derived from the Gefen accounts — never requested directly
@@ -4046,6 +4060,11 @@ export default function SchoolPage() {
     }
     if (onboarding && !onboarding.client_status) {
       setSaveError("יש לבחור סטטוס לקוח כדי להוסיף את בית הספר לרשימת הלקוחות.");
+      return false;
+    }
+    const phoneDupes = duplicatePhonesToConfirm(originalForm, editForm);
+    if (phoneDupes.length && phoneDupConfirmedRef.current !== duplicatePhonesKey(phoneDupes)) {
+      setPhoneDupPrompt(phoneDupes);
       return false;
     }
     const missingSlots = slotsForSchool(editForm, editServiceType).filter(slot => !editForm.meeting_coordinators?.[slot]);
@@ -4594,6 +4613,18 @@ export default function SchoolPage() {
           confirming={submittingDeleteRequest}
           onConfirm={submitDeleteRequest}
           onCancel={() => setShowDeleteRequestConfirm(false)}
+        />
+      )}
+
+      {phoneDupPrompt && (
+        <DuplicateContactPhonesModal
+          groups={phoneDupPrompt}
+          onCancel={() => setPhoneDupPrompt(null)}
+          onConfirm={() => {
+            phoneDupConfirmedRef.current = duplicatePhonesKey(phoneDupPrompt);
+            setPhoneDupPrompt(null);
+            if (isRequestMode) submitFullRequest(); else saveEdit();
+          }}
         />
       )}
 

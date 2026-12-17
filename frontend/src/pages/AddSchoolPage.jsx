@@ -21,6 +21,8 @@ import { PLAN_TYPES, SEPARATE_KEY, planTypeSummary, planTypesForCard } from "../
 import SchoolProfileFieldTiles from "../components/SchoolProfileFieldTiles";
 import { PROFILE_FIELD_KEYS, foundedYearForApi, isValidFoundedYear } from "../constants/schoolProfileFields";
 import { GRADE_LEVEL_OPTIONS } from "../constants/gradeLevels";
+import { DuplicateContactPhonesModal } from "../components/DuplicateContactPhonesModal";
+import { duplicatePhonesToConfirm, duplicatePhonesKey } from "../components/contactPhoneDuplicates";
 
 // Tags school-data writes for the school card's "תיעוד פעולות" log (backend school_activity.py).
 const SURFACE_HEADERS = { headers: { "X-Client-Surface": "add_school" } };
@@ -331,6 +333,9 @@ export default function AddSchoolPage() {
   // "פגישה אחת או נפרדות?" — asked once per coordinator choice (separateAskedForRef) on save.
   const [separatePrompt, setSeparatePrompt] = useState(false);
   const separateAskedForRef = useRef(null);
+  // One phone number on several contacts — asked once per set of repeats ("שמור בכל זאת").
+  const [phoneDupPrompt, setPhoneDupPrompt] = useState(null);
+  const phoneDupConfirmedRef = useRef(null);
 
   // Form
   const [schoolForm, setSchoolForm]           = useState(EMPTY_FORM);
@@ -468,6 +473,11 @@ export default function AddSchoolPage() {
     if (schoolForm.school_phone       && validateSchoolPhone(schoolForm.school_phone))          return;
     const requiredSlots = slotsForSchool({ ...schoolForm, stage: schoolStage }, yearAdminForm.service_type);
     if (requiredSlots.some(slot => !schoolForm.meeting_coordinators?.[slot])) return;
+    const phoneDupes = duplicatePhonesToConfirm(null, { ...schoolForm, stage: schoolStage });
+    if (phoneDupes.length && phoneDupConfirmedRef.current !== duplicatePhonesKey(phoneDupes)) {
+      setPhoneDupPrompt(phoneDupes);
+      return;
+    }
     // Different גפן and שוטף coordinators: one combined meeting or separate ones? (work plan —
     // saved only by those who may edit it, canSeeAllUsers below)
     let yaForm = yearAdminForm;
@@ -1216,6 +1226,18 @@ export default function AddSchoolPage() {
                   </div>
                 </div>
             </div>
+
+            {phoneDupPrompt && (
+              <DuplicateContactPhonesModal
+                groups={phoneDupPrompt}
+                onCancel={() => setPhoneDupPrompt(null)}
+                onConfirm={() => {
+                  phoneDupConfirmedRef.current = duplicatePhonesKey(phoneDupPrompt);
+                  setPhoneDupPrompt(null);
+                  saveSchool();
+                }}
+              />
+            )}
 
             {separatePrompt && (
               <GefenCurrentCoordinatorsPrompt

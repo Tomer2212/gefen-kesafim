@@ -119,6 +119,9 @@ class RoundCreateIn(BaseModel):
     # "הוסף בכל זאת" — {school_id: {part: {advisor_ids, length}}}: a meeting type the card doesn't
     # have, asked in this round only (task_logic.apply_part_additions).
     part_additions: dict | None = None
+    # "יותר מיועץ מלווה אחד מאותו סוג" — {school_id: {choice key: [advisor ids]}}, asked in the
+    # "יועצים" step (POST /rounds/advisor-choice-preview); the round's tasks read it (tasks_router).
+    advisor_choices: dict | None = None
 
 
 class PlanPreviewIn(BaseModel):
@@ -152,6 +155,9 @@ class PhysicalCheckIn(BaseModel):
     requirement: RequirementIn
     advisor_exclusions: dict = {}
     part_additions: dict | None = None  # "הוסף בכל זאת"
+    # {school_id: {choice key: [advisor ids]}} — "which of the card's advisors" (meeting_rounds.
+    # chosen_part_advisors): field days, capacity and in person/remote count only the chosen ones.
+    advisor_choices: dict | None = None
 
 
 class PhysicalPreviewIn(PhysicalCheckIn):
@@ -183,6 +189,8 @@ class RoundPatchIn(BaseModel):
     conflict_resolutions: dict[str, str] | None = None
     meeting_rules: dict | None = None
     part_additions: dict | None = None  # "הוסף בכל זאת" — replaces the round's map when sent
+    # "יותר מיועץ מלווה אחד מאותו סוג" answers of the "יועצים" step — merged into the round's map.
+    advisor_choices: dict | None = None
 
 
 class AudienceApplyIn(BaseModel):
@@ -587,6 +595,58 @@ def _clean_part_additions(db, org_id: str, raw, school_ids) -> dict | None:
     return out or None
 
 
+def _clean_advisor_choices(db, org_id: str, raw, school_ids) -> dict:
+    """{school_id: {choice key: [advisor ids]}} narrowed to the round's schools of this org, valid keys
+    and advisors on the school's card list for the part (tasks_router._clean_override_advisor_choices)."""
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    members = set(school_ids or [])
+    wrapped = {sid: {"advisor_choices": c} for sid, c in raw.items() if sid in members and isinstance(c, dict)}
+    cleaned = _tasks_router._clean_override_advisor_choices(db, org_id, wrapped) or {}
+    return {sid: o["advisor_choices"] for sid, o in cleaned.items() if (o or {}).get("advisor_choices")}
+
+
+class AdvisorChoicePreviewIn(PhysicalPreviewIn):
+    criteria: dict | None = None  # the round's filter — an advisor it names answers the question
+    manual_school_ids: list[str] | None = None  # set = a hand-picked list (no filter)
+    round_id: str | None = None  # editing a round: its stored answers are shown
+
+
+@router.post("/advisor-choice-preview")
+def advisor_choice_preview(body: AdvisorChoicePreviewIn, user: Annotated[dict, Depends(get_current_user)]):
+    """The round setup's "יועצים" step: the schools with 2+ card advisors of a part the round asks —
+    "which of them (or all) is the meeting for" (meeting_rounds.advisor_choice_questions, the same
+    keys the round's tasks ask). Answered by, in order: this request's advisor_choices, the round's
+    stored ones (round_id), the filter naming advisors (from_filter, task_logic.filter_advisor_choices)."""
+    _require_manager(user)
+    _validate_dates(body.start_date, body.end_date)
+    db = get_admin_client()
+    requirement = _validate_requirement(body.requirement, db, user["org_id"])
+    ids = list(_org_school_ids(db, user["org_id"], list(dict.fromkeys(body.school_ids))))
+    rnd_like = {"academic_year": body.academic_year, "start_date": body.start_date, "end_date": body.end_date,
+                "requirement": requirement, "advisor_exclusions": _clean_exclusions(db, user["org_id"], body.advisor_exclusions) or None,
+                "part_additions": _clean_part_additions(db, user["org_id"], body.part_additions, ids)}
+    stored: dict = {}
+    if body.round_id:
+        rows = db.table("meeting_rounds").select("advisor_choices").eq("id", body.round_id).eq("org_id", user["org_id"]).execute().data or []
+        stored = (rows[0].get("advisor_choices") if rows else None) or {}
+    given = body.advisor_choices or {}
+    filter_choices = task_logic.filter_advisor_choices(body.criteria) if body.manual_school_ids is None else {}
+    schools, _m, year_map, _g, _c = task_logic._fetch_schools_and_meetings(
+        user["org_id"], body.academic_year, only_school_ids=ids, details_only=True) if ids else ([], [], {}, {}, {})
+    out = []
+    for school in schools:
+        sid = school["id"]
+        own = {**(stored.get(sid) or {}), **(given.get(sid) or {})}
+        questions = meeting_rounds.advisor_choice_questions(rnd_like, school, year_map.get(sid), {**filter_choices, **own})
+        for q in questions:
+            q["from_filter"] = bool(q["chosen"]) and q["key"] not in own
+        if questions:
+            out.append({"school_id": sid, "school_name": school.get("name") or "", "advisor_choice": questions})
+    _tasks_router._attach_advisor_names(db, [q for s in out for q in s["advisor_choice"]])
+    return {"schools": sorted(out, key=lambda s: s["school_name"])}
+
+
 def _clean_round_override(field: str, value, org_advisors, rnd: dict, start: date, end: date) -> dict | None:
     """advisor_swap: this org's advisors only, never to oneself; lengths: months of the round, 15–240 minutes."""
     if not isinstance(value, dict):
@@ -696,6 +756,7 @@ def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_
     excluded = [sid for sid in dict.fromkeys(body.excluded_school_ids) if sid in set(school_ids)]
     exclusions = _clean_exclusions(db, user["org_id"], body.advisor_exclusions) or None
     additions = _clean_part_additions(db, user["org_id"], body.part_additions, school_ids)
+    choices = _clean_advisor_choices(db, user["org_id"], body.advisor_choices, school_ids)
     rules = _round_rules(db, user["org_id"], body.meeting_rules)
     decisions = _fix_decisions(db, school_ids, rules, body.start_date, body.end_date, body.academic_year, user["org_id"],
                                _clean_decisions(db, school_ids, body.counted_meetings))
@@ -723,6 +784,7 @@ def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_
         "physical_visitors": _clean_visitors(db, user["org_id"], body.physical_visitors, set(body.physical_school_ids) & set(school_ids)),
         "advisor_exclusions": exclusions,
         "part_additions": additions,
+        "advisor_choices": choices,
         "excluded_school_ids": excluded,
         "plan_mode": body.plan_mode, "school_plan": school_plan,
         "meeting_rules": rules, "counted_meetings": decisions,
@@ -775,7 +837,8 @@ def physical_preview(body: PhysicalPreviewIn, user: Annotated[dict, Depends(get_
             for part in task_logic.meeting_parts(c.get("meeting_service_type")):
                 if part in [p["part"] for p in parts]:
                     continue
-                own = c.get("advisor_ids") if c.get("added_by_round") else meeting_rounds._advisor_ids_for(school, [part])
+                own = c.get("advisor_ids") if c.get("added_by_round") else meeting_rounds.chosen_part_advisors(
+                    meeting_rounds._advisor_ids_for(school, [part]), part, (body.advisor_choices or {}).get(school["id"]))
                 aids = [a for a in own or [] if a not in removed]
                 # combined: one גפן+שוטף meeting — the board and the capacity check show it once
                 # (_meeting_units).
@@ -888,7 +951,7 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
     preview = physical_preview(PhysicalPreviewIn(
         academic_year=body.academic_year, start_date=body.start_date, end_date=body.end_date,
         school_ids=list(marked), requirement=body.requirement, advisor_exclusions=body.advisor_exclusions,
-        part_additions=body.part_additions), user) if marked else {"schools": []}
+        part_additions=body.part_additions, advisor_choices=body.advisor_choices), user) if marked else {"schools": []}
     ids = [s["school_id"] for s in preview["schools"]]  # this org's only
     info: dict[str, dict] = {}
     durations: dict[str, dict] = {}
@@ -1114,7 +1177,7 @@ def round_capacity_body(rnd: dict) -> "CapacityPreviewIn":
         academic_year=rnd["academic_year"], start_date=rnd["start_date"], end_date=rnd["end_date"],
         school_ids=meeting_rounds.round_school_ids(rnd), requirement=rnd.get("requirement") or {},
         advisor_exclusions=rnd.get("advisor_exclusions") or {}, meetings=rnd.get("school_plan") or {}, round_id=rnd["id"],
-        part_additions=rnd.get("part_additions"))
+        part_additions=rnd.get("part_additions"), advisor_choices=rnd.get("advisor_choices"))
 
 
 def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = False, sim: dict | None = None,
@@ -1146,7 +1209,7 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
     preview = physical_preview(PhysicalPreviewIn(
         academic_year=body.academic_year, start_date=body.start_date, end_date=body.end_date,
         school_ids=ids, requirement=body.requirement, advisor_exclusions=body.advisor_exclusions,
-        part_additions=body.part_additions), user) if ids else {"schools": []}
+        part_additions=body.part_additions, advisor_choices=body.advisor_choices), user) if ids else {"schools": []}
     exclusions = _clean_exclusions(db, org_id, body.advisor_exclusions) or {}
     schools, booked_meetings, year_map, _g, _c = task_logic._fetch_schools_and_meetings(
         org_id, body.academic_year, only_school_ids=ids, meetings_from=body.start_date) if ids else ([], [], {}, {}, {})
@@ -2146,6 +2209,11 @@ def update_round(round_id: str, body: RoundPatchIn, user: Annotated[dict, Depend
     if body.part_additions is not None:
         patch["part_additions"] = _clean_part_additions(
             db, user["org_id"], body.part_additions, patch.get("school_ids") or meeting_rounds.round_school_ids(rnd))
+    if body.advisor_choices is not None:
+        # The setup screen sends every answer of the round's schools; answers given by its tasks
+        # (_merge_round_advisor_choices) for schools it didn't send stay.
+        patch["advisor_choices"] = {**(rnd.get("advisor_choices") or {}), **_clean_advisor_choices(
+            db, user["org_id"], body.advisor_choices, patch.get("school_ids") or meeting_rounds.round_school_ids(rnd))}
     if body.field_exempt_advisor_ids is not None:
         ids = list(dict.fromkeys(body.field_exempt_advisor_ids))
         allowed = {r["id"] for r in db.table("profiles").select("id").eq("org_id", user["org_id"]).in_("id", ids).execute().data or []} if ids else set()

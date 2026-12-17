@@ -182,7 +182,7 @@ export default function AdminAttendanceTab({ users = [], loadingUsers, loadUsers
         type="button"
         onClick={exportAll}
         disabled={busy}
-        className="text-sm px-3 py-1.5 rounded-lg bg-green-600 text-white hover:bg-green-700 disabled:opacity-50"
+        className="text-sm px-3 py-1.5 rounded-lg bg-green-50 text-green-700 border border-green-200 hover:bg-green-100 disabled:opacity-50"
       >
         ייצוא לאקסל — כל העובדים, חודש זה
       </button>

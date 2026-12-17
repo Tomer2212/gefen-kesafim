@@ -100,7 +100,7 @@ export default function RoundConflictsModal({ conflicts, intro, saveLabel, backL
           <label htmlFor="round-conflicts-search" className="sr-only">חיפוש בית ספר או משימה</label>
           <input id="round-conflicts-search" value={query} onChange={e => setQuery(e.target.value)} placeholder="חיפוש בית ספר, סמל או משימה"
             className="border border-slate-300 rounded-lg px-3 py-1.5 flex-1 min-w-[180px]" />
-          <button type="button" onClick={exportExcel} className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200">ייצוא לאקסל</button>
+          <button type="button" onClick={exportExcel} className="px-3 py-1.5 rounded-lg bg-green-50 text-green-700 border border-green-200 hover:bg-green-100">ייצוא לאקסל</button>
         </div>
         <div className="flex-1 overflow-y-auto px-6 py-4 flex flex-col gap-4">
           {groups.map(g => {

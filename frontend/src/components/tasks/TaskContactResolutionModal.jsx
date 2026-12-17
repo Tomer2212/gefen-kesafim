@@ -3,6 +3,7 @@ import axios from "axios";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { RECIPIENT_ROLE_OPTIONS } from "./taskShared";
 import { slotsForSchool } from "../meetings/meetingCoordinatorSlots";
+import AdvisorChoiceList, { openChoiceItems, picksToOverrides, withChoice } from "./AdvisorChoiceList";
 
 // Tags school-data writes for the school card's "תיעוד פעולות" log (backend school_activity.py).
 const SURFACE_HEADERS = { headers: { "X-Client-Surface": "task_resolution" } };
@@ -32,9 +33,13 @@ const CHATIVA_ROLE_OPTIONS = [
 // recipient is "אחראי/ת לתיאום פגישות" (an indirection, not a fixed field), saving also sets
 // that school's meeting_coordinator to the picked role — the "who to notify" reference lives in
 // "פרטי בית הספר", so fixing it here keeps it fixed for next time too, not just this task.
+// needsBookingLink (the message has {booking_link}): also shows whose calendar each school's link
+// is built on — the card's accompanying advisor (tasks_router._plain_link_advisors): "which of
+// them" when there are 2+ (must be answered) and a notice for schools with none (they get no
+// message). onProceed(overrides) carries the answers as meeting_overrides[sid].advisor_choices.
 export default function TaskContactResolutionModal({
   criteria, manualSchoolIds, recipientRole, onChangeRecipientRole, channel, isMeetingTask,
-  academicYear, onProceed, onClose,
+  academicYear, onProceed, onClose, needsBookingLink = false, meetingOverrides = null,
 }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [checking, setChecking] = useState(true);
@@ -46,6 +51,7 @@ export default function TaskContactResolutionModal({
   const [saveError, setSaveError] = useState(null);
   const [showRoleSwitch, setShowRoleSwitch] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [picks, setPicks] = useState({}); // advisor choices answered here — see AdvisorChoiceList
 
   const needsPhone = channel === "whatsapp_twilio";
   // A contact only really resolves the channel's requirement once it has a name AND the field
@@ -59,6 +65,7 @@ export default function TaskContactResolutionModal({
     axios.post("/tasks/contacts/check", {
       criteria, manual_school_ids: manualSchoolIds, recipient_role: recipientRole,
       channel, is_meeting_task: isMeetingTask, academic_year: academicYear,
+      needs_booking_link: needsBookingLink, meeting_overrides: meetingOverrides,
     })
       .then(r => setResult(r.data))
       .catch(() => setResult(null))
@@ -75,6 +82,11 @@ export default function TaskContactResolutionModal({
   // "missing contact" list below since it's a different kind of issue (see task_logic.
   // opted_out_recipients on the backend).
   const optedOut = (result?.schools || []).filter(s => s.opted_out);
+  const activeSchools = (result?.schools || []).filter(s => !removedIds.has(s.school_id));
+  const choiceItems = activeSchools.flatMap(s => (s.advisor_choice || []).map(q => ({ schoolId: s.school_id, schoolName: s.school_name, q })));
+  const openChoices = openChoiceItems(choiceItems, picks);
+  const noAdvisor = activeSchools.filter(s => s.no_card_advisor);
+  const hasProblems = missing.length > 0 || optedOut.length > 0 || choiceItems.length > 0 || noAdvisor.length > 0;
 
   function roleOptionsFor(school) {
     if (recipientRole === "meeting_coordinator" && school.stage === "sheshshnati") {
@@ -184,7 +196,9 @@ export default function TaskContactResolutionModal({
         className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col"
       >
         <div className="px-6 py-4 border-b border-slate-100">
-          <h2 id="contact-resolution-title" className="font-bold text-slate-800">חסרים פרטי קשר לחלק מבתי הספר</h2>
+          <h2 id="contact-resolution-title" className="font-bold text-slate-800">
+            {needsBookingLink ? "בדיקה לפני יצירת המשימה" : "חסרים פרטי קשר לחלק מבתי הספר"}
+          </h2>
         </div>
 
         <div className="overflow-y-auto flex-1 px-6 py-4 space-y-3 text-sm">
@@ -192,20 +206,41 @@ export default function TaskContactResolutionModal({
             <p role="status" className="text-slate-500">בודק פרטי קשר...</p>
           ) : !result ? (
             <p role="alert" className="text-red-600">הבדיקה נכשלה — נסה שוב.</p>
-          ) : missing.length === 0 && optedOut.length === 0 ? (
+          ) : !hasProblems ? (
             <p className="text-emerald-700 bg-emerald-50 rounded-lg px-3 py-2">כל בתי הספר כוללים כעת פרטי קשר תקינים ✓</p>
           ) : (
             <>
+              {choiceItems.length > 0 && (
+                <div className="space-y-2">
+                  <p className="text-slate-600">
+                    הקישור לקביעת פגישה נפתח על היומן של היועץ המלווה. בחלק מבתי הספר מוגדר יותר מיועץ מלווה אחד מאותו סוג — בחרו עם מי הפגישה:
+                  </p>
+                  <AdvisorChoiceList items={choiceItems} picks={picks} onChoose={(list, ids) => setPicks(prev => withChoice(prev, list, ids))} />
+                </div>
+              )}
+
+              {noAdvisor.length > 0 && (
+                <div className="bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-700 space-y-1">
+                  <p>
+                    ל-<b>{noAdvisor.length}</b> בתי ספר לא מוגדר יועץ מלווה בכרטיס (ואין להם יועץ יחיד עם גישה), ולכן לא ברור על איזה יומן לפתוח את הקישור. הם לא יקבלו הודעה.
+                    כדי שיקבלו — הגדירו יועץ מלווה בכרטיס בית הספר ובדקו שוב.
+                  </p>
+                  <p className="text-slate-500">{noAdvisor.map(s => s.school_name).join(", ")}</p>
+                </div>
+              )}
+
               {missing.length > 0 && (
                 <p className="text-slate-600">
                   <b className="text-slate-800">{missing.length}</b> בתי ספר חסרים איש קשר בתפקיד "{roleLabel}". אפשר לעבור עליהם בנחת — כל שורה נפתרת בנפרד.
                 </p>
               )}
 
-              <button type="button" onClick={() => setShowRoleSwitch(v => !v)} className="text-xs text-blue-600 hover:underline">
-                {showRoleSwitch ? "סגור" : "נסה תפקיד ברירת מחדל אחר לכל המשימה"}
-              </button>
-              {showRoleSwitch && (
+              {missing.length > 0 && (
+                <button type="button" onClick={() => setShowRoleSwitch(v => !v)} className="text-xs text-blue-600 hover:underline">
+                  {showRoleSwitch ? "סגור" : "נסה תפקיד ברירת מחדל אחר לכל המשימה"}
+                </button>
+              )}
+              {showRoleSwitch && missing.length > 0 && (
                 <select
                   value={recipientRole}
                   onChange={e => onChangeRecipientRole(e.target.value)}
@@ -286,7 +321,7 @@ export default function TaskContactResolutionModal({
           <div className="flex items-center gap-2">
             {missing.length > 0 && (
               <>
-                <button type="button" onClick={handleExport} className="text-sm px-4 py-2 rounded-xl font-medium bg-slate-100 text-slate-700 hover:bg-slate-200">
+                <button type="button" onClick={handleExport} className="text-sm px-4 py-2 rounded-xl font-medium bg-green-50 text-green-700 border border-green-200 hover:bg-green-100">
                   ייצוא לאקסל
                 </button>
                 <label htmlFor="contact-import-input" className="text-sm px-4 py-2 rounded-xl font-medium bg-slate-100 text-slate-700 hover:bg-slate-200 cursor-pointer">
@@ -297,8 +332,9 @@ export default function TaskContactResolutionModal({
             )}
             <button
               type="button"
-              onClick={onProceed}
-              disabled={checking}
+              onClick={() => onProceed(picksToOverrides(meetingOverrides, picks))}
+              disabled={checking || openChoices.length > 0}
+              title={openChoices.length > 0 ? "יש לבחור עם מי הפגישה בכל בית ספר שמוגדר בו יותר מיועץ מלווה אחד" : undefined}
               className="text-sm px-4 py-2 rounded-xl font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-60"
             >
               {missing.length > 0 ? "צור משימה רק לבתי הספר שיש להם פרטי קשר" : "צור משימה"}

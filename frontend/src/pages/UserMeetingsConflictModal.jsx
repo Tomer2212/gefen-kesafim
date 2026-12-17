@@ -142,7 +142,7 @@ export default function UserMeetingsConflictModal({ targetUser, meetings, otherU
                   העבר את הפגישות למשתמש אחר
                 </button>
                 <button onClick={handleDownloadPdf}
-                  className="w-full py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium text-sm transition-colors">
+                  className="w-full py-2.5 rounded-xl bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 font-medium text-sm transition-colors">
                   הורד PDF
                 </button>
                 <button onClick={handleCancelMeetings} disabled={mode === "working"}

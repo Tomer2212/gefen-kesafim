@@ -856,6 +856,68 @@ class ContactsCheckIn(BaseModel):
     is_meeting_task: bool = False
     alternate_role: str | None = None
     academic_year: str = DEFAULT_ACADEMIC_YEAR
+    # The message has {booking_link}: also check whose calendar each school's link is built on.
+    needs_booking_link: bool = False
+    meeting_overrides: dict | None = None
+
+
+def _plain_link_service_type(criteria: dict | None, card_service_type: str | None) -> str | None:
+    """The meeting type a general task's plain {booking_link} is for: its "אין פגישה" filter's type,
+    else the school's card service type (None = no type → no accompanying advisor to build it on)."""
+    t = (_first_meeting_condition(criteria or {}) or {}).get("meeting_service_type")
+    if t in _MEETING_TYPE_LABELS:
+        return t
+    return card_service_type if card_service_type in _MEETING_TYPE_LABELS else None
+
+
+def _plain_link_advisors(by_type: dict, service_type: str | None, choices: dict | None) -> tuple[list[str], list[dict]]:
+    """(advisor ids, open questions) of a general task's plain {booking_link} — the card's accompanying
+    advisors of the type, narrowed by the manager's choice (same rule as meeting tasks)."""
+    if not service_type:
+        return [], []
+    return _chosen_default_advisors(by_type, service_type, None, None, choices)
+
+
+def _access_advisor_map(db, school_ids: list[str]) -> dict[str, list[str]]:
+    """{school_id: [advisor ids with access (advisor_schools)]} — a plain link's fallback for a school
+    with no accompanying advisor on its card (e.g. a prospect with no service type)."""
+    out: dict[str, list[str]] = {}
+    for r in db.table("advisor_schools").select("school_id, advisor_id").in_("school_id", school_ids).execute().data or [] if school_ids else []:
+        out.setdefault(r["school_id"], []).append(r["advisor_id"])
+    return out
+
+
+def _plain_link_fallback(card_ids: list[str], access_ids: list[str] | None) -> list[str]:
+    """The card's advisors; with none, the single advisor with access (as plain links always did) —
+    never a guess between several of them (the school then gets no_card_advisor)."""
+    if card_ids:
+        return card_ids
+    return list(access_ids) if access_ids and len(access_ids) == 1 else []
+
+
+def _typed_advisor_map(db, school_ids: list[str]) -> dict[str, dict[str, list[str]]]:
+    """{school_id: {gefen/current/district/takuma: [advisor ids]}} — one query per typed table."""
+    out: dict[str, dict[str, list[str]]] = {}
+    for t, table_name in _TYPED_ADVISOR_TABLES.items() if school_ids else ():
+        for r in db.table(table_name).select("school_id, advisor_id").in_("school_id", school_ids).execute().data or []:
+            out.setdefault(r["school_id"], {}).setdefault(t, []).append(r["advisor_id"])
+    for by_type in out.values():
+        by_type["takuma"] = by_type.get("gefen", [])
+    return out
+
+
+def _attach_advisor_names(db, questions: list[dict]) -> None:
+    """Adds advisors [{id, name}] to each advisor-choice question (non-fatal)."""
+    ids = {aid for q in questions for aid in q["advisor_ids"]}
+    names: dict[str, str] = {}
+    if ids:
+        try:
+            names = {p["id"]: p.get("full_name") or p.get("email") or ""
+                     for p in db.table("profiles").select("id, full_name, email").in_("id", list(ids)).execute().data or []}
+        except Exception as exc:
+            logger.warning("_attach_advisor_names failed (non-fatal): %s", exc)
+    for q in questions:
+        q["advisors"] = [{"id": aid, "name": names.get(aid) or ""} for aid in q["advisor_ids"]]
 
 
 def _missing_contact_detail(school: dict) -> dict:
@@ -878,12 +940,17 @@ def _check_contact_problems(
     org_id: str, criteria: dict, manual_school_ids: list[str] | None, recipient_role: str,
     channel: str, is_meeting_task: bool, alternate_role: str | None, academic_year: str,
     excluded_school_ids: list[str] | None = None,
+    needs_booking_link: bool = False, meeting_overrides: dict | None = None,
 ) -> dict:
     """Extracted from the /contacts/check endpoint handler so it can be reused for a scheduled
     general (non-meeting) task's re-validation right before activation (see
     _try_activate_scheduled_task) — same reasoning as _check_meeting_problems for the meeting
     track. Resolves each matched school's recipient through the role-priority cascade and
-    reports who has a usable contact and who doesn't."""
+    reports who has a usable contact and who doesn't.
+    needs_booking_link (the message has {booking_link}, general tasks only): also reports, per
+    school, the link's accompanying advisors (_plain_link_advisors) — advisor_choice (2+ of the
+    type, answered or not; blocking while unanswered) and no_card_advisor (none on the card, not
+    "טרם הוגדר" — blocking). advisor_problem_count counts schools with a blocking one."""
     matched = task_logic.find_matching_schools(org_id, criteria, academic_year, manual_school_ids=manual_school_ids)
     if excluded_school_ids:
         matched = [m for m in matched if m["school_id"] not in set(excluded_school_ids)]
@@ -898,7 +965,8 @@ def _check_contact_problems(
     # "which slot" isn't answerable here; setting all of them keeps the fix consistent with how
     # _resolve_recipient's meeting_coordinator fallback reads "any populated slot".
     service_type_by_school = {}
-    if recipient_role == "meeting_coordinator" and school_ids:
+    plain_link = needs_booking_link and not is_meeting_task
+    if (recipient_role == "meeting_coordinator" or plain_link) and school_ids:
         try:
             service_type_by_school = {
                 sid: fields.get("service_type")
@@ -906,6 +974,9 @@ def _check_contact_problems(
             }
         except Exception as exc:
             logger.warning("_check_contact_problems: service_type lookup failed (non-fatal): %s", exc)
+    advisor_map = _typed_advisor_map(db, school_ids) if plain_link else {}
+    access_map = _access_advisor_map(db, school_ids) if plain_link else {}
+    filter_choices = task_logic.filter_advisor_choices(criteria) if plain_link and manual_school_ids is None else {}
 
     resolved_by_school = {}
     entries_by_school = {}
@@ -926,6 +997,28 @@ def _check_contact_problems(
             entry["stage"] = school.get("stage")
             entry["service_type"] = service_type_by_school.get(m["school_id"])
             entry["meeting_coordinators"] = school.get("meeting_coordinators") or {}
+        if plain_link:
+            sid = m["school_id"]
+            by_type = advisor_map.get(sid, {})
+            link_type = _plain_link_service_type(criteria, service_type_by_school.get(sid))
+            task_choices = ((meeting_overrides or {}).get(sid) or {}).get("advisor_choices") or {}
+            choices = _effective_advisor_choices(sid, meeting_overrides, None, filter_choices)
+            ids, _ = _plain_link_advisors(by_type, link_type, choices)
+            ids = _plain_link_fallback(ids, access_map.get(sid))
+            pending =advisor_pending.pending_types(school.get("advisor_pending_types"), by_type)
+            questions = []
+            for part, part_ids in _advisor_choice_parts(by_type, link_type) if link_type else ():
+                if len(part_ids) < 2:
+                    continue
+                chosen = [a for a in choices.get(part) or [] if a in part_ids]
+                questions.append({
+                    "key": part, "part": part, "part_label": ADVISOR_CHOICE_PART_LABELS[part], "stage_scope": None,
+                    "advisor_ids": part_ids, "chosen": chosen or None,
+                    "from_filter": bool(chosen) and part not in task_choices,
+                })
+            entry["advisor_choice"] = questions or None
+            # "טרם הוגדר" is skipped at send with its own reason — not reported as missing here.
+            entry["no_card_advisor"] = not ids and not pending
         resolved_by_school[m["school_id"]] = res["recipient"].get("email")
         entries_by_school[m["school_id"]] = entry
 
@@ -941,7 +1034,14 @@ def _check_contact_problems(
         entries_by_school[school_id]["opted_out"] = {"email": email}
 
     results = list(entries_by_school.values())
-    return {"schools": results, "missing_count": sum(1 for r in results if not r["has_contact"])}
+    if plain_link:
+        _attach_advisor_names(db, [q for r in results for q in r.get("advisor_choice") or []])
+    return {"schools": results, "missing_count": sum(1 for r in results if not r["has_contact"]),
+            "advisor_problem_count": sum(1 for r in results if _has_plain_link_advisor_problem(r))}
+
+
+def _has_plain_link_advisor_problem(entry: dict) -> bool:
+    return bool(entry.get("no_card_advisor")) or any(not q.get("chosen") for q in entry.get("advisor_choice") or [])
 
 
 @router.post("/contacts/check")
@@ -957,6 +1057,8 @@ def check_contacts(body: ContactsCheckIn, user: Annotated[dict, Depends(get_curr
     return _check_contact_problems(
         user["org_id"], criteria, body.manual_school_ids, body.recipient_role,
         body.channel, body.is_meeting_task, body.alternate_role, body.academic_year,
+        needs_booking_link=body.needs_booking_link,
+        meeting_overrides=_clean_override_advisor_choices(get_admin_client(), user["org_id"], body.meeting_overrides),
     )
 
 
@@ -1285,10 +1387,17 @@ def _clean_override_advisor_choices(db, org_id: str, meeting_overrides: dict | N
     return out
 
 
-def _effective_advisor_choices(school_id: str, meeting_overrides: dict | None, round_choices: dict | None) -> dict:
-    """A school's advisor choices: the task's own over the round's."""
+def _effective_advisor_choices(school_id: str, meeting_overrides: dict | None, round_choices: dict | None,
+                               filter_choices: dict | None = None) -> dict:
+    """A school's advisor choices: the task's own over the round's over what its audience filter
+    names (task_logic.filter_advisor_choices — the same for every school of the task)."""
     task_choices = (((meeting_overrides or {}).get(school_id) or {}).get("advisor_choices")) or {}
-    return {**((round_choices or {}).get(school_id) or {}), **task_choices}
+    return {**(filter_choices or {}), **((round_choices or {}).get(school_id) or {}), **task_choices}
+
+
+def _task_filter_choices(task: dict) -> dict:
+    """filter_advisor_choices of a stored task — none for a hand-picked school list."""
+    return {} if task.get("manual_school_ids") is not None else task_logic.filter_advisor_choices(task.get("criteria"))
 
 
 def _field_days_by_advisor(db, org_id: str, advisor_ids: list[str]) -> dict[str, list[str]]:
@@ -1706,6 +1815,7 @@ def _check_meeting_problems(
         field_days = _field_days_by_advisor(db, org_id, list(candidate_ids))
     field_exempt, field_visitors = _round_field_rules(db, org_id, round_id) if field_days is not None else (set(), {})
     round_choices = _round_advisor_choices(db, org_id, round_id)
+    filter_choices = task_logic.filter_advisor_choices(criteria) if manual_school_ids is None else {}
 
     entries_by_school: dict[str, dict] = {}
     coordinator_emails: dict[str, str | None] = {}
@@ -1871,7 +1981,7 @@ def _check_meeting_problems(
 
         task_choices = school_overrides.get("advisor_choices") or {}
         school_round_choices = round_choices.get(school["id"]) or {}
-        choices = _effective_advisor_choices(school["id"], meeting_overrides, round_choices)
+        choices = _effective_advisor_choices(school["id"], meeting_overrides, round_choices, filter_choices)
         advisor_choice: dict[str, dict] = {}
         for req in meeting_requirements:
             if (req.advisor_mode == "manual" or req.meeting_service_type not in _MEETING_TYPE_LABELS
@@ -1888,6 +1998,7 @@ def _check_meeting_problems(
                         "key": key, "part": part, "part_label": ADVISOR_CHOICE_PART_LABELS[part],
                         "stage_scope": split_scope, "advisor_ids": ids, "chosen": chosen or None,
                         "from_round": bool(chosen) and key not in task_choices and key in school_round_choices,
+                        "from_filter": bool(chosen) and key not in task_choices and key not in school_round_choices,
                     }
 
         # Advisor-access check — the "the manually picked advisor can't actually reach this
@@ -2111,6 +2222,40 @@ def check_task_meeting_problems(task_id: str, user: Annotated[dict, Depends(get_
         if rounds:
             result["round_problems"] = [p["message"] for p in round_conflicts.round_problems(rounds[0], task)]
     return result
+
+
+@router.get("/{task_id}/advisor-choice-questions")
+def get_task_advisor_choice_questions(task_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """"Which of the card's advisors" questions of an existing task's schools, answered or not —
+    for a school a send held back (skip_reason advisor_choice_open), e.g. after a second advisor
+    was added to its card. Meeting tasks: _check_meeting_problems' advisor_choice; a general task
+    with {booking_link}: _check_contact_problems' (its plain link). Answers are saved through
+    PATCH /{task_id}/meeting-overrides/{school_id}."""
+    _require_manager(user)
+    db = get_admin_client()
+    task = _get_task_or_404(db, task_id, user["org_id"])
+    year = task.get("academic_year") or DEFAULT_ACADEMIC_YEAR
+    message_config = task.get("message_config") or {}
+    if task.get("is_meeting_task"):
+        check = _check_meeting_problems(
+            user["org_id"], task.get("criteria") or {}, task.get("manual_school_ids"),
+            _meeting_requirements_from_task(task), message_config.get("channel") or "email_resend", year,
+            task.get("meeting_overrides"), task.get("round_id"), excluded_school_ids=task.get("excluded_school_ids"),
+        )
+    elif "{booking_link}" in (message_config.get("body_template") or ""):
+        check = _check_contact_problems(
+            user["org_id"], task.get("criteria") or {}, task.get("manual_school_ids"),
+            message_config.get("recipient_role") or "meeting_coordinator", message_config.get("channel") or "email_resend",
+            False, None, year, task.get("excluded_school_ids"),
+            needs_booking_link=True, meeting_overrides=task.get("meeting_overrides"),
+        )
+    else:
+        return {"schools": []}
+    members = set(task.get("matched_school_ids") or [])
+    return {"schools": [
+        {"school_id": s["school_id"], "school_name": s.get("school_name"), "advisor_choice": s["advisor_choice"]}
+        for s in check.get("schools") or [] if s.get("advisor_choice") and s["school_id"] in members
+    ]}
 
 
 class MeetingOverrideIn(BaseModel):
@@ -3131,27 +3276,51 @@ def _first_meeting_condition(criteria: dict) -> dict | None:
     return None
 
 
-def _build_booking_link(db, org_id: str, task: dict, school_id: str) -> str | None:
-    """Generic single-link fallback — only used when a task references {booking_link} without
-    being a structured meeting-scheduling task (round-5's _build_meeting_ranges handles
-    those; see its call site in _queue_messages_for_schools). Reuses the existing
-    unique-scheduling-link machinery instead of building a new one."""
-    advisors = db.table("advisor_schools").select("advisor_id").eq("school_id", school_id).execute().data or []
-    if not advisors:
-        return None
-    advisor_id = advisors[0]["advisor_id"]
-    meeting_cond = _first_meeting_condition(task.get("criteria") or {}) or {}
-    months = []
-    if meeting_cond.get("date_from"):
-        months = [meeting_cond["date_from"][:7]]
-    window = {**work_hours.link_window(work_hours.fetch(db, org_id)), "duration_minutes": 60}
-    # draft_id is nullable on meeting_booking_tokens (FK -> meeting_booking_drafts, which this
-    # generalized Tasks feature intentionally does not create rows in — see plan §"extend, don't
-    # fork"). Passing None reuses/creates a token keyed only on (school, advisor), which is fine:
-    # the underlying link is meant to be reusable per school+advisor regardless of which task
-    # asked for it.
-    token_row = booking_token_logic.get_or_create_booking_token(db, org_id, school_id, advisor_id, None, months, window)
-    return f"{os.getenv('APP_URL', '')}/book/{token_row['token']}"
+PLAIN_LINK_DEFAULT_DAYS = 30
+
+
+def _plain_booking_link(db, org_id: str, school_id: str, advisor_ids: list[str], criteria: dict | None,
+                        service_type: str | None, task_id: str) -> tuple[str, str | None]:
+    """A general task's {booking_link} (one that isn't a structured meeting-scheduling task —
+    _build_meeting_ranges handles those), on the advisors _plain_link_advisors resolved from the
+    school's card. One advisor: the reusable per-(school, advisor) monthly link, as always. Several
+    ("כלל היועצים המלווים"): a one-range link with all of them, over the "אין פגישה" filter's dates
+    (else the next PLAIN_LINK_DEFAULT_DAYS days) — the monthly link holds a single advisor.
+    Returns (link, token id — set only for the multi-advisor link)."""
+    meeting_cond = _first_meeting_condition(criteria or {}) or {}
+    if len(advisor_ids) == 1:
+        months = [meeting_cond["date_from"][:7]] if meeting_cond.get("date_from") else []
+        window = {**work_hours.link_window(work_hours.fetch(db, org_id)), "duration_minutes": 60}
+        # draft_id is nullable on meeting_booking_tokens (FK -> meeting_booking_drafts, which this
+        # generalized Tasks feature intentionally does not create rows in). Passing None reuses/
+        # creates a token keyed only on (school, advisor) — reusable whichever task asked for it.
+        token_row = booking_token_logic.get_or_create_booking_token(db, org_id, school_id, advisor_ids[0], None, months, window)
+        return f"{os.getenv('APP_URL', '')}/book/{token_row['token']}", None
+    today = date.today()
+    start = max(today, date.fromisoformat(meeting_cond["date_from"][:10])) if meeting_cond.get("date_from") else today
+    end = date.fromisoformat(meeting_cond["date_to"][:10]) if meeting_cond.get("date_to") else None
+    return multi_advisor_range_link(db, org_id, school_id, advisor_ids, service_type, start, end, 60, task_id)
+
+
+def multi_advisor_range_link(db, org_id: str, school_id: str, advisor_ids: list[str], service_type: str | None,
+                             start: date, end: date | None, duration_minutes: int, task_id: str) -> tuple[str, str]:
+    """A one-range booking link offering only times when ALL these advisors are free — the
+    "כלל היועצים המלווים" answer of a plain link (general task, "סוכן ניהול"). An end before the
+    start (or none) = the next PLAIN_LINK_DEFAULT_DAYS days."""
+    start = max(start, date.today())
+    if not end or end < start:
+        end = start + timedelta(days=PLAIN_LINK_DEFAULT_DAYS)
+    range_row = {
+        "key": f"r0-{secrets.token_urlsafe(6)}",
+        "start_date": start.isoformat(), "end_date": end.isoformat(),
+        "segments": [{"start_date": start.isoformat(), "end_date": end.isoformat()}],
+        "service_type": service_type, "duration_minutes": duration_minutes,
+        "label": f"פגישת {_MEETING_TYPE_LABELS.get(service_type, '')}".strip(), "participants": [],
+        "advisor_ids": advisor_ids, "meeting_type": "remote", "allow_time_range_search": False,
+        "min_free_window_minutes": None, "start_grid_minutes": None, "require_additional_meeting": False,
+        "requested_upload_years": None, "stage_scope": None, "explicit_stage_scope_only": False,
+    }
+    return _mint_meeting_booking_link(db, org_id, school_id, [range_row], task_id)
 
 
 def _meeting_conditions_from_success_criteria(task: dict) -> list[dict]:
@@ -3617,25 +3786,49 @@ def _mark_already_done_schools(db, task_id: str, matched_school_ids: list[str], 
             logger.warning("_mark_already_done_schools: failed to persist skip_reason (non-fatal): %s", exc)
 
 
-def _skip_advisor_pending(db, task: dict, school_id: str, missing: list, preview: dict | None = None) -> None:
-    """A school left out of a send because its accompanying advisor is "טרם הוגדר"."""
+def _skip_advisor_pending(db, task: dict, school_id: str, missing: list, preview: dict | None = None,
+                          reason: str = "advisor_pending") -> None:
+    """A school left out of a send because of its accompanying advisor: "טרם הוגדר"
+    (advisor_pending), none on the card for a plain link (no_card_advisor), or 2+ of a type with no
+    answer to "which of them" (advisor_choice_open)."""
     missing.append(school_id)
     if preview is not None:
-        preview[school_id] = {"skipped": "advisor_pending"}
+        preview[school_id] = {"skipped": reason}
         return
     try:
         db.table("org_task_school_notes").upsert(
-            {"task_id": task["id"], "school_id": school_id, "skip_reason": "advisor_pending"},
+            {"task_id": task["id"], "school_id": school_id, "skip_reason": reason},
             on_conflict="task_id,school_id",
         ).execute()
     except Exception as exc:
         logger.warning("_queue_messages_for_schools: failed to persist skip_reason (non-fatal): %s", exc)
 
 
+def _open_advisor_choices(school: dict, conditions: list[dict], advisor_map: dict, school_overrides: dict | None,
+                          advisor_choices: dict | None) -> list[dict]:
+    """"Which of the card's advisors" questions a send must not answer by itself: a condition stamped
+    ask_advisor_choice whose part has 2+ card advisors and no answer (task, round or filter) — e.g. a
+    second advisor added to the card after the task was created. Mirrors _build_meeting_ranges'
+    advisor resolution, so a school is held exactly when its link would offer every advisor."""
+    out: list[dict] = []
+    for c in conditions:
+        t = c.get("meeting_service_type")
+        if (not c.get("ask_advisor_choice") or c.get("advisor_mode") == "manual" or c.get("added_by_round")
+                or t not in _MEETING_TYPE_LABELS or ((school_overrides or {}).get(t) or {}).get("advisor_ids")):
+            continue
+        for scope in _range_split_scopes(school, task_logic.effective_stage_scope(c, school)):
+            if scope in (c.get("skip_split_scopes") or ()):
+                continue
+            out += _chosen_default_advisors(advisor_map, t, c.get("exclude_advisor_ids"), scope, advisor_choices)[1]
+    return out
+
+
 def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[str],
                                  scheduled_at: datetime | None = None, send_now: bool = True,
                                  conflicts: dict | None = None, capacity_mode: str = "wait",
-                                 capacity_held: list | None = None, preview: dict | None = None) -> tuple[list[str], list[dict]]:
+                                 capacity_held: list | None = None, preview: dict | None = None,
+                                 advisor_choice_held: list | None = None,
+                                 no_advisor_held: list | None = None) -> tuple[list[str], list[dict]]:
     """Builds and inserts org_task_messages rows. Returns
     ``(missing_contact_ids, broadcast_skipped)`` where:
     - ``missing_contact_ids`` — school_ids missing the contact info required by the chosen
@@ -3721,7 +3914,9 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
         candidate_ids |= {aid for o in meeting_overrides.values() for k, t in (o or {}).items() if k != "advisor_choices" for aid in ((t or {}).get("advisor_ids") or [])}
         field_days = _field_days_by_advisor(db, task["org_id"], list(candidate_ids))
     field_exempt, field_visitors = _round_field_rules(db, task["org_id"], task.get("round_id")) if field_days is not None else (set(), {})
-    round_choices = _round_advisor_choices(db, task.get("org_id"), task.get("round_id")) if needs_booking_link and meeting_conditions else {}
+    round_choices = _round_advisor_choices(db, task.get("org_id"), task.get("round_id")) if needs_booking_link else {}
+    filter_choices = _task_filter_choices(task) if needs_booking_link else {}
+    access_map = _access_advisor_map(db, school_ids) if needs_booking_link and not meeting_conditions else {}
     # What each school already booked — a reminder's link asks only for what's still missing.
     booked = _booked_meetings_for_send(task, org_id, school_ids) if needs_booking_link and meeting_conditions else None
     # A task of a round "לפי תוכנית": each school is asked its own number of meetings, each with its dates.
@@ -3741,6 +3936,10 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
     short_lines = round_capacity_daily.short_keys(round_ctx["round"]) if round_ctx else set()
     if capacity_held is None:
         capacity_held = []
+    if advisor_choice_held is None:
+        advisor_choice_held = []
+    if no_advisor_held is None:
+        no_advisor_held = []
 
     try:
         notes_map = _fetch_school_notes_map(db, task["id"], school_ids) if preview is None else {}
@@ -3764,6 +3963,7 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
     missing = []
     skipped_broadcast = []
     queue_rows = []
+    queued_ids: set[str] = set()  # schools that got a message in this send
     quota_hit = False  # Resend quota used up — the remaining rows stay pending for the queue
     _today = date.today()
     for school in schools:
@@ -3786,6 +3986,26 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
             # accompanying advisor is "טרם הוגדר" (it would be whoever added the school).
             _skip_advisor_pending(db, task, school["id"], missing, preview)
             continue
+        plain_link_advisors = None
+        if needs_booking_link and not meeting_conditions:
+            # A plain {booking_link} is built on the card's accompanying advisors of the meeting's type.
+            plain_link_advisors, questions = _plain_link_advisors(
+                advisor_map.get(school["id"], {}),
+                _plain_link_service_type(task.get("criteria"), service_type_map.get(school["id"])),
+                _effective_advisor_choices(school["id"], meeting_overrides, None, filter_choices),
+            )
+            plain_link_advisors = _plain_link_fallback(plain_link_advisors, access_map.get(school["id"]))
+            if questions:
+                if preview is None:
+                    advisor_choice_held.append({"school_id": school["id"], "school_name": school.get("name") or ""})
+                _skip_advisor_pending(db, task, school["id"], [], preview, "advisor_choice_open")
+                continue
+            if not plain_link_advisors:
+                # Not a missing contact either: the fix is an advisor on the card, not a contact.
+                if preview is None:
+                    no_advisor_held.append({"school_id": school["id"], "school_name": school.get("name") or ""})
+                _skip_advisor_pending(db, task, school["id"], [], preview, "no_card_advisor")
+                continue
         if needs_booking_link and meeting_conditions:
             school_conditions = _school_meeting_conditions(
                 meeting_conditions, advisor_map.get(school["id"], {}), service_type_map.get(school["id"]), school["id"],
@@ -3829,11 +4049,21 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                     if preview is not None:
                         preview[school["id"]] = {"skipped": "booked"}
                     continue  # already booked everything the task asks for — nothing to remind about
+            school_choices = _effective_advisor_choices(school["id"], meeting_overrides, round_choices, filter_choices)
+            # Not in a dry run ("צור משימה לסבב"): the wizard's pre-check asks these questions next,
+            # so the school WILL get its request — the preview must not say it won't.
+            if preview is None and school_conditions and _open_advisor_choices(
+                    school, school_conditions, advisor_map.get(school["id"], {}), meeting_overrides.get(school["id"]), school_choices):
+                # 2+ card advisors of a type and nobody chose — never offer all their calendars by guess.
+                # Not a missing contact (its own list): the reply says which schools wait for a choice.
+                advisor_choice_held.append({"school_id": school["id"], "school_name": school.get("name") or ""})
+                _skip_advisor_pending(db, task, school["id"], [], preview, "advisor_choice_open")
+                continue
             ranges_data = school_conditions and _build_meeting_ranges(
                 school, school_conditions,
                 advisor_map.get(school["id"], {}), duration_map.get(school["id"], {}),
                 meeting_overrides.get(school["id"]), field_days, field_exempt, field_visitors.get(school["id"]),
-                _effective_advisor_choices(school["id"], meeting_overrides, round_choices),
+                school_choices,
             )
             caps = (meeting_overrides.get(school["id"]) or {}).get("request_caps")
             if ranges_data and caps:
@@ -3979,8 +4209,11 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
             booking_link, booking_token_id = None, None
             if send_ranges:
                 booking_link, booking_token_id = _mint_meeting_booking_link(db, org_id, school["id"], send_ranges, task["id"])
-            elif needs_booking_link and not meeting_conditions:
-                booking_link, booking_token_id = _build_booking_link(db, org_id, task, school["id"]), None
+            elif needs_booking_link and not meeting_conditions and preview is None:
+                booking_link, booking_token_id = _plain_booking_link(
+                    db, org_id, school["id"], plain_link_advisors, task.get("criteria"),
+                    _plain_link_service_type(task.get("criteria"), service_type_map.get(school["id"])), task["id"],
+                )
 
             # Round 12: the manager's typed body_template is now always what's actually sent — a
             # new {meetings_list} placeholder is substituted with the same per-range date/
@@ -4054,6 +4287,7 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                     else:
                         row["error"] = error
             queue_rows.append(row)
+            queued_ids.add(row["school_id"])
             if len(queue_rows) >= QUEUE_INSERT_CHUNK:
                 # Written as they're built: a large send shows up as "pending" within seconds
                 # (and _send_in_running guards against a second send), and a crash mid-way never
@@ -4075,6 +4309,17 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
             ).eq("task_id", task["id"]).in_("school_id", once_ids).execute()
         except Exception as exc:
             logger.warning("_queue_messages_for_schools: failed to consume 'once' exclusions (non-fatal): %s", exc)
+
+    # A school held earlier for its advisor ("which of them" / none) got its message now — its row
+    # must stop saying "יש לבחור יועץ" / "אין יועץ מלווה" (TaskDetailContent shows these even after
+    # an older send). Non-fatal.
+    cleared = [sid for sid in queued_ids
+               if (notes_map.get(sid) or {}).get("skip_reason") in ("advisor_choice_open", "no_card_advisor")]
+    if cleared and preview is None:
+        try:
+            db.table("org_task_school_notes").update({"skip_reason": None}).eq("task_id", task["id"]).in_("school_id", cleared).execute()
+        except Exception as exc:
+            logger.warning("_queue_messages_for_schools: clearing advisor skip notes failed (non-fatal): %s", exc)
 
     if capacity_held:
         # The advisors' names, for the manager's message.
@@ -4243,10 +4488,14 @@ def send_task_bulk(task_id: str, body: SendIn, user: Annotated[dict, Depends(get
 
     conflicts: dict = {}
     capacity_held: list = []
+    advisor_choice_held: list = []
+    no_advisor_held: list = []
     missing, broadcast_skipped = _queue_messages_for_schools(db, task, user["org_id"], target_ids, scheduled_at,
                                                              conflicts=conflicts, capacity_mode=body.capacity_mode,
-                                                             capacity_held=capacity_held)
-    queued = len(target_ids) - len(missing) - len(broadcast_skipped) - sum(1 for h in capacity_held if not h["sent_rest"])
+                                                             capacity_held=capacity_held, advisor_choice_held=advisor_choice_held,
+                                                             no_advisor_held=no_advisor_held)
+    queued = (len(target_ids) - len(missing) - len(broadcast_skipped) - len(advisor_choice_held) - len(no_advisor_held)
+              - sum(1 for h in capacity_held if not h["sent_rest"]))
     if task.get("needs_outlook_confirmation"):
         # Manual confirmation via this endpoint (the banner's "אשר שליחה" button, see
         # process_scheduled_tasks) resolves the flag regardless of channel — a manager who
@@ -4263,9 +4512,10 @@ def send_task_bulk(task_id: str, body: SendIn, user: Annotated[dict, Depends(get
             "broadcast_skipped_schools": broadcast_skipped,
             "queued": queued,
             "capacity_held": capacity_held,
+            "advisor_choice_held": advisor_choice_held, "no_advisor_held": no_advisor_held,
         })
     return {"queued": queued, "missing_contact_school_ids": [], "broadcast_skipped_schools": broadcast_skipped,
-            "capacity_held": capacity_held}
+            "capacity_held": capacity_held, "advisor_choice_held": advisor_choice_held, "no_advisor_held": no_advisor_held}
 
 
 @router.post("/{task_id}/retry-failed")
@@ -4350,9 +4600,24 @@ def send_task_single(task_id: str, school_id: str, user: Annotated[dict, Depends
 
     conflicts: dict = {}
     capacity_held: list = []
+    advisor_choice_held: list = []
+    no_advisor_held: list = []
     missing, _skipped_broadcast = _queue_messages_for_schools(db, task, user["org_id"], [school_id], conflicts=conflicts,
-                                                              capacity_held=capacity_held)
+                                                              capacity_held=capacity_held,
+                                                              advisor_choice_held=advisor_choice_held,
+                                                              no_advisor_held=no_advisor_held)
     task_logic.recompute_task_status_and_cache(db, user["org_id"], task)
+    if no_advisor_held:
+        raise HTTPException(status_code=409, detail={
+            "code": "no_card_advisor",
+            "message": "לא נשלח: לא מוגדר יועץ מלווה בכרטיס בית הספר, ולכן אין יומן לפתוח עליו קישור. הגדירו יועץ מלווה בכרטיס ושלחו שוב.",
+        })
+    if advisor_choice_held:
+        raise HTTPException(status_code=409, detail={
+            "code": "advisor_choice_open", "advisor_choice_held": advisor_choice_held,
+            "message": ("לא נשלח: בכרטיס בית הספר מוגדר יותר מיועץ מלווה אחד מאותו סוג, ולא נבחר עם מי "
+                        "הפגישה. בחרו ב\"בעיות\" ושלחו שוב."),
+        })
     if capacity_held and not capacity_held[0]["sent_rest"]:
         held = capacity_held[0]
         raise HTTPException(status_code=409, detail={

@@ -50,7 +50,7 @@ import {
 // Built-in starting point for the common "missing meeting" task pattern — auto-suggested
 // (never forced) when the message step opens with an empty subject/body and the task looks
 // like a "אין פגישה" scenario. {booking_link} is filled server-side per school at send time
-// (see tasks_router._build_booking_link), reusing the same unique-scheduling-link machinery
+// (see tasks_router._plain_booking_link), reusing the same unique-scheduling-link machinery
 // the existing "סוכן ניהול" AI agent already sends.
 const BUILT_IN_TEMPLATE = {
   id: "__builtin_booking",
@@ -1024,6 +1024,10 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
   // checks whether the audience has schools with no resolvable contact for the chosen role/
   // channel, and if so opens the interactive resolution modal instead of creating immediately
   // (round-2 redesign).
+  // A general task's {booking_link} opens on the card's accompanying advisor — the check asks
+  // "which of them" for schools with 2+ (tasks_router._plain_link_advisors).
+  const needsPlainBookingLink = !isMeetingTask && bodyTemplate.includes("{booking_link}");
+
   async function handleCreateClick() {
     setError(null);
     if (isMeetingTask) {
@@ -1035,8 +1039,9 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
       const { criteria, manual_school_ids } = checkAudiencePayload();
       const res = await axios.post("/tasks/contacts/check", {
         criteria, manual_school_ids, recipient_role: recipientRole, channel, is_meeting_task: isMeetingTask, academic_year: academicYear,
+        needs_booking_link: needsPlainBookingLink, meeting_overrides: meetingOverrides,
       });
-      if ((res.data?.missing_count || 0) > 0) {
+      if ((res.data?.missing_count || 0) > 0 || (res.data?.advisor_problem_count || 0) > 0) {
         setShowContactModal(true);
       } else {
         await proceedAfterContacts();
@@ -1871,7 +1876,13 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
           onChangeRecipientRole={setRecipientRole}
           channel={channel}
           isMeetingTask={isMeetingTask}
-          onProceed={() => { setShowContactModal(false); proceedAfterContacts(); }}
+          needsBookingLink={needsPlainBookingLink}
+          meetingOverrides={meetingOverrides}
+          onProceed={overrides => {
+            setShowContactModal(false);
+            setMeetingOverrides(overrides);
+            attemptCreate({ overrides });
+          }}
           onClose={() => setShowContactModal(false)}
         />
       )}

@@ -121,7 +121,7 @@ export default function PersonalCallsTab({ userId }) {
         <h1 className="text-xl font-bold text-slate-900">שיחות</h1>
         <button type="button" onClick={exportToExcel} disabled={!canExport}
           title={canExport ? "הורדת השיחות המוצגות לקובץ אקסל" : "אין שיחות להורדה"}
-          className="btn-ghost text-sm px-3 py-1.5 rounded-lg inline-flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed">
+          className="text-sm px-3 py-1.5 rounded-lg bg-green-50 text-green-700 border border-green-200 hover:bg-green-100 inline-flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed">
           <svg aria-hidden="true" className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
             <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v12m0 0l-5-5m5 5l5-5M4 20h16" />
           </svg>

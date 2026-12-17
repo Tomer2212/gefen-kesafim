@@ -4776,7 +4776,7 @@ def review_update_request(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
             if changes:
-                touches_phones = any(k in changes for k in (*_CONTACT_PHONE_FIELDS, "extra_contacts"))
+                touches_phones = any(k in changes for k in (*_CONTACT_PHONE_FIELDS, *_CONTACT_VISIBILITY_FIELDS, "extra_contacts"))
                 old_phones = None
                 if touches_phones:
                     old_res = db.table("schools").select(_CONTACT_PHONES_SELECT).eq("id", req["school_id"]).eq("org_id", user["org_id"]).execute()
@@ -9830,17 +9830,20 @@ def _sweep_auto_complete_meetings(db, org_id: str) -> None:
             _maybe_auto_complete_meeting(db, org_id, m["id"])
 
 
-_CONTACT_PHONE_FIELDS = ("school_phone", "principal_phone", "principal_chativa_phone", "secretary_phone", "finance_contact_phone")
-_CONTACT_PHONES_SELECT = ", ".join(_CONTACT_PHONE_FIELDS) + ", extra_contacts"
+_CONTACT_PHONE_FIELDS = ("school_phone", "principal_phone", "principal_chativa_phone", "secretary_phone",
+                         "secretary_chativa_phone", "finance_contact_phone", "finance_contact_chativa_phone")
+# What decides whether a חט"ב row is on the card (calls_router._visible_contact_rows).
+_CONTACT_VISIBILITY_FIELDS = ("stage", "principal_same_person", "secretary_same_person", "finance_same_person")
+_CONTACT_PHONES_SELECT = ", ".join(_CONTACT_PHONE_FIELDS + _CONTACT_VISIBILITY_FIELDS) + ", extra_contacts"
 
 
 def _school_phone_suffixes(school_row: dict | None) -> set:
     """Normalized set of every phone number that resolves calls to this school (the same
     fields calls_router._build_contact_map reads) — used to detect a contact-phone change."""
-    from routers.calls_router import _phone_suffix
+    from routers.calls_router import _phone_suffix, _visible_contact_rows
     if not school_row:
         return set()
-    phones = [school_row.get(f) for f in _CONTACT_PHONE_FIELDS]
+    phones = [school_row.get("school_phone")] + [school_row.get(p) for _n, p, _r in _visible_contact_rows(school_row)]
     phones += [ec.get("phone") for ec in (school_row.get("extra_contacts") or []) if isinstance(ec, dict)]
     return {s for s in (_phone_suffix(p) for p in phones) if s}
 

@@ -2272,8 +2272,7 @@ export default function DashboardPage() {
                       )}
                       <button
                         onClick={exportSelectedToPdf}
-                        className="text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors flex items-center gap-1.5"
-                        style={{ background: "#b45309" }}
+                        className="text-xs px-3 py-1.5 rounded-xl font-semibold transition-colors flex items-center gap-1.5 bg-red-50 text-red-700 border border-red-200 hover:bg-red-100"
                         aria-label="הורד PDF"
                       >
                         <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -2285,8 +2284,7 @@ export default function DashboardPage() {
                       </button>
                       <button
                         onClick={exportSelectedToExcel}
-                        className="text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors flex items-center gap-1.5"
-                        style={{ background: "#16a34a" }}
+                        className="text-xs px-3 py-1.5 rounded-xl font-semibold transition-colors flex items-center gap-1.5 bg-green-50 text-green-700 border border-green-200 hover:bg-green-100"
                         aria-label="הורד EXCEL"
                       >
                         <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">

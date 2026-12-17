@@ -871,6 +871,39 @@ def chosen_default_advisors(
     return out, questions
 
 
+_FILTER_ADVISOR_FIELDS = {"gefen": "advisor_gefen", "current": "advisor_current", "district": "advisor_district"}
+
+
+def filter_advisor_choices(criteria: dict | None) -> dict[str, list[str]]:
+    """Advisor choices the audience filter already answers: a filter "יועץ מלווה גפן = דנה" means a
+    school with דנה and יוסי as גפן advisors entered for דנה, so the meeting is with her. Only a type
+    named (op eq) in EVERY "או" group counts — a school that matched a group not naming it says
+    nothing about who. Returned for every choice key of the part (both divisions too); the caller
+    keeps only advisors on the card (chosen_default_advisors), and the task's / round's own answer
+    wins (tasks_router._effective_advisor_choices). A manual school list has no filter: pass None."""
+    groups = [g for g in (criteria or {}).get("groups") or [] if g.get("conditions")]
+    if not groups:
+        return {}
+    named: dict[str, set[str]] = {}
+    for t, field in _FILTER_ADVISOR_FIELDS.items():
+        union: set[str] = set()
+        for g in groups:
+            ids: set[str] = set()
+            for c in g["conditions"]:
+                if c.get("type") == "field" and c.get("field") == field and (c.get("op") or "eq") == "eq":
+                    v = c.get("value")
+                    ids |= {str(x) for x in (v if isinstance(v, (list, tuple)) else [v]) if x}
+            if not ids:
+                union = set()
+                break
+            union |= ids
+        if union:
+            named[t] = union
+    if "gefen" in named or "current" in named:
+        named["gefen_current"] = named.get("gefen", set()) | named.get("current", set())
+    return {f"{part}{suffix}": sorted(ids) for part, ids in named.items() for suffix in ("", "@tichon", "@chativa")}
+
+
 def range_split_scopes(school: dict, stage_scope: str | None) -> list[str | None]:
     """The division of each range one meeting condition becomes for a school (_build_meeting_ranges):
     a six-year school's "separate" is two ranges; any other school has one, whatever was chosen."""

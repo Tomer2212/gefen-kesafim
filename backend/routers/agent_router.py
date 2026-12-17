@@ -2,7 +2,7 @@ import json
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Literal
 
 import anthropic
@@ -15,7 +15,7 @@ import booking_token_logic
 import school_directory
 import school_profile_fields
 import task_logic
-from academic_years import DEFAULT_ACADEMIC_YEAR
+from academic_years import DEFAULT_ACADEMIC_YEAR, resolve_inherited_year_admin
 from auth import get_current_user
 from meeting_labels import MEETING_STATUS_LABELS
 from org_task_draft_state import _create_draft, _get_draft, _update_draft
@@ -213,24 +213,72 @@ def _resolve_school_names(org_id: str, names: list[str]) -> tuple[list[dict], li
     return found, not_found
 
 
-def _build_draft_schools(org_id: str, found: list[dict]) -> list[dict]:
+def _card_link_candidates(org_id: str, school_ids: list[str], criteria: dict | None) -> dict[str, dict]:
+    """{school_id: {"ids": [...], "service_type": ...}} — the accompanying advisors on each school's
+    card for the link's meeting type (the "אין פגישה" filter's type, else the card's service type —
+    tasks_router._plain_link_service_type), the same people a general task's link opens on. Empty
+    for a school with none; non-fatal (empty map) on failure."""
+    if not school_ids:
+        return {}
+    try:
+        db = get_admin_client()
+        by_school = _tasks_router._typed_advisor_map(db, school_ids)
+        year = resolve_inherited_year_admin(db, school_ids, DEFAULT_ACADEMIC_YEAR)
+    except Exception as exc:
+        _log.warning("_card_link_candidates failed (non-fatal, falls back to access list): %s", exc)
+        return {}
+    out = {}
+    for sid in school_ids:
+        t = _tasks_router._plain_link_service_type(criteria, (year.get(sid) or {}).get("service_type"))
+        by_type = by_school.get(sid, {})
+        ids = list(dict.fromkeys(a for _, part_ids in task_logic.advisor_choice_parts(by_type, t) for a in part_ids)) if t else []
+        out[sid] = {"ids": ids, "service_type": t}
+    return out
+
+
+def _build_draft_schools(org_id: str, found: list[dict], criteria: dict | None = None) -> list[dict]:
     """Attaches candidate/resolved-advisor info to a list of {school_id, school_name} —
     shared by every tool that seeds a new draft (criteria match, contact-name match, direct
-    school-name match)."""
+    school-name match). Candidates = the school card's accompanying advisors for the meeting's
+    type (_card_link_candidates); a school with none keeps the old list (everyone with access).
+    resolved_advisor_ids holds the answer — one advisor, or all of them ("כלל היועצים")."""
+    cards = _card_link_candidates(org_id, [f["school_id"] for f in found], criteria)
+    # A filter naming an advisor ("יועץ מלווה גפן = דנה") already answers "which of them".
+    named = set(a for ids in task_logic.filter_advisor_choices(criteria).values() for a in ids)
     schools = []
     for f in found:
-        candidates = booking_logic.resolve_advisor_candidates(org_id, f["school_id"])
-        candidate_ids = [c["id"] for c in candidates]
-        resolved_id, source = (candidate_ids[0], "auto_single") if len(candidate_ids) == 1 else (None, None)
+        card = cards.get(f["school_id"]) or {}
+        candidate_ids = card.get("ids") or [c["id"] for c in booking_logic.resolve_advisor_candidates(org_id, f["school_id"])]
+        resolved_ids, source = ([candidate_ids[0]], "auto_single") if len(candidate_ids) == 1 else ([], None)
+        if not resolved_ids and card.get("ids") and named & set(candidate_ids):
+            resolved_ids, source = [a for a in candidate_ids if a in named], "filter"
         schools.append({
             "school_id": f["school_id"],
             "school_name": f["school_name"],
             "candidate_advisor_ids": candidate_ids,
-            "resolved_advisor_id": resolved_id,
+            "resolved_advisor_id": resolved_ids[0] if resolved_ids else None,
+            "resolved_advisor_ids": resolved_ids,
+            "link_service_type": card.get("service_type"),
             "resolution_source": source,
             "scheduling_window_override": None,
         })
     return schools
+
+
+def _months_span(months: list[str]) -> tuple[date, date | None]:
+    """First day of the earliest "YYYY-MM" month .. last day of the latest (today.. when none)."""
+    valid = sorted(m for m in months or [] if isinstance(m, str) and len(m) >= 7)
+    if not valid:
+        return date.today(), None
+    start = date.fromisoformat(f"{valid[0][:7]}-01")
+    y, mo = int(valid[-1][:4]), int(valid[-1][5:7])
+    next_month = date(y + 1, 1, 1) if mo == 12 else date(y, mo + 1, 1)
+    return start, next_month - timedelta(days=1)
+
+
+def _resolved_ids(entry: dict) -> list[str]:
+    """A draft school's chosen advisors — drafts made before resolved_advisor_ids hold one id."""
+    return entry.get("resolved_advisor_ids") or ([entry["resolved_advisor_id"]] if entry.get("resolved_advisor_id") else [])
 
 
 SYSTEM_PROMPT = f"""אתה "סוכן ניהול" — עוזר AI בתוך אזור הניהול של מערכת גפן AI, כלי לחברות ליווי כלכלי של בתי ספר.
@@ -263,7 +311,7 @@ SYSTEM_PROMPT = f"""אתה "סוכן ניהול" — עוזר AI בתוך אזו
 - **לעולם אל תכתוב שם של בית ספר כטקסט בנושא או בגוף ההודעה** — תמיד `{{school_name}}`. השמות שאתה רואה הם הכינויים הפנימיים של הארגון; `{{school_name}}` מוחלף בשליחה בשם הרשמי של בית הספר ממאגר בתי הספר, שהוא השם היחיד שבית הספר אמור לראות.
 
 **אם ובאם ההודעה מכילה `{{booking_link}}`** — לפני שליחה, לכל בית ספר צריך יועץ מלווה פתור וחלון זמנים מוגדר:
-- יועץ מלווה יחיד → נבחר אוטומטית. יותר מאחד → ציין בעברית את שמות כל המועמדים ושאל איזה מהם, וחכה לתשובה. אפשר גם override מפורש (`resolve_task_advisor`) גם כשאין עמימות.
+- המועמדים הם היועצים המלווים בכרטיס בית הספר לסוג הפגישה. יועץ מלווה יחיד (או יועץ שהסינון כבר בחר — `resolution_source: "filter"`) → נבחר אוטומטית. יותר מאחד → ציין בעברית את שמות כל המועמדים ושאל: "עם מי מהם לקבוע את הפגישה, או עם כולם יחד?", וחכה לתשובה. "כולם" → `resolve_task_advisor` עם `all_candidates: true` (בית הספר יוכל לבחור רק מועדים שבהם כולם פנויים). אפשר גם override מפורש (`resolve_task_advisor`) גם כשאין עמימות.
 - חלון זמנים (`set_task_scheduling_window`) — ימים בשבוע, שעות, משך פגישה, **ואילו חודשים קלנדריים להציע לשריון** — אין ברירת מחדל שקטה, חובה לשאול ולקבל אישור/פירוט מפורש לפני שממשיכים (הצעה סבירה לפתוח בה: א'-ה', 8:00-16:00, שעה).
 - **זהה הסכמה לפי משמעות, לא לפי מילים ספציפיות** — "כן"/"מתאים"/"סבבה"/"מעולה"/כל ביטוי הסכמה אחר שמגיע מיד אחרי שהצעת ערכים קונקרטיים = אישור לאותם ערכים בדיוק.
 
@@ -403,15 +451,17 @@ GENERAL_TASK_TOOLS = [
     },
     {
         "name": "resolve_task_advisor",
-        "description": "פותר/עוקף את היועץ המלווה לבית ספר בודד בטיוטה — רלוונטי רק כשההודעה מכילה {booking_link}.",
+        "description": ("פותר/עוקף את היועץ המלווה לבית ספר בודד בטיוטה — רלוונטי רק כשההודעה מכילה {booking_link}. "
+                        "advisor_name = יועץ אחד; all_candidates=true = פגישה אחת עם כל היועצים המועמדים של בית הספר."),
         "input_schema": {
             "type": "object",
             "properties": {
                 "draft_id": {"type": "string"},
                 "school_id": {"type": "string"},
                 "advisor_name": {"type": "string"},
+                "all_candidates": {"type": "boolean"},
             },
-            "required": ["draft_id", "school_id", "advisor_name"],
+            "required": ["draft_id", "school_id"],
         },
     },
     {
@@ -524,17 +574,18 @@ def _task_draft_summary(draft: dict) -> dict:
     advisor_ids = []
     for s in draft["schools"]:
         advisor_ids.extend(s.get("candidate_advisor_ids") or [])
-        if s.get("resolved_advisor_id"):
-            advisor_ids.append(s["resolved_advisor_id"])
+        advisor_ids.extend(_resolved_ids(s))
     names = _profile_names(advisor_ids)
 
     schools_out = []
     for s in draft["schools"]:
+        chosen = _resolved_ids(s)
         schools_out.append({
             "school_id": s["school_id"],
             "school_name": s["school_name"],
             "candidate_advisor_names": [names.get(a, a) for a in (s.get("candidate_advisor_ids") or [])],
-            "resolved_advisor_name": names.get(s["resolved_advisor_id"], s["resolved_advisor_id"]) if s.get("resolved_advisor_id") else None,
+            # Several = "כלל היועצים המלווים": the link offers only times all of them are free.
+            "resolved_advisor_name": ", ".join(names.get(a, a) for a in chosen) if chosen else None,
             "resolution_source": s.get("resolution_source"),
             "scheduling_window_override": s.get("scheduling_window_override"),
         })
@@ -549,7 +600,7 @@ def _task_draft_summary(draft: dict) -> dict:
         "message_config": draft.get("message_config"),
         "schools": schools_out,
         "unresolved_school_names": (
-            [s["school_name"] for s in draft["schools"] if not s.get("resolved_advisor_id")]
+            [s["school_name"] for s in draft["schools"] if not _resolved_ids(s)]
             if needs_booking_link else []
         ),
         "created_org_task_id": draft.get("created_org_task_id"),
@@ -562,7 +613,7 @@ def _exec_find_schools_by_criteria(org_id: str, user_id: str, request_text: str,
     if not found:
         return {"message": "לא נמצאו בתי ספר התואמים לקריטריונים.", "schools": []}, None
 
-    schools = _build_draft_schools(org_id, found)
+    schools = _build_draft_schools(org_id, found, criteria)
     draft = _create_draft(org_id, user_id, request_text, schools, criteria=criteria)
     return _task_draft_summary(draft), draft["id"]
 
@@ -630,10 +681,22 @@ def _exec_resolve_task_advisor(org_id: str, tool_input: dict) -> tuple[dict, str
     if not entry:
         return {"error": "בית ספר לא נמצא בטיוטה זו"}, draft_id
 
+    if tool_input.get("all_candidates"):
+        # "כלל היועצים המלווים" — one meeting with all of them (only times they're all free).
+        candidates = entry.get("candidate_advisor_ids") or []
+        if len(candidates) < 2:
+            return {"error": "לבית הספר הזה אין יותר מיועץ מועמד אחד — יש לבחור יועץ בשם"}, draft_id
+        entry["resolved_advisor_ids"] = list(candidates)
+        entry["resolved_advisor_id"] = candidates[0]
+        entry["resolution_source"] = "manager_choice_all"
+        draft = _update_draft(draft_id, org_id, {"schools": schools})
+        return _task_draft_summary(draft), draft_id
+
     advisor_id, error = _resolve_advisor_id(org_id, tool_input.get("advisor_name") or "")
     if error:
         return {"error": error}, draft_id
     entry["resolved_advisor_id"] = advisor_id
+    entry["resolved_advisor_ids"] = [advisor_id]
     entry["resolution_source"] = "manager_choice" if advisor_id in (entry.get("candidate_advisor_ids") or []) else "manager_override"
 
     draft = _update_draft(draft_id, org_id, {"schools": schools})
@@ -697,7 +760,7 @@ def _exec_create_and_send_task(org_id: str, user_id: str, tool_input: dict) -> t
             summary = _task_draft_summary(draft)
             summary["error"] = "עדיין לא נקבע חלון זמנים/חודשים לשריון — יש לקבוע לפני שליחה"
             return summary, draft_id
-        unresolved = [s["school_name"] for s in draft["schools"] if not s.get("resolved_advisor_id")]
+        unresolved = [s["school_name"] for s in draft["schools"] if not _resolved_ids(s)]
         if unresolved:
             summary = _task_draft_summary(draft)
             summary["error"] = "יש בתי ספר ללא יועץ פתור — לא ניתן לשלוח"
@@ -729,7 +792,7 @@ def _exec_create_and_send_task(org_id: str, user_id: str, tool_input: dict) -> t
 
     missing_names: list[str] = []
     if needs_booking_link:
-        # Bypasses _tasks_router._build_booking_link (which auto-picks the first advisor and a
+        # Bypasses _tasks_router._plain_booking_link (which builds on the task criteria and a
         # hardcoded window) — this flow already resolved advisor+window per-school with the
         # manager's explicit input, so it calls the token machinery directly with those values.
         schools_full = {s["id"]: s for s in school_directory.with_official_names(
@@ -748,10 +811,20 @@ def _exec_create_and_send_task(org_id: str, user_id: str, tool_input: dict) -> t
                 continue
             window = entry.get("scheduling_window_override") or draft["default_scheduling_window"]
             months = window.get("months") or []
-            token_row = booking_token_logic.get_or_create_booking_token(
-                db, org_id, entry["school_id"], entry["resolved_advisor_id"], None, months, window,
-            )
-            booking_link = f"{os.getenv('APP_URL', '')}/book/{token_row['token']}"
+            chosen = _resolved_ids(entry)
+            if len(chosen) > 1:
+                # "כלל היועצים המלווים": the monthly link holds one advisor, so a one-range link
+                # over the chosen months offers only times all of them are free.
+                start, end = _months_span(months)
+                booking_link, _ = _tasks_router.multi_advisor_range_link(
+                    db, org_id, entry["school_id"], chosen, entry.get("link_service_type"),
+                    start, end, int(window.get("duration_minutes") or 60), task_row["id"],
+                )
+            else:
+                token_row = booking_token_logic.get_or_create_booking_token(
+                    db, org_id, entry["school_id"], chosen[0], None, months, window,
+                )
+                booking_link = f"{os.getenv('APP_URL', '')}/book/{token_row['token']}"
             queue_rows.append({
                 "task_id": task_row["id"],
                 "school_id": entry["school_id"],

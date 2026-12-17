@@ -12,6 +12,7 @@ import PhysicalVisitorsModal from "./PhysicalVisitorsModal";
 import RoundPhysicalTable, { visitorChoice, visitorIds } from "./RoundPhysicalTable";
 import StageScopeCustomizeModal from "../tasks/StageScopeCustomizeModal";
 import AdvisorExclusionsEditor from "../tasks/AdvisorExclusionsEditor";
+import AdvisorChoiceList, { choiceKey, openChoiceItems, withChoice } from "../tasks/AdvisorChoiceList";
 import { useRoundSave } from "./RoundConflictsModal";
 import MeetingRulesEditor, { RulesIntro } from "../meetingPlan/MeetingRulesEditor";
 import { EMPTY_RULE, cleanRule, firstMissing, isRuleComplete, ruleSummary } from "../../constants/meetingRules";
@@ -198,6 +199,11 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
   const [orgUsers, setOrgUsers] = useState([]);
   // "הוסף בכל זאת" — {school_id: {part: {advisor_ids, length}}}: a type the card doesn't have, this round only.
   const [partAdditions, setPartAdditions] = useState(() => (round ? round.part_additions : saved.partAdditions) || {});
+  // "יותר מיועץ מלווה אחד מאותו סוג": the answers given in the "יועצים" step ("sid|key" → ids —
+  // AdvisorChoiceList) and the questions (POST /rounds/advisor-choice-preview; null = loading).
+  const [advisorPicks, setAdvisorPicks] = useState(() => saved.advisorPicks || {});
+  const [advisorQuestions, setAdvisorQuestions] = useState(null);
+  const [advisorQuestionsError, setAdvisorQuestionsError] = useState(false);
   const [myRole, setMyRole] = useState(null);
 
   useEffect(() => {
@@ -339,6 +345,44 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     }
     return [...map.values()].sort((a, b) => a.name.localeCompare(b.name, "he"));
   }, [allSchools, previewSchools, orgUsers, myRole]);
+  // "יותר מיועץ מלווה אחד מאותו סוג" — asked in the "יועצים" step for the round's schools, before
+  // field days and capacity are worked out (they then count only the chosen advisors). Answered by
+  // the step, the round's stored answers, or the filter naming an advisor (from_filter).
+  const advisorQuestionInputs = stableStringify([academicYear, startDate, endDate, type, split, stageScope, customScopes, sameSplit, customGc,
+    previewSchools.map(s => s.school_id).sort(), exclusions, partAdditions, audienceMode, criteria]);
+  // Loaded from the "יועצים" step on (not only there): saving needs the step valid, and an edited
+  // round / a draft may be saved or reopened at any later step.
+  const advisorsStepReached = stepKeys.indexOf(stepKey) >= stepKeys.indexOf("advisors");
+  useEffect(() => {
+    if (!advisorsStepReached || audienceLoading || audienceError || exclusions === undefined) return;
+    if (!previewSchools.length || !type || !startDate || !endDate) { setAdvisorQuestions([]); return; }
+    let stale = false;
+    setAdvisorQuestions(null);
+    setAdvisorQuestionsError(false);
+    axios.post("/rounds/advisor-choice-preview", {
+      academic_year: academicYear, start_date: startDate, end_date: endDate, school_ids: previewSchools.map(s => s.school_id),
+      requirement: requirementPayload(), advisor_exclusions: exclusions || {}, part_additions: partAdditions,
+      criteria: audienceMode === "filter" ? criteria : null, manual_school_ids: audienceMode === "manual" ? manualIds : null,
+      round_id: round?.id || null,
+    })
+      .then(r => { if (!stale) setAdvisorQuestions(r.data?.schools || []); })
+      .catch(() => { if (!stale) setAdvisorQuestionsError(true); });
+    return () => { stale = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [advisorsStepReached, advisorQuestionInputs, audienceLoading, audienceError]);
+  const advisorChoiceItems = useMemo(() => (advisorQuestions || []).flatMap(s => s.advisor_choice.map(q => ({
+    schoolId: s.school_id, schoolName: s.school_name, q,
+  }))), [advisorQuestions]);
+  const openAdvisorChoices = openChoiceItems(advisorChoiceItems, advisorPicks);
+  // {school_id: {key: [advisor ids]}} — every answered question (here, stored or by the filter).
+  const advisorChoices = useMemo(() => {
+    const out = {};
+    for (const it of advisorChoiceItems) {
+      const ids = advisorPicks[choiceKey(it.schoolId, it.q.key)]?.length ? advisorPicks[choiceKey(it.schoolId, it.q.key)] : it.q.chosen;
+      if (ids?.length) out[it.schoolId] = { ...out[it.schoolId], [it.q.key]: ids };
+    }
+    return out;
+  }, [advisorChoiceItems, advisorPicks]);
   const [fieldHoursPerDay, setFieldHoursPerDay] = useState(6);
   // "ימי שטח" board: the days one meeting ("sid|part|MM") may be booked on.
   // One meeting's field days for its month, from the "ימי שטח" board: change = {days (what the
@@ -420,7 +464,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     schools: !audienceLoading && !audienceError && previewSchools.length > 0,
     need: type && (type !== "by_service" || (split && (!gcSameSchools.length || sameSplit))) && (!hasSixYear || type === "current" || stageScope) && planMode
       && (planOnly || (customRule ? isRuleComplete(customRule) : (round && !roundPlanOnly) || orgRule)),
-    advisors: exclusions !== undefined && (round || !!calendar.answer),
+    advisors: exclusions !== undefined && (round || !!calendar.answer) && advisorQuestions !== null && !openAdvisorChoices.length,
     // "דורשים התייחסות" must be empty (RoundPlanStep reports it; the number check stays for safety).
     plan: !planLoading && !planError && planActiveRows.length > 0 && planActiveRows.every(r => !missingParts(r, planAnswers).length)
       && planActiveRows.every(r => isSettled(schoolZone(r, planAnswers, excludedIds, planFlags, { zeroOk, zeroDefault, months: planMonths.map(x => x.month) })))
@@ -605,6 +649,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     axios.post("/rounds/physical-preview", {
       academic_year: academicYear, start_date: startDate, end_date: endDate, school_ids: previewSchools.map(s => s.school_id),
       requirement: requirementPayload(), advisor_exclusions: exclusions || {}, part_additions: partAdditions,
+      advisor_choices: advisorChoices,
     })
       .then(r => {
         if (stale) return;
@@ -677,6 +722,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
         physical_visitors: hasPhysical && planMode !== "plan" ? physicalVisitors : {},
         advisor_exclusions: exclusions || {},
         part_additions: type === "by_service" ? partAdditions : {},
+        advisor_choices: advisorChoices,
         ...(planOnly || customRule ? { meeting_rules: rulesPayload() } : {}),
         excluded_school_ids: [...excludedIds],
         ...(planMode === "plan" ? { school_plan: planPayload(planRows, planAnswers, excludedIds) } : {}),
@@ -723,7 +769,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
     requirement: { meeting_service_type: type, gefen_current_split: split, count_per_school: count, stage_scope: stageScope, stage_scope_by_school: scopeBySchool,
       gefen_current_same_split: sameSplit, gefen_current_split_by_school: gcBySchool },
     planMode, planAnswers, planFlags, zeroOk, decisions, customRule, ruleOverride, saveOrgRule, planOnly, hasPhysical, physicalIds, physicalVisitors,
-    capacityAcks, workConfirm, calendar, partAdditions, stepsV: 2,
+    capacityAcks, workConfirm, calendar, partAdditions, advisorPicks, stepsV: 2,
   };
   const snapshot = JSON.stringify(payload);
   // What's saved (or the starting point). The org's list of self-scheduling advisors is filled in by
@@ -1126,6 +1172,27 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
             <div className="flex flex-col gap-8">
               <AdvisorExclusionsEditor value={exclusions} onChange={setExclusions} users={orgUsers} idPrefix="round-exclusions"
                 impact={exclusionImpact} firstIds={roundAdvisorIds} firstLabel="מלווים בתי ספר בסבב" />
+              {advisorQuestionsError ? (
+                <p role="alert" className="text-red-700">
+                  בדיקת בתי הספר עם יותר מיועץ מלווה אחד נכשלה.{" "}
+                  <button type="button" onClick={() => setAudienceRetry(n => n + 1)} className="underline">נסו שוב</button>
+                </p>
+              ) : advisorQuestions === null ? (
+                <p role="status" aria-label="בודק יועצים מלווים" className="text-slate-500">בודק אם יש בתי ספר עם יותר מיועץ מלווה אחד...</p>
+              ) : advisorChoiceItems.length > 0 && (
+                <section className="flex flex-col gap-2" aria-labelledby="round-advisor-choice-title">
+                  <h3 id="round-advisor-choice-title" className="font-semibold text-slate-800">עם מי הפגישות?</h3>
+                  <p className="text-sm text-slate-600">
+                    בבתי הספר האלה מוגדר יותר מיועץ מלווה אחד מאותו סוג. בחרו מי מהם יבצע את הפגישה בסבב — או כולם יחד.
+                    ימי השטח והשעות הפנויות ייבדקו רק למי שנבחר, וכך גם הקישור שבית הספר יקבל.
+                  </p>
+                  <AdvisorChoiceList items={advisorChoiceItems} picks={advisorPicks}
+                    onChoose={(list, ids) => setAdvisorPicks(prev => withChoice(prev, list, ids))} />
+                  {attempted && openAdvisorChoices.length > 0 && (
+                    <p role="alert" className="text-red-700">בחרו עם מי הפגישה בכל בית ספר ברשימה כדי להמשיך.</p>
+                  )}
+                </section>
+              )}
               <CalendarSection roundName={name} startDate={startDate} endDate={endDate} advisors={roundAdvisors} calendar={calendar} setCalendar={setCalendar} />
               {attempted && !round && !calendar.answer && <p role="alert" className="text-red-700">ענו על השאלה על יומני היועצים כדי להמשיך.</p>}
             </div>
@@ -1150,7 +1217,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
           {planMode === "plan" && planReady && ["fielddays", "summary"].includes(stepKey) && (
             <div className={stepKey === "fielddays" ? "" : "hidden"}>
               <FieldDaysStep meetings={fieldMeetings} onStatus={setFieldDaysStatus} onMakeRemote={makeRemote} onAssign={assignFieldDays} onMoveMeeting={moveMeeting} onHoursPerDay={setFieldHoursPerDay}
-                body={{ academic_year: academicYear, start_date: startDate, end_date: endDate, requirement: requirementPayload(), advisor_exclusions: exclusions || {}, part_additions: partAdditions }} />
+                body={{ academic_year: academicYear, start_date: startDate, end_date: endDate, requirement: requirementPayload(), advisor_exclusions: exclusions || {}, part_additions: partAdditions, advisor_choices: advisorChoices }} />
               {/* The step's one summary line */}
               {stepKey === "fielddays" && !fieldDaysStatus.loading && (fieldDaysStatus.ok
                 ? <p role="status" className="mt-3 bg-emerald-50 text-emerald-800 rounded-lg px-3 py-2">✓ לכל הפגישות הפיזיות נבחרו תאריכים.</p>
@@ -1168,7 +1235,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
               <CapacityStep meetings={planPayload(planRows, planAnswers, excludedIds)} hoursPerDay={fieldHoursPerDay} calendarTaskId={calendar.taskId}
                 schoolIds={planRows.map(r => r.school_id).filter(id => !excludedIds.has(id))}
                 acks={capacityAcks} setAcks={setCapacityAcks} onStatus={setCapacityStatus}
-                body={{ academic_year: academicYear, start_date: startDate, end_date: endDate, requirement: requirementPayload(), advisor_exclusions: exclusions || {}, round_id: round?.id || null, part_additions: partAdditions }} />
+                body={{ academic_year: academicYear, start_date: startDate, end_date: endDate, requirement: requirementPayload(), advisor_exclusions: exclusions || {}, round_id: round?.id || null, part_additions: partAdditions, advisor_choices: advisorChoices }} />
               {stepKey === "capacity" && attempted && !capacityStatus.ok && !capacityStatus.loading && (
                 <p role="alert" className="mt-3 bg-red-50 text-red-800 rounded-lg px-3 py-2">
                   יש יועצים שחסר להם זמן, או שלא הצלחנו לקרוא את היומן שלהם. סמנו "ידוע לי, להמשיך בכל זאת" בכל שורה כזו, או תקנו בשלבים הקודמים.

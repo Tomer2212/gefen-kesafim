@@ -43,6 +43,7 @@ ROUND_SETTINGS = {
     "meeting_rules": "needed_keys (counting) + conflict 'requests'",
     "physical_school_ids": "conflict 'requests' (location)", "physical_visitors": "conflict 'requests' (location)",
     "field_exempt_advisor_ids": "conflict 'requests' (location)",
+    "advisor_choices": "read live by the round's tasks at send (tasks_router._effective_advisor_choices); links already sent keep their advisors",
     "conflict_resolutions": "none",
 }
 
