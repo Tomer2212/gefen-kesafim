@@ -117,8 +117,9 @@ def _drop_mirrored_chativa(changes: dict, after: dict) -> dict:
 def build_event(*, school_id: str, org_id: str | None, actor_id: str | None, source: str | None,
                 action: str, before: dict | None = None, after: dict | None = None,
                 fields=None, academic_year: str | None = None, request_id: str | None = None,
-                actor_type: str | None = None) -> dict | None:
-    """Builds one school_activity row, or None when an "updated" event has no real change."""
+                actor_type: str | None = None, changes: dict | None = None) -> dict | None:
+    """Builds one school_activity row, or None when an "updated" event has no real change.
+    `changes` is taken as is for any other action (e.g. file_uploaded / file_deleted)."""
     fields = fields or TRACKED_SCHOOL_FIELDS
     if action == "updated":
         if before is None:
@@ -128,8 +129,7 @@ def build_event(*, school_id: str, org_id: str | None, actor_id: str | None, sou
             return None
     elif action == "created":
         changes = _drop_mirrored_chativa(diff_fields({}, after, fields), after or {})
-    else:
-        changes = {}  # deleted / restored
+    # deleted / restored: no changes; file_uploaded / file_deleted: the file's details as given
     return {
         "school_id": school_id,
         "org_id": org_id,

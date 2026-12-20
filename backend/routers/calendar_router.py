@@ -8,6 +8,7 @@ from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
 
 import graph_client
+import planned_meetings
 from auth import get_current_user
 from routers.schools_router import _reconcile_meeting_from_outlook
 from supabase_client import get_admin_client, reset_admin_client
@@ -200,6 +201,37 @@ def set_sync_email(body: SyncEmailIn, user: Annotated[dict, Depends(get_current_
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
 
 
+def _busy_view_for(user: dict, advisor_id: str, blocks: list[dict]) -> list[dict]:
+    """An advisor sees another person's calendar only as busy times ("תפוס") — enough for the
+    overlap warning and the busy-day colors, never what the event is (decided 2026-12-18). Their
+    own calendar, and every calendar for an owner/manager (ביצועים), stays as Outlook has it."""
+    if _sees_full_calendar(user, advisor_id):
+        return blocks
+    return [{**b, "subject": "תפוס", "private": True} for b in blocks]
+
+
+def _sees_full_calendar(user: dict, advisor_id: str) -> bool:
+    return user.get("role") in ("owner", "manager") or advisor_id == user.get("id")
+
+
+def _with_meeting_status(db, org_id: str, advisor_id: str, blocks: list[dict], start: str, end: str) -> list[dict]:
+    """ביצועים (raw): each meeting's block carries its status (colored by it), and the advisor's
+    meetings Outlook doesn't return (a cancelled one is "free"; a failed sync has no event) are
+    added from our table. Only for a caller who sees the calendar in full."""
+    meeting_of = planned_meetings.meetings_of_events(db, [b.get("id") for b in blocks])
+    out = []
+    for b in blocks:
+        m = (meeting_of or {}).get(b.get("id"))
+        out.append({**b, "meeting_id": m["meeting_id"], "meeting_status": m["status"]} if m else b)
+    for m in planned_meetings.missing_meetings(db, org_id, advisor_id, start[:10], end[:10], meeting_of):
+        out.append({
+            "id": f"meeting-{m['id']}", "start": f"{m['date']}T{m['start']}:00", "end": f"{m['date']}T{m['end']}:00",
+            "subject": planned_meetings.meeting_subject(m), "private": False,
+            "meeting_id": m["id"], "meeting_status": m["status"],
+        })
+    return out
+
+
 @router.get("/freebusy")
 def freebusy(
     advisor_id: str,
@@ -219,8 +251,10 @@ def freebusy(
             if blocks is None:
                 return {"busy": [], "ok": False}
             if raw:
-                return {"busy": blocks, "ok": True}
-            return {"busy": graph_client.reconcile_busy_blocks(db, blocks), "ok": True}
+                if _sees_full_calendar(user, advisor_id):
+                    blocks = _with_meeting_status(db, user["org_id"], advisor_id, blocks, start, end)
+                return {"busy": _busy_view_for(user, advisor_id, blocks), "ok": True}
+            return {"busy": _busy_view_for(user, advisor_id, graph_client.reconcile_busy_blocks(db, blocks)), "ok": True}
         except Exception as exc:
             if attempt == 0:
                 reset_admin_client()

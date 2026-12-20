@@ -54,7 +54,7 @@ export function canDeleteSegment(currentUser, seg) {
   return (ROLE_RANK[currentUser?.role] || 0) > (ROLE_RANK[seg.author_role] || 0);
 }
 
-export function NotesThread({ groups, currentUser, onCreate, onEdit, onDelete, compact, title }) {
+export function NotesThread({ groups, currentUser, onCreate, onEdit, onDelete, compact, title, headerAction }) {
   const [newRecordText, setNewRecordText] = useState(null); // null = closed, string = open+editing
   const [editDraft, setEditDraft] = useState(null); // { segmentId, groupId, text }
   const [saving, setSaving] = useState(false);
@@ -124,7 +124,7 @@ export function NotesThread({ groups, currentUser, onCreate, onEdit, onDelete, c
         ) : (
           <div className="flex items-center justify-between bg-white border-b border-black/20 px-4 py-3">
             <p className="text-[23px] font-bold text-black flex items-center gap-2">{title}</p>
-            {addButton}
+            <span className="flex items-center gap-2">{addButton}{headerAction}</span>
           </div>
         )
       ) : (

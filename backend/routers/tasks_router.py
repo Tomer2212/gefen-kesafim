@@ -5304,6 +5304,22 @@ def recompute_tasks_progress(request: Request):
             logger.info("recompute_tasks_progress: advisor pending alerts %s", pending)
     except Exception as exc:
         logger.warning("recompute_tasks_progress: advisor pending alerts failed (non-fatal): %s", exc)
+    # Reminders on personal notes (אזור אישי → פתקים; personal_note_reminders.py) — non-fatal.
+    try:
+        import personal_note_reminders
+        note_reminders = personal_note_reminders.run(get_admin_client())
+        if note_reminders.get("sent") or note_reminders.get("failed"):
+            logger.info("recompute_tasks_progress: personal note reminders %s", note_reminders)
+    except Exception as exc:
+        logger.warning("recompute_tasks_progress: personal note reminders failed (non-fatal): %s", exc)
+    # Did a meeting-note email bounce? (note_emails.py; 10–60 minutes after sending) — non-fatal.
+    try:
+        import note_emails
+        bounces = note_emails.run_bounce_checks(get_admin_client())
+        if bounces.get("bounced"):
+            logger.info("recompute_tasks_progress: note email bounce checks %s", bounces)
+    except Exception as exc:
+        logger.warning("recompute_tasks_progress: note email bounce checks failed (non-fatal): %s", exc)
     # The daily "היצע מול ביקוש" check of active rounds (round_capacity_daily.py; Sun–Thu 07:00–08:00,
     # a few rounds a tick) — non-fatal.
     try:

@@ -1,0 +1,265 @@
+"""שליחת הערת פגישה במייל — the pieces of the meeting-note email that aren't endpoints
+(routers/note_emails_router.py): recipient validation, the email body, the per-note summary the
+notes window shows, the bounce check run by the 5-minute cron, and the daily draft cleanup.
+
+A meeting-note email is sent ONLY from the author's own mailbox through the org's Microsoft
+connection (graph_client.send_mail_as_advisor) — never through Resend: the school must see it
+coming from the advisor, and it lands in the advisor's Outlook "Sent Items".
+
+Rows live in meeting_note_emails (service_role only, deny-all RLS): one open `draft` per note +
+author (partial unique index), any number of `sent` rows. Attachments are stored in the
+check-files bucket under note-emails/{org}/{row id}/ when attached, so a draft keeps them.
+"""
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
+
+TABLE = "meeting_note_emails"
+BUCKET = "check-files"
+MAX_RECIPIENTS = 30
+# Graph's sendMail takes the whole message (attachments base64-encoded, +33%) in one request of
+# at most 4MB, so the files together may be at most ~2.8MB.
+MAX_ATTACHMENTS_BYTES = 2_800_000
+MAX_ATTACHMENTS = 10
+ALLOWED_EXTENSIONS = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx", ".csv", ".txt", ".rtf",
+    ".odt", ".ods", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".zip",
+}
+SUBJECT_MAX = 250
+DRAFT_MAX_AGE_DAYS = 30
+BOUNCE_CHECK_AFTER = timedelta(minutes=10)
+BOUNCE_CHECK_UNTIL = timedelta(minutes=60)
+BOUNCE_BATCH = 30
+NOTIFICATION_TYPE = "note_email_bounced"
+
+_EMAIL_RE = re.compile(r"^[^@\s<>\"',;]+@[^@\s<>\"',;]+\.[A-Za-z]{2,}$")
+
+
+def valid_email(value: str | None) -> bool:
+    return bool(value) and bool(_EMAIL_RE.match(value.strip()))
+
+
+def clean_recipients(items: list[dict] | None) -> list[dict]:
+    """[{email, name, label, kind}] — trimmed, deduped by email (case-insensitive). Raises
+    ValueError with a Hebrew message on an invalid address."""
+    out, seen = [], set()
+    for r in items or []:
+        email = (r.get("email") or "").strip()
+        if not valid_email(email):
+            raise ValueError(f"כתובת מייל לא תקינה: {email or '(ריקה)'}")
+        key = email.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "email": email,
+            "name": (r.get("name") or "").strip()[:120] or None,
+            "label": (r.get("label") or "").strip()[:120] or None,
+            "kind": r.get("kind") if r.get("kind") in ("contact", "user", "free") else "free",
+        })
+    return out
+
+
+def drop_cc_duplicates(to: list[dict], cc: list[dict]) -> list[dict]:
+    """A CC address that is also in "אל" is sent once (as a "To")."""
+    to_keys = {r["email"].lower() for r in to}
+    return [r for r in cc if r["email"].lower() not in to_keys]
+
+
+def extension_of(filename: str) -> str:
+    name = (filename or "").lower().strip()
+    return name[name.rfind("."):] if "." in name else ""
+
+
+def email_body_html(body_html: str) -> str:
+    """The sent email: the (sanitized) note body re-emitted with inline styles — the same
+    rewriter task messages and file requests use, so formatting survives email clients — in the
+    plain, unbranded shell: it is the advisor's own email, not a system message."""
+    from routers.tasks_router import _RichEmailRewriter, _email_shell
+    rewriter = _RichEmailRewriter()
+    rewriter.feed(body_html or "")
+    rewriter.close()
+    out = "".join(rewriter.out)
+    # An empty paragraph is a blank line in the editor; email clients collapse it.
+    out = re.sub(r"(<p\b[^>]*>)\s*</p>", r"\1<br /></p>", out)
+    return _email_shell(out, branded=False)
+
+
+def send_error_message(exc: Exception, mailbox: str | None) -> tuple[str, str]:
+    """(code, Hebrew message) for a failed Graph send — what the advisor should do about it."""
+    text = str(exc)
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    try:
+        text += " " + (resp.text if resp is not None else "")
+    except Exception:
+        pass
+    low = text.lower()
+    if "no active org-level microsoft" in low:
+        return "no_mailbox", "הארגון אינו מחובר ל-Microsoft, ולכן לא ניתן לשלוח מייל מהמערכת."
+    if "could not resolve mailbox" in low:
+        return "no_mailbox", "לא נמצאה כתובת מייל למשתמש שלך — יש לעדכן אותה בפרופיל."
+    if any(m in low for m in ("5.7.705", "5.7.708", "exceeded threshold", "sending ban", "senddenied")):
+        return "tenant_blocked", "Microsoft חוסמת כרגע שליחת מיילים מחשבון הארגון. המייל נשמר כטיוטה — יש לפנות למנהל המערכת."
+    if any(m in low for m in ("errorinvaliduser", "mailboxnotenabledforrestapi", "resourcenotfound", "mailboxnotfound")) or status == 404:
+        return "mailbox_not_found", f"תיבת הדואר {mailbox or ''} לא נמצאה בחשבון ה-Microsoft של הארגון. המייל נשמר כטיוטה."
+    if any(m in low for m in ("errormessagesizeexceeded", "requestbodytoolarge", "toolarge")) or status == 413:
+        return "too_large", "המייל גדול מדי לשליחה — יש להסיר קבצים מצורפים. המייל נשמר כטיוטה."
+    if any(m in low for m in ("accessdenied", "authorization_requestdenied", "erroraccessdenied")) or status == 403:
+        return "no_permission", "לחיבור ה-Microsoft של הארגון אין הרשאה לשלוח מייל מהתיבה שלך — יש לפנות למנהל הארגון. המייל נשמר כטיוטה."
+    return "send_failed", "שליחת המייל נכשלה. המייל נשמר כטיוטה — נסו שוב בעוד כמה דקות."
+
+
+def recipients_label(row: dict) -> str:
+    parts = []
+    for r in (row.get("to_recipients") or []) + (row.get("cc_recipients") or []):
+        name = r.get("name") or r.get("email")
+        parts.append(f"{name} ({r['label']})" if r.get("label") and r.get("name") else name)
+    return ", ".join(parts)
+
+
+def summary_for_meeting(db, org_id: str, meeting_id: str, school_id: str, user_id: str) -> dict:
+    """What the notes window needs: whether email is available (an org Microsoft connection),
+    and per note its sent emails (anyone sees them) and whether the caller has a draft.
+    Never raises — a failure only hides the email lines."""
+    from booking_logic import get_org_mailbox_capability
+    out = {"available": False, "by_note": {}}
+    try:
+        out["available"] = bool(get_org_mailbox_capability(org_id).get("connected"))
+        rows = (
+            db.table(TABLE)
+            .select("id, note_id, author_id, status, to_recipients, cc_recipients, subject, attachments, "
+                    "sent_at, sender_email, bounce_check_status, updated_at")
+            .eq("meeting_id", meeting_id).eq("school_id", school_id).eq("org_id", org_id)
+            .in_("status", ["draft", "sent"]).order("created_at").execute().data or []
+        )
+        for r in rows:
+            if not r.get("note_id"):
+                continue
+            entry = out["by_note"].setdefault(r["note_id"], {"sent": [], "draft": None})
+            if r["status"] == "draft":
+                if r["author_id"] == user_id:
+                    entry["draft"] = {"id": r["id"], "updated_at": r["updated_at"]}
+                continue
+            entry["sent"].append({
+                "id": r["id"], "sent_at": r["sent_at"], "subject": r["subject"],
+                "sender_email": r.get("sender_email"),
+                "to": r.get("to_recipients") or [], "cc": r.get("cc_recipients") or [],
+                "attachments": [a.get("filename") for a in (r.get("attachments") or [])],
+                "bounced": r.get("bounce_check_status") == "bounced",
+            })
+    except Exception as exc:
+        logger.warning("note email summary failed (non-fatal): %s", exc)
+    return out
+
+
+def _parse(ts: str) -> datetime:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+def run_bounce_checks(db, now: datetime | None = None) -> dict:
+    """Inside the 5-minute tasks-recompute-progress cron: for each sent email 10–60 minutes old,
+    looks in the sender's inbox for an "Undeliverable: <subject>" report
+    (graph_client.find_bounce_for_subject). Found → bounced + a bell notification to the author;
+    none by 60 minutes → ok; the check itself failing until then → unknown (nothing shown).
+    Microsoft names the subject, not the address — so when the same mailbox sent another email
+    with the same subject within the hour, a bounce can't be told apart: unknown."""
+    import graph_client
+    now = now or datetime.now(timezone.utc)
+    counts = {"checked": 0, "bounced": 0, "ok": 0, "unknown": 0}
+    due = (
+        db.table(TABLE)
+        .select("id, org_id, school_id, meeting_id, note_id, author_id, subject, sent_at, sender_email")
+        .eq("status", "sent").eq("bounce_check_status", "pending")
+        .lte("sent_at", (now - BOUNCE_CHECK_AFTER).isoformat())
+        .order("sent_at").limit(BOUNCE_BATCH).execute().data or []
+    )
+    for row in due:
+        sent_at = _parse(row["sent_at"])
+        final = now - sent_at >= BOUNCE_CHECK_UNTIL
+        result = None
+        try:
+            twins = (
+                db.table(TABLE).select("id")
+                .eq("author_id", row["author_id"]).eq("status", "sent").eq("subject", row["subject"])
+                .neq("id", row["id"])
+                .gte("sent_at", (sent_at - BOUNCE_CHECK_UNTIL).isoformat())
+                .lte("sent_at", (sent_at + BOUNCE_CHECK_UNTIL).isoformat())
+                .execute().data or []
+            )
+            if twins:
+                _set_bounce(db, row["id"], "unknown", now)
+                counts["unknown"] += 1
+                continue
+            result = graph_client.find_bounce_for_subject(
+                db, row["org_id"], row["author_id"], row["subject"] or "", sent_at.isoformat().replace("+00:00", "Z"))
+        except Exception as exc:
+            logger.warning("note email bounce check %s failed (non-fatal): %s", row["id"], exc)
+        counts["checked"] += 1
+        if result is True:
+            if _set_bounce(db, row["id"], "bounced", now):
+                counts["bounced"] += 1
+                _notify_bounce(db, row)
+        elif final:
+            status = "ok" if result is False else "unknown"
+            _set_bounce(db, row["id"], status, now)
+            counts[status] += 1
+    return counts
+
+
+def _set_bounce(db, row_id: str, status: str, now: datetime) -> bool:
+    """Claimed on bounce_check_status still 'pending', so two overlapping runs never notify twice."""
+    rows = (
+        db.table(TABLE).update({"bounce_check_status": status, "bounce_checked_at": now.isoformat()})
+        .eq("id", row_id).eq("bounce_check_status", "pending").execute().data or []
+    )
+    return bool(rows)
+
+
+def _notify_bounce(db, row: dict) -> None:
+    try:
+        school = (db.table("schools").select("name, authority, symbol").eq("id", row["school_id"]).execute().data or [{}])[0]
+        note_q = f"&note={row['note_id']}" if row.get("note_id") else ""
+        db.table("notifications").insert({
+            "recipient_id": row["author_id"],
+            "type": NOTIFICATION_TYPE,
+            "ref_id": row["meeting_id"],
+            "school_id": row["school_id"],
+            "data": {
+                "title": f'המייל "{row.get("subject") or ""}" לא נמסר לאחד הנמענים או יותר',
+                "school_name": school.get("name"),
+                "school_authority": school.get("authority"),
+                "school_symbol": school.get("symbol"),
+                "meeting_id": row["meeting_id"],
+                "note_id": row.get("note_id"),
+                "deeplink": f"/school/{row['school_id']}?tab=meetings&meeting={row['meeting_id']}{note_q}",
+            },
+        }).execute()
+    except Exception as exc:
+        logger.warning("note email bounce notification failed (non-fatal): %s", exc)
+
+
+def remove_attachment_files(db, attachments: list[dict] | None) -> None:
+    keys = [a["key"] for a in (attachments or []) if a.get("key")]
+    if not keys:
+        return
+    try:
+        db.storage.from_(BUCKET).remove(keys)
+    except Exception as exc:
+        logger.warning("note email attachment cleanup failed (non-fatal): %s", exc)
+
+
+def cleanup_stale_drafts(db, now: datetime | None = None) -> int:
+    """Daily (/maintenance/daily-cleanup): drafts untouched for DRAFT_MAX_AGE_DAYS go, with their files."""
+    cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=DRAFT_MAX_AGE_DAYS)).isoformat()
+    rows = (
+        db.table(TABLE).select("id, attachments").eq("status", "draft").lt("updated_at", cutoff)
+        .limit(500).execute().data or []
+    )
+    for r in rows:
+        remove_attachment_files(db, r.get("attachments"))
+    if rows:
+        db.table(TABLE).delete().in_("id", [r["id"] for r in rows]).eq("status", "draft").execute()
+    return len(rows)

@@ -5,6 +5,7 @@ import { History } from "lucide-react";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { AUTHOR_COLORS, formatUpdateDate } from "../SchoolNotesModal";
 import { getStatusDisplay, formatMeetingDate, MEETING_TYPE_OPTIONS, MEETING_SERVICE_TYPE_OPTIONS } from "./constants";
+import { offlineKindLabel } from "./offlineKinds";
 
 // "תיעוד פעילות" — read-only activity log of one meeting (GET /schools/{sid}/meetings/{mid}/activity).
 // Each row = one event (consecutive autosaves are merged server-side). Field-change rows show the
@@ -104,9 +105,11 @@ function actionLabel(ev, profiles, tasks) {
     case "note_added":        return "הוספת הערה";
     case "note_edited":       return "עריכת הערה";
     case "note_deleted":      return "מחיקת הערה";
+    case "note_emailed":      return "שליחת הערה במייל";
     case "offline_added":     return "הוספת עבודה אופליין";
     case "offline_edited":    return "עריכת עבודה אופליין";
     case "offline_deleted":   return "מחיקת עבודה אופליין";
+    case "offline_split":     return "עבודה עצמאית פוצלה לפי השיחות";
     case "summary_uploaded":  return "העלאת הקלטה לסיכום פגישה";
     case "request_resolved":
       return meta.decision === "replaces" ? "הוגדרה כמחליפה בקשת קביעה דרך לינק" : "הוגדרה כפגישה נוספת לבקשת קביעה דרך לינק";
@@ -124,7 +127,14 @@ function requestText(meta) {
 function offlineText(entry) {
   if (!entry) return "";
   const range = entry.start_time && entry.end_time ? `${entry.start_time.slice(0, 5)}–${entry.end_time.slice(0, 5)}` : "";
-  return [range, entry.notes].filter(Boolean).join(" · ");
+  const kind = entry.kind && entry.kind !== "offline" ? offlineKindLabel(entry.kind) : "";
+  return [kind, range, entry.notes].filter(Boolean).join(" · ");
+}
+
+// The counted parts of a split offline span: [["10:00","10:11"], ...].
+function partsText(parts) {
+  if (!parts || parts.length === 0) return "0 דק' (הכל חופף לשיחות)";
+  return parts.map(([s, e]) => `${s}–${e}`).join(", ");
 }
 
 function hoursOf(m) {
@@ -137,10 +147,21 @@ function describeOther(ev) {
   switch (ev.action) {
     case "note_added":
     case "note_deleted":      return meta.content || "";
+    case "note_emailed": {
+      const who = rs => (rs || []).map(r => r.name || r.email).join(", ");
+      return [
+        `נושא: ${meta.subject || ""}`,
+        `מאת: ${meta.sender_email || ""}`,
+        `אל: ${who(meta.to)}`,
+        meta.cc?.length ? `עותק: ${who(meta.cc)}` : "",
+        meta.attachments?.length ? `קבצים: ${meta.attachments.join(", ")}` : "",
+      ].filter(Boolean).join("\n");
+    }
     case "note_edited":       return meta.previous_content ? `${meta.content}\n(לפני: ${meta.previous_content})` : meta.content || "";
     case "offline_added":
     case "offline_deleted":   return offlineText(meta.entry);
     case "offline_edited":    return `${offlineText(meta.entry)}${meta.previous ? `\n(לפני: ${offlineText(meta.previous)})` : ""}`;
+    case "offline_split":     return `דיווח ${offlineText(meta.entry)}\nנספר: ${partsText(meta.parts)}\n(לפני: ${partsText(meta.before_parts)})`;
     case "summary_uploaded":  return meta.retry ? "ניסיון חוזר לעיבוד ההקלטה השמורה" : (meta.file_name || "");
     case "request_resolved":
       return `${requestText(meta)}

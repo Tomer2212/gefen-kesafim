@@ -8,7 +8,8 @@ import { buildSchoolMeetingsTable } from "../components/meetings/meetingsExport"
 import { MeetingSummaryModal } from "../components/meetings/MeetingSummaryModal";
 import { SchoolPickerModal, SchoolPickerPopover, schoolLabel } from "../components/meetings/SchoolPickerCell";
 import { StageScopeModal } from "../components/meetings/StageScopeModal";
-import { MEETING_STATUS_OPTIONS, formatMeetingDate, defaultMeetingServiceType, personalDefaultServiceType } from "../components/meetings/constants";
+import { MEETING_STATUS_OPTIONS, formatMeetingDate } from "../components/meetings/constants";
+import { createPersonalMeeting } from "../components/meetings/newMeeting";
 import { AcademicYearSelector } from "../components/AcademicYearSelector";
 import { DEFAULT_ACADEMIC_YEAR, getAcademicYearStartDate } from "../constants/academicYears";
 import MeetingNavigationGuardModal from "../components/meetings/MeetingNavigationGuardModal";
@@ -237,43 +238,8 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
   }
 
   async function createMeetingRow(school, stageScope) {
-    let schoolServiceType = null;
     try {
-      const yad = await axios.get(`/schools/${school.id}/year-admin-data`, { params: { academic_year: academicYear } });
-      schoolServiceType = yad.data?.service_type || null;
-    } catch {
-      // non-fatal — meeting creation proceeds without a pre-filled service type
-    }
-    // For a six-year school, "תיכון בלבד"/"חט"ב בלבד" pre-fill the relevant principal as
-    // the default participant; "שניהם יחד" leaves participants empty for manual selection.
-    const contacts = buildSchoolContacts(school);
-    let participants = [];
-    if (stageScope === "tichon") {
-      const c = contacts.find(x => x.key === "principal");
-      if (c) participants = [c];
-    } else if (stageScope === "chativa") {
-      const c = contacts.find(x => x.key === "principal_chativa") || contacts.find(x => x.key === "principal");
-      if (c) participants = [c];
-    }
-    // An advisor's default "סוג" reflects only what *they* personally are the designated
-    // advisor for at this school (never the school's full, possibly combined, configured
-    // type) — same rule as SchoolPage.jsx's createMeetingRow.
-    const meetingServiceType = role === "advisor"
-      ? personalDefaultServiceType(schoolServiceType, userId, {
-          gefenAdvisors: school.advisors_gefen || [], currentAdvisors: school.advisors_current || [], districtAdvisors: school.advisors_district || [],
-        })
-      : defaultMeetingServiceType(schoolServiceType);
-    const payload = {
-      status: "scheduled", meeting_type: "remote",
-      meeting_service_type: meetingServiceType,
-      advisor_ids: userId ? [userId] : [], participants,
-      primary_contact_key: participants.length === 1 ? participants[0].key : null,
-      academic_year: academicYear,
-      ...(stageScope === "tichon" || stageScope === "chativa" || stageScope === "both" ? { stage_scope: stageScope } : {}),
-    };
-    try {
-      const res = await axios.post(`/schools/${school.id}/meetings`, payload, { headers: { "X-Client-Surface": "personal" } });
-      const newMeeting = { ...res.data, advisor_profiles: [], school_name: school.name, school_symbol: school.symbol, school_city: school.city, school_district: school.district, school_client_type: school.client_type || "school" };
+      const newMeeting = await createPersonalMeeting(school, stageScope, { role, userId, academicYear });
       setMeetings(prev => [newMeeting, ...prev]);
       sessionCreatedMeetingIdsRef.current.add(newMeeting.id);
     } catch { /* silent */ }

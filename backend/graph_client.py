@@ -890,8 +890,8 @@ def _check_meeting_conflict(
     return False
 
 
-def send_mail_as_advisor(db, org_id: str, advisor_id: str, subject: str, html_body: str, to_email: str,
-                          attachments: list[dict] | None = None) -> None:
+def send_mail_as_advisor(db, org_id: str, advisor_id: str, subject: str, html_body: str, to_email: str | list[str],
+                          attachments: list[dict] | None = None, cc_emails: list[str] | None = None) -> None:
     """Sends an email as the resolved advisor's real mailbox via Graph application-permission
     Mail.Send (POST /users/{email}/sendMail — same authorization model app-only Calendars.ReadWrite
     already uses for /users/{email}/events, just a different Graph permission).
@@ -902,6 +902,7 @@ def send_mail_as_advisor(db, org_id: str, advisor_id: str, subject: str, html_bo
     silently losing it.
 
     attachments: [{"filename": str, "content_b64": str}] — mapped to Graph's fileAttachment shape.
+    to_email may be one address or a list; cc_emails = the "עותק" recipients (meeting-note emails).
     """
     token = _get_app_only_token(db, org_id)
     email = _resolve_advisor_email(db, org_id, advisor_id)
@@ -911,8 +912,10 @@ def send_mail_as_advisor(db, org_id: str, advisor_id: str, subject: str, html_bo
     message = {
         "subject": subject,
         "body": {"contentType": "HTML", "content": html_body},
-        "toRecipients": [{"emailAddress": {"address": to_email}}],
+        "toRecipients": [{"emailAddress": {"address": a}} for a in ([to_email] if isinstance(to_email, str) else to_email)],
     }
+    if cc_emails:
+        message["ccRecipients"] = [{"emailAddress": {"address": a}} for a in cc_emails]
     if attachments:
         message["attachments"] = [
             {
@@ -926,7 +929,7 @@ def send_mail_as_advisor(db, org_id: str, advisor_id: str, subject: str, html_bo
     payload = {"message": message, "saveToSentItems": True}
     resp = _request_with_retry(
         "POST", f"{GRAPH_BASE}/users/{email}/sendMail",
-        headers=_headers(token), json=payload, timeout=15,
+        headers=_headers(token), json=payload, timeout=30 if attachments else 15,
     )
     resp.raise_for_status()
 
@@ -1119,3 +1122,153 @@ def _delete_event_for_advisor(token: str, email: str, event_id: str) -> None:
             resp.raise_for_status()
     except Exception as exc:
         logger.warning("calendar event delete failed (event %s): %s", event_id, exc)
+
+
+# ---------------------------------------------------------------------------
+# A user's own calendar (אזור אישי → ראשי → "יומן")
+# ---------------------------------------------------------------------------
+# Events that aren't meetings: listed with what the personal calendar needs to decide whether an
+# event may be edited from the app, and written as plain events (no attendees, no subscription,
+# never in calendar_event_index — the meeting reconciliation ignores them by design).
+
+_PERSONAL_EVENT_SELECT = "id,subject,start,end,showAs,sensitivity,type,attendees,isOrganizer,isAllDay,isCancelled"
+
+
+def _personal_event_view(e: dict) -> dict:
+    return {
+        "id": e.get("id"),
+        "start": e["start"]["dateTime"],
+        "end": e["end"]["dateTime"],
+        "subject": e.get("subject") or "(ללא כותרת)",
+        "private": e.get("sensitivity") in ("private", "confidential"),
+        # singleInstance = a one-time event; occurrence / exception / seriesMaster = a recurring one.
+        "recurring": (e.get("type") or "singleInstance") != "singleInstance",
+        "attendees": len(e.get("attendees") or []),
+        "is_organizer": e.get("isOrganizer", True),
+        "all_day": bool(e.get("isAllDay")),
+    }
+
+
+def calendar_connected(db, org_id: str) -> bool:
+    try:
+        conn = get_org_connection(db, org_id)
+    except Exception as exc:
+        logger.warning("calendar_connected lookup failed for org %s: %s", org_id, exc)
+        return False
+    return bool(conn and conn.get("status") == "connected" and conn.get("tenant_id"))
+
+
+def list_user_events(db, org_id: str, user_id: str, start_iso: str, end_iso: str) -> list[dict] | None:
+    """The user's own events in the window (Israel local times), busy ones only — like
+    get_freebusy, but with the fields the personal calendar needs. None = the check failed."""
+    try:
+        token = _get_app_only_token(db, org_id)
+    except Exception as exc:
+        logger.info("list_user_events skipped for org %s: %s", org_id, exc)
+        return None
+    email = _resolve_advisor_email(db, org_id, user_id)
+    if not email:
+        return []
+    try:
+        events = []
+        url = f"{GRAPH_BASE}/users/{email}/calendarView"
+        params = {"startDateTime": start_iso, "endDateTime": end_iso, "$select": _PERSONAL_EVENT_SELECT,
+                  "$orderby": "start/dateTime", "$top": 200}
+        for _ in range(20):
+            resp = httpx.get(url, headers={**_headers(token), "Prefer": 'outlook.timezone="Israel Standard Time"'},
+                             params=params, timeout=15)
+            resp.raise_for_status()
+            payload = resp.json()
+            events.extend(payload.get("value", []))
+            next_link = payload.get("@odata.nextLink")
+            if not next_link:
+                break
+            url, params = next_link, None
+        return [
+            _personal_event_view(e) for e in events
+            if not e.get("isCancelled") and e.get("showAs", "busy") not in ("free", "workingElsewhere")
+        ]
+    except Exception as exc:
+        logger.warning("list_user_events failed for user %s: %s", user_id, exc)
+        return None
+
+
+def get_user_event(db, org_id: str, user_id: str, event_id: str) -> dict | str | None:
+    """One event of the user's OWN mailbox (a 404 = not there, so another person's event id never
+    resolves). dict | None (gone) | EVENT_CHECK_SKIPPED."""
+    try:
+        token = _get_app_only_token(db, org_id)
+    except Exception as exc:
+        logger.info("get_user_event skipped for org %s: %s", org_id, exc)
+        return EVENT_CHECK_SKIPPED
+    email = _resolve_advisor_email(db, org_id, user_id)
+    if not email:
+        return None
+    try:
+        resp = httpx.get(
+            f"{GRAPH_BASE}/users/{email}/events/{event_id}",
+            headers={**_headers(token), "Prefer": 'outlook.timezone="Israel Standard Time"'},
+            params={"$select": _PERSONAL_EVENT_SELECT}, timeout=15,
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("get_user_event request failed for user %s: %s", user_id, exc)
+        return EVENT_CHECK_SKIPPED
+    if resp.status_code in (400, 404):
+        return None
+    if resp.status_code >= 300:
+        logger.warning("get_user_event got %s for user %s", resp.status_code, user_id)
+        return EVENT_CHECK_SKIPPED
+    e = resp.json()
+    if e.get("isCancelled"):
+        return None
+    return _personal_event_view(e)
+
+
+def _plain_event_payload(event_date: str, start_time: str, end_time: str, subject: str, body: str | None) -> dict:
+    return {
+        "subject": subject,
+        "body": {"contentType": "text", "content": body or ""},
+        "start": {"dateTime": f"{event_date}T{start_time}:00", "timeZone": "Israel Standard Time"},
+        "end": {"dateTime": f"{event_date}T{end_time}:00", "timeZone": "Israel Standard Time"},
+        "showAs": "busy",
+    }
+
+
+def create_user_event(db, org_id: str, user_id: str, event_date: str, start_time: str, end_time: str,
+                      subject: str, body: str | None = None) -> dict:
+    """Creates a plain event in the user's own calendar. Returns {external_event_id, mailbox};
+    raises on failure (the caller tells the user — nothing is saved as if it were in Outlook)."""
+    token = _get_app_only_token(db, org_id)
+    email = _resolve_advisor_email(db, org_id, user_id)
+    if not email:
+        raise RuntimeError("no calendar address for user")
+    resp = _request_with_retry("POST", f"{GRAPH_BASE}/users/{email}/events", headers=_headers(token),
+                               json=_plain_event_payload(event_date, start_time, end_time, subject, body), timeout=15)
+    resp.raise_for_status()
+    return {"external_event_id": resp.json()["id"], "mailbox": email}
+
+
+def update_user_event(db, org_id: str, user_id: str, event_id: str, event_date: str, start_time: str,
+                      end_time: str, subject: str) -> None:
+    """Changes title + time of one event in the user's own calendar (body untouched). Raises on failure."""
+    token = _get_app_only_token(db, org_id)
+    email = _resolve_advisor_email(db, org_id, user_id)
+    if not email:
+        raise RuntimeError("no calendar address for user")
+    payload = _plain_event_payload(event_date, start_time, end_time, subject, None)
+    payload.pop("body")
+    payload.pop("showAs")
+    resp = _request_with_retry("PATCH", f"{GRAPH_BASE}/users/{email}/events/{event_id}", headers=_headers(token),
+                               json=payload, timeout=15)
+    resp.raise_for_status()
+
+
+def delete_user_event(db, org_id: str, user_id: str, event_id: str) -> None:
+    """Deletes one event from the user's own calendar (a 404 counts as done). Raises on failure."""
+    token = _get_app_only_token(db, org_id)
+    email = _resolve_advisor_email(db, org_id, user_id)
+    if not email:
+        raise RuntimeError("no calendar address for user")
+    resp = _request_with_retry("DELETE", f"{GRAPH_BASE}/users/{email}/events/{event_id}", headers=_headers(token), timeout=15)
+    if resp.status_code not in (200, 202, 204, 404):
+        resp.raise_for_status()

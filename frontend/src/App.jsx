@@ -5,7 +5,9 @@ import MeetingRemindersOverlay from "./components/MeetingRemindersOverlay";
 import { CompareChecksProvider } from "./context/CompareChecksContext";
 import CompareResultsWindow from "./components/CompareResultsWindow";
 import { MeetingNotesProvider } from "./context/MeetingNotesContext";
+import { NoteEmailProvider } from "./context/NoteEmailContext";
 import MeetingNotesWindow from "./components/meetings/MeetingNotesWindow";
+import NoteEmailComposerHost from "./components/meetings/NoteEmailComposer";
 import { GefenOrganizedResultsProvider } from "./context/GefenOrganizedResultsContext";
 import GefenOrganizedResultsWindow from "./components/GefenOrganizedResultsWindow";
 import { CalendarSyncProvider } from "./context/CalendarSyncContext";
@@ -87,6 +89,7 @@ function AppLayout() {
       <MeetingRemindersOverlay />
       <CompareResultsWindow />
       <MeetingNotesWindow />
+      <NoteEmailComposerHost />
       <GefenOrganizedResultsWindow />
       <CalendarSyncWindow />
       <TaskPanel />
@@ -183,6 +186,7 @@ export default function App() {
       <MeetingRemindersProvider>
         <CompareChecksProvider>
           <MeetingNotesProvider>
+          <NoteEmailProvider>
             <GefenOrganizedResultsProvider>
               <CalendarSyncProvider>
                 <TasksProvider>
@@ -194,6 +198,7 @@ export default function App() {
                 </TasksProvider>
               </CalendarSyncProvider>
             </GefenOrganizedResultsProvider>
+          </NoteEmailProvider>
           </MeetingNotesProvider>
         </CompareChecksProvider>
       </MeetingRemindersProvider>

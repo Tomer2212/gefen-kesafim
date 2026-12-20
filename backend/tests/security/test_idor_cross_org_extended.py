@@ -1105,6 +1105,29 @@ def test_link_call_school_same_org_round_trip(org_b_client):
         pass
 
 
+def test_unlink_call_school_cross_org_rejected(org_a_client, org_b_client):
+    """Org B's own link; org_a_client (an owner/manager of Org A) tries to undo it. The link
+    lookup is scoped to the caller's org, so it is simply not found — and stays in place."""
+    org_b_client.post("/calls/calls/idor-test-unlink-call/link-school", json={"school_id": ORG_B_SCHOOL_ID})
+    try:
+        resp = org_a_client.post(
+            "/calls/calls/idor-test-unlink-call/unlink-school", json={"school_id": ORG_B_SCHOOL_ID}
+        )
+        assert resp.status_code in (403, 404), resp.text
+    finally:
+        org_b_client.post("/calls/calls/idor-test-unlink-call/unlink-school", json={"school_id": ORG_B_SCHOOL_ID})
+
+
+def test_unlink_call_school_same_org_round_trip(org_b_client):
+    resp = org_b_client.post("/calls/calls/idor-test-unlink-call/link-school", json={"school_id": ORG_B_SCHOOL_ID})
+    assert resp.status_code == 200, resp.text
+    resp = org_b_client.post("/calls/calls/idor-test-unlink-call/unlink-school", json={"school_id": ORG_B_SCHOOL_ID})
+    assert resp.status_code == 200, resp.text
+    # Undone: a second undo finds nothing.
+    resp = org_b_client.post("/calls/calls/idor-test-unlink-call/unlink-school", json={"school_id": ORG_B_SCHOOL_ID})
+    assert resp.status_code == 404, resp.text
+
+
 # ===========================================================================
 # 14. meetings — calendar-sync-status (meeting_calendar_sync_queue)
 # ===========================================================================
@@ -2688,3 +2711,180 @@ def test_round_advisor_choice_preview_ignores_another_orgs_round_answers(org_a_c
     })
     assert resp.status_code == 200, resp.text
     assert all(s["school_id"] == ORG_A_SCHOOL_ID for s in resp.json()["schools"])
+
+
+# ===========================================================================
+# אזור אישי → "ראשי": personal notes + personal calendar items (/personal/*) and the managers'
+# view of "עבודה כללית" (/performance/office-work). A note / item belongs to ONE user: another
+# user of the same org and any user of another org get 404. All targets are Org B rows this test
+# creates and deletes itself.
+# ===========================================================================
+
+def test_personal_note_only_its_owner(org_b_client, org_b_manager_client, org_a_client):
+    created = org_b_client.post("/personal/notes", json={"content": "בדיקת אבטחה — פתק"})
+    assert created.status_code == 200, created.text
+    note_id = created.json()["note"]["id"]
+    try:
+        for other in (org_b_manager_client, org_a_client):
+            assert other.patch(f"/personal/notes/{note_id}", json={"done": True}).status_code == 404
+            assert other.delete(f"/personal/notes/{note_id}").status_code == 404
+            assert other.put("/personal/notes/order", json={"ids": [note_id]}).status_code == 404
+            assert note_id not in [n["id"] for n in other.get("/personal/notes").json()["notes"]]
+        own = org_b_client.patch(f"/personal/notes/{note_id}", json={"done": True})
+        assert own.status_code == 200, own.text
+        assert own.json()["note"]["done_at"]
+    finally:
+        org_b_client.delete(f"/personal/notes/{note_id}")
+
+
+def test_personal_office_work_only_its_owner(org_b_client, org_b_manager_client, org_a_client):
+    body = {"kind": "office_work", "event_date": "2026-12-01", "start_time": "10:00", "end_time": "11:00",
+            "title": "עבודה משרדית", "details": "בדיקת אבטחה — הכנת דוחות"}
+    created = org_b_client.post("/personal/events", json=body)
+    assert created.status_code == 200, created.text
+    event_id = created.json()["event"]["local_id"]
+    try:
+        for other in (org_b_manager_client, org_a_client):
+            assert other.patch(f"/personal/events/{event_id}", json={**body, "title": "x"}).status_code == 404
+            assert other.delete(f"/personal/events/{event_id}").status_code == 404
+        # Managers see it in ביצועים — only within the advisor's own org.
+        seen = org_b_manager_client.get("/performance/office-work", params={
+            "advisor_id": ORG_B_OWNER_ID, "date_from": "2026-12-01", "date_to": "2026-12-01"})
+        assert seen.status_code == 200 and event_id in [e["id"] for e in seen.json()["entries"]]
+        foreign = org_a_client.get("/performance/office-work", params={
+            "advisor_id": ORG_B_OWNER_ID, "date_from": "2026-12-01", "date_to": "2026-12-01"})
+        assert foreign.status_code == 200 and foreign.json()["entries"] == []
+        own = org_b_client.patch(f"/personal/events/{event_id}", json={**body, "title": "עבודה משרדית 2"})
+        assert own.status_code == 200, own.text
+    finally:
+        org_b_client.delete(f"/personal/events/{event_id}")
+
+
+def test_personal_notes_limit_and_order(org_b_client):
+    existing = org_b_client.get("/personal/notes").json()
+    room = existing["limit"] - len(existing["notes"])
+    created = []
+    try:
+        for i in range(room):
+            r = org_b_client.post("/personal/notes", json={"content": f"בדיקת מגבלה {i}"})
+            assert r.status_code == 200, r.text
+            created.append(r.json()["note"]["id"])
+        over = org_b_client.post("/personal/notes", json={"content": "אחד יותר מדי"})
+        assert over.status_code == 409 and over.json()["detail"]["code"] == "notes_limit"
+        if len(created) >= 2:
+            # The newest note is on top; reorder puts the first-created one there instead.
+            ids = [n["id"] for n in org_b_client.get("/personal/notes").json()["notes"] if not n["done_at"]]
+            assert ids[0] == created[-1]
+            reordered = [created[0]] + [i for i in ids if i != created[0]]
+            r = org_b_client.put("/personal/notes/order", json={"ids": reordered})
+            assert r.status_code == 200 and [n["id"] for n in r.json()["notes"]][:len(reordered)] == reordered
+    finally:
+        for note_id in created:
+            org_b_client.delete(f"/personal/notes/{note_id}")
+
+
+def test_freebusy_advisor_sees_only_busy_for_another_persons_calendar(make_client, org_b_client):
+    """An advisor sees another person's Outlook only as "תפוס" (no titles); a manager/owner and
+    the advisor themselves see the events as they are."""
+    from conftest import _user
+    advisor = make_client(_user(ORG_B_MANAGER_ID, ORG_B_ID, "advisor"))
+    params = {"start": "2026-12-01T00:00:00", "end": "2026-12-31T00:00:00", "raw": True}
+    other = advisor.get("/calendar/freebusy", params={**params, "advisor_id": ORG_B_OWNER_ID})
+    assert other.status_code == 200, other.text
+    assert all(b["subject"] == "תפוס" for b in other.json()["busy"])
+    owner_view = org_b_client.get("/calendar/freebusy", params={**params, "advisor_id": ORG_B_OWNER_ID})
+    assert owner_view.status_code == 200
+    if owner_view.json()["busy"]:
+        assert any(b["subject"] != "תפוס" for b in owner_view.json()["busy"])
+
+
+# ---- "עדכון סטטוס פגישה" — the end-of-meeting popup (meeting_end_prompts.py) ----------------
+
+def test_end_prompt_cross_org_meeting_rejected(org_b_client, admin_db):
+    resp = org_b_client.post(f"/schools/meetings/{ORG_A_MEETING_ID}/end-prompt", json={"action": "shown"})
+    assert resp.status_code in (403, 404), resp.text
+    resp = org_b_client.post(f"/schools/{ORG_A_MEETING_SCHOOL_ID}/meetings/{ORG_A_MEETING_ID}/end-report",
+                             json={"kind": "calls_only"})
+    assert resp.status_code in (403, 404), resp.text
+    rows = admin_db.table("meeting_end_prompts").select("id").eq("meeting_id", ORG_A_MEETING_ID).execute().data
+    assert rows == []
+
+
+def test_end_prompt_same_org_works(org_b_client, admin_db):
+    meeting = admin_db.table("meetings").insert({
+        "school_id": ORG_B_SCHOOL_ID, "status": "completed", "meeting_date": "2026-12-01",
+        "start_time": "09:00", "end_time": "10:00", "participants": [], "advisor_ids": [ORG_B_OWNER_ID],
+    }).execute().data[0]
+    try:
+        assert org_b_client.get("/schools/meetings/end-prompts/due").status_code == 200
+        r = org_b_client.post(f"/schools/meetings/{meeting['id']}/end-prompt", json={"action": "later"})
+        assert r.status_code == 200, r.text
+        r = org_b_client.post(f"/schools/{ORG_B_SCHOOL_ID}/meetings/{meeting['id']}/end-report",
+                              json={"kind": "other_time", "start_time": "09:00", "end_time": "09:40"})
+        assert r.status_code == 200, r.text
+        saved = admin_db.table("meetings").select("start_time, offline_work_blocks").eq("id", meeting["id"]).execute().data[0]
+        # The planned hours stay; the time is the caller's offline work.
+        assert saved["start_time"][:5] == "09:00"
+        assert [(b["start_time"], b["end_time"], b["user_ids"]) for b in saved["offline_work_blocks"]] == [("09:00", "09:40", [ORG_B_OWNER_ID])]
+        state = admin_db.table("meeting_end_prompts").select("answer, answered_at").eq("meeting_id", meeting["id"]).execute().data
+        assert state and state[0]["answer"] == "other_time" and state[0]["answered_at"]
+    finally:
+        admin_db.table("meetings").delete().eq("id", meeting["id"]).execute()
+
+
+def test_end_prompt_calls_count_cross_org_rejected(org_b_client):
+    resp = org_b_client.get(f"/schools/meetings/{ORG_A_MEETING_ID}/end-prompt/calls")
+    assert resp.status_code in (403, 404), resp.text
+
+
+def test_end_prompt_calls_only_without_calls_waits(org_b_client, admin_db):
+    """"רק שיחות" before any call was linked: the meeting stays "נקבעה" (waits for the calls)."""
+    meeting = admin_db.table("meetings").insert({
+        "school_id": ORG_B_SCHOOL_ID, "status": "scheduled", "meeting_date": "2026-12-01",
+        "start_time": "09:00", "end_time": "10:00", "participants": [], "advisor_ids": [ORG_B_OWNER_ID],
+    }).execute().data[0]
+    try:
+        r = org_b_client.get(f"/schools/meetings/{meeting['id']}/end-prompt/calls")
+        assert r.status_code == 200 and r.json() == {"my_calls_count": 0, "my_calls_seconds": 0}
+        r = org_b_client.post(f"/schools/{ORG_B_SCHOOL_ID}/meetings/{meeting['id']}/end-report", json={"kind": "calls_only"})
+        assert r.status_code == 200 and r.json().get("waiting_for_calls") is True, r.text
+        assert admin_db.table("meetings").select("status").eq("id", meeting["id"]).execute().data[0]["status"] == "scheduled"
+        state = admin_db.table("meeting_end_prompts").select("answer").eq("meeting_id", meeting["id"]).execute().data
+        assert state[0]["answer"] == "calls_pending"
+    finally:
+        admin_db.table("meetings").delete().eq("id", meeting["id"]).execute()
+
+
+def test_personal_note_reminder_flow(org_b_client, admin_db):
+    """⏰ on a note: a future time only; sent once as a bell notification by the cron run;
+    marking the note done cancels a pending one."""
+    from datetime import datetime, timedelta, timezone
+    import personal_note_reminders
+    existing = org_b_client.get("/personal/notes").json()
+    if len(existing["notes"]) >= existing["limit"]:
+        pytest.skip("sandbox notes list is full")
+    note_id = org_b_client.post("/personal/notes", json={"content": "בדיקת תזכורת לפתק"}).json()["note"]["id"]
+    try:
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        assert org_b_client.patch(f"/personal/notes/{note_id}", json={"remind_at": past}).status_code == 422
+        future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        r = org_b_client.patch(f"/personal/notes/{note_id}", json={"remind_at": future})
+        assert r.status_code == 200 and r.json()["note"]["remind_at"], r.text
+        # Its time came: the cron run sends it once.
+        admin_db.table("personal_notes").update({"remind_at": past}).eq("id", note_id).execute()
+        assert personal_note_reminders.run(admin_db)["sent"] >= 1
+        sent = admin_db.table("notifications").select("id, recipient_id, data").eq("type", "personal_note_reminder") \
+            .eq("recipient_id", ORG_B_OWNER_ID).execute().data
+        mine = [n for n in sent if (n.get("data") or {}).get("note_id") == note_id]
+        assert len(mine) == 1
+        personal_note_reminders.run(admin_db)
+        again = admin_db.table("notifications").select("id, data").eq("type", "personal_note_reminder") \
+            .eq("recipient_id", ORG_B_OWNER_ID).execute().data
+        assert len([n for n in again if (n.get("data") or {}).get("note_id") == note_id]) == 1
+        admin_db.table("notifications").delete().in_("id", [n["id"] for n in mine]).execute()
+        # A new reminder, then the note is marked done → cancelled.
+        org_b_client.patch(f"/personal/notes/{note_id}", json={"remind_at": future})
+        r = org_b_client.patch(f"/personal/notes/{note_id}", json={"done": True})
+        assert r.json()["note"]["remind_at"] is None
+    finally:
+        org_b_client.delete(f"/personal/notes/{note_id}")

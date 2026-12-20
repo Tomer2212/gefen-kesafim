@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from "react";
 // Each panel can be shown alone ("focus", not saved) or hidden; sizes + hidden panels are kept per
 // browser (localStorage). Hidden panels stay mounted (display: none) — their children may report
 // data to the page (e.g. RoundFieldDays' onData) and keep their own state.
+// `swappable`: a panel is dragged by its title onto another one and the two trade places; the
+// order is kept in the same layout (`order`, panel keys) and "איפוס תצוגה" restores it.
 
 const DEFAULT_LAYOUT = { col: 50, row: 50, hidden: [] };
 const MIN_PCT = 20;
@@ -17,6 +19,7 @@ function readLayout(key) {
         col: clamp(Number(v.col) || 50),
         row: clamp(Number(v.row) || 50),
         hidden: Array.isArray(v.hidden) ? v.hidden.filter(k => typeof k === "string") : [],
+        ...(Array.isArray(v.order) && v.order.every(k => typeof k === "string") ? { order: v.order } : {}),
       };
     }
   } catch { /* private window / blocked storage */ }
@@ -109,23 +112,55 @@ function Separator({ orientation, value, label, onDrag, onChange, containerRef }
   );
 }
 
-function Panel({ panel, wide, visible, style, focused, canHide, onFocus, onHide }) {
+// "Show only this panel" / "back to the full view" — also used by the school card's sections.
+export function FocusToggleButton({ focused, title, onClick, ...rest }) {
+  const text = focused ? "חזרה לתצוגה המלאה" : `הצג רק את ${title}`;
   return (
-    <section id={`quadrant-${panel.key}`} aria-labelledby={`quadrant-${panel.key}-title`} style={visible ? style : { display: "none" }}
-      className={`flex flex-col min-h-0 min-w-0 bg-slate-50/70 border border-black rounded-2xl overflow-hidden ${wide ? "" : "mb-[18px]"}`}>
+    <button type="button" onClick={onClick} title={text} aria-label={text} {...rest}
+      className="w-7 h-7 rounded-lg text-slate-500 hover:bg-white hover:text-slate-800 flex items-center justify-center shrink-0">
+      <svg aria-hidden="true" viewBox="0 0 20 20" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.8">
+        {focused
+          ? <path d="M8 3v5H3M12 3v5h5M8 17v-5H3M12 17v-5h5" />
+          : <path d="M3 8V3h5M17 8V3h-5M3 12v5h5M17 12v5h-5" />}
+      </svg>
+    </button>
+  );
+}
+
+function Panel({ panel, wide, visible, style, focused, canHide, onFocus, onHide, swap }) {
+  const sectionRef = useRef(null);
+  // swap = {dragging, over, onStart, onEnd, onOver, onLeave, onDrop} when panels can trade places.
+  const dropProps = swap ? {
+    onDragOver: e => { if (swap.dragging && swap.dragging !== panel.key) { e.preventDefault(); swap.onOver(panel.key); } },
+    onDragLeave: e => { if (!e.currentTarget.contains(e.relatedTarget)) swap.onLeave(panel.key); },
+    onDrop: e => { e.preventDefault(); swap.onDrop(panel.key); },
+  } : {};
+  const dropTarget = swap && swap.over === panel.key && swap.dragging && swap.dragging !== panel.key;
+  return (
+    <section ref={sectionRef} id={`quadrant-${panel.key}`} aria-labelledby={`quadrant-${panel.key}-title`} style={visible ? style : { display: "none" }}
+      {...dropProps}
+      className={`flex flex-col min-h-0 min-w-0 bg-slate-50/70 border rounded-2xl overflow-hidden transition-[opacity,box-shadow] ${wide ? "" : "mb-[18px]"} ${
+        dropTarget ? "border-blue-500 ring-4 ring-blue-300/60" : "border-black"} ${swap?.dragging === panel.key ? "opacity-40" : ""}`}>
       <div className="shrink-0 px-4 pt-3 pb-2 flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
-          <h3 id={`quadrant-${panel.key}-title`} className="font-bold text-slate-800 text-[1.5em] leading-tight">{panel.title}</h3>
+          <h3 id={`quadrant-${panel.key}-title`}
+            {...(swap ? {
+              draggable: true,
+              title: "גררו את הכותרת אל אזור אחר כדי להחליף ביניהם מקום",
+              onDragStart: e => {
+                e.dataTransfer.effectAllowed = "move";
+                // A private type, not text/plain — a text field the title is released over (in its own
+                // panel too) would otherwise paste the panel's key into itself.
+                e.dataTransfer.setData("application/x-quadrant-panel", panel.key);
+                // The whole panel follows the pointer, not just its title.
+                if (sectionRef.current) e.dataTransfer.setDragImage(sectionRef.current, 40, 20);
+                swap.onStart(panel.key);
+              },
+              onDragEnd: swap.onEnd,
+            } : {})}
+            className={`font-bold text-slate-800 text-[1.5em] leading-tight ${swap ? "cursor-grab active:cursor-grabbing select-none" : ""}`}>{panel.title}</h3>
           <span className="flex items-center gap-1">
-            <button type="button" onClick={onFocus} title={focused ? "חזרה לתצוגה המלאה" : `הצג רק את ${panel.title}`}
-              aria-label={focused ? "חזרה לתצוגה המלאה" : `הצג רק את ${panel.title}`}
-              className="w-7 h-7 rounded-lg text-slate-500 hover:bg-white hover:text-slate-800 flex items-center justify-center">
-              <svg aria-hidden="true" viewBox="0 0 20 20" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.8">
-                {focused
-                  ? <path d="M8 3v5H3M12 3v5h5M8 17v-5H3M12 17v-5h5" />
-                  : <path d="M3 8V3h5M17 8V3h-5M3 12v5h5M17 12v5h-5" />}
-              </svg>
-            </button>
+            <FocusToggleButton focused={focused} title={panel.title} onClick={onFocus} />
             {!focused && canHide && (
               <button type="button" onClick={onHide} title={`הסתר את ${panel.title}`} aria-label={`הסתר את ${panel.title}`}
                 className="w-7 h-7 rounded-lg text-slate-500 hover:bg-white hover:text-slate-800 flex items-center justify-center">
@@ -141,20 +176,42 @@ function Panel({ panel, wide, visible, style, focused, canHide, onFocus, onHide 
   );
 }
 
-export default function RoundQuadrants({ panels, control }) {
+export default function RoundQuadrants({ panels: given, control, swappable = false }) {
   const { layout: saved, setLayout, focus, setFocus } = control;
   const [drag, setDrag] = useState(null); // {col} | {row} while a separator is dragged
+  const [swapDrag, setSwapDrag] = useState(null); // {key, over} while a panel's title is dragged
   const layout = drag ? { ...saved, ...drag } : saved;
   const wide = useIsWide();
   const containerRef = useRef(null);
   const visible = key => (focus ? key === focus : !layout.hidden.includes(key));
+  // The saved order applies only while it names exactly these panels (never a stale/foreign list).
+  const keys = given.map(p => p.key);
+  const order = swappable && layout.order?.length === keys.length && keys.every(k => layout.order.includes(k)) ? layout.order : keys;
+  const panels = order.map(k => given.find(p => p.key === k));
   const [p0, p1, p2, p3] = panels;
+  function swapWith(target) {
+    const from = swapDrag?.key;
+    setSwapDrag(null);
+    if (!from || from === target) return;
+    const next = [...order];
+    const i = next.indexOf(from), j = next.indexOf(target);
+    [next[i], next[j]] = [next[j], next[i]];
+    setLayout(l => ({ ...l, order: next }));
+  }
+  const swap = swappable && !focus ? {
+    dragging: swapDrag?.key, over: swapDrag?.over,
+    onStart: key => setSwapDrag({ key, over: null }),
+    onEnd: () => setSwapDrag(null),
+    onOver: key => setSwapDrag(d => (d && d.over !== key ? { ...d, over: key } : d)),
+    onLeave: key => setSwapDrag(d => (d && d.over === key ? { ...d, over: null } : d)),
+    onDrop: swapWith,
+  } : null;
   const colAVis = visible(p0.key) || visible(p2.key);
   const colBVis = visible(p1.key) || visible(p3.key);
   const hiddenPanels = panels.filter(p => layout.hidden.includes(p.key));
   // The last visible panel can't be hidden — that would leave an empty area.
   const canHide = panels.filter(p => !layout.hidden.includes(p.key)).length > 1;
-  const isDefault = layout.col === 50 && layout.row === 50 && !layout.hidden.length;
+  const isDefault = layout.col === 50 && layout.row === 50 && !layout.hidden.length && order.every((k, i) => k === keys[i]);
 
   function panelStyle(top, bottom, isTop) {
     if (!wide) return {};
@@ -169,7 +226,7 @@ export default function RoundQuadrants({ panels, control }) {
     return { width: `${layout.col}%`, flex: "none" };
   }
   const renderPanel = (p, style) => (
-    <Panel key={p.key} panel={p} wide={wide} visible={visible(p.key)} style={style} focused={focus === p.key} canHide={canHide}
+    <Panel key={p.key} panel={p} wide={wide} visible={visible(p.key)} style={style} focused={focus === p.key} canHide={canHide} swap={swap}
       onFocus={() => setFocus(f => (f === p.key ? null : p.key))}
       onHide={() => setLayout(l => ({ ...l, hidden: [...new Set([...l.hidden, p.key])] }))} />
   );

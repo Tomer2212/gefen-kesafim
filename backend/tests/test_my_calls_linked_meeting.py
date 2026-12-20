@@ -70,3 +70,33 @@ def test_a_failure_leaves_the_calls_unchanged(monkeypatch):
         raise RuntimeError("db down")
     monkeypatch.setattr(cr, "get_admin_client", boom)
     assert cr._with_linked_meetings(ORG, [{"call_id": "a"}], []) == [{"call_id": "a", "linked_meeting": None}]
+
+
+# ניהול → שיחות (/calls/calls) — the same column, only when asked (ביצועים doesn't ask).
+MANAGER = {"id": "mgr", "org_id": ORG, "role": "manager"}
+
+
+def _admin_calls(monkeypatch, calls):
+    monkeypatch.setattr(cr, "_require_manager", lambda user: None)
+    monkeypatch.setattr(cr, "_pull_org_calls", lambda org_id, f, t: {"calls": [dict(c) for c in calls]})
+
+
+def test_admin_list_adds_linked_meeting_only_when_asked(monkeypatch):
+    db = _db(monkeypatch)
+    _link(db, "a")
+    _admin_calls(monkeypatch, [{"call_id": "a", "advisor_id": "u1"}])
+    plain = cr.list_calls(MANAGER, f"{DAY}T00:00:00", f"{DAY}T23:59:59")
+    assert "linked_meeting" not in plain["calls"][0]
+    out = cr.list_calls(MANAGER, f"{DAY}T00:00:00", f"{DAY}T23:59:59", include_meetings=True)
+    assert out["calls"][0]["linked_meeting"]["id"] == "m1"
+
+
+def test_admin_advisor_filter_still_finds_the_colleagues_linked_record(monkeypatch):
+    db = _db(monkeypatch)
+    mine = _call("mine", "u2", "u1")
+    theirs = _call("theirs", "u1", "u2", direction="incoming", start="10:00:01")
+    _link(db, "theirs")
+    _admin_calls(monkeypatch, [mine, theirs])
+    out = cr.list_calls(MANAGER, f"{DAY}T00:00:00", f"{DAY}T23:59:59", advisor_id="u2", include_meetings=True)
+    assert [c["call_id"] for c in out["calls"]] == ["mine"]
+    assert out["calls"][0]["linked_meeting"]["via_mirror"] is True

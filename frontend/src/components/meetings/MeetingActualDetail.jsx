@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { useBlocker } from "react-router-dom";
 import axios from "axios";
 import { useCallNoteWindows } from "../../context/CallNoteWindowsContext";
@@ -8,6 +8,8 @@ import { NotesPopover } from "./NotesPopover";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { counterpartLabels } from "../calls/CallRow";
 import RowActionsMenu from "../RowActionsMenu";
+import OfflineOverlapModal, { offlineOverlapOf } from "./OfflineOverlapModal";
+import { OFFLINE_KIND_OPTIONS, offlineKindLabel } from "./offlineKinds";
 
 function formatDuration(seconds) {
   if (!seconds) return "0:00";
@@ -38,6 +40,118 @@ function computeCallEndHM(iso, durationSeconds) {
   return `${String(end.getHours()).padStart(2, "0")}:${String(end.getMinutes()).padStart(2, "0")}`;
 }
 
+function hmToMinutes(hm) {
+  const [h, m] = String(hm || "").split(":").map(Number);
+  return Number.isNaN(h) || Number.isNaN(m) ? null : h * 60 + m;
+}
+
+function spanSeconds(start, end) {
+  const s = hmToMinutes(start), e = hmToMinutes(end);
+  return s == null || e == null ? 0 : Math.max(0, e - s) * 60;
+}
+
+// A span is valid only when both times are set and the end is after the start.
+function spanProblems(start, end) {
+  const out = [];
+  const s = normalizeTimeValue(start), e = normalizeTimeValue(end);
+  if (!s) out.push("שעת התחלה");
+  if (!e) out.push("שעת סיום");
+  if (s && e && hmToMinutes(e) <= hmToMinutes(s)) out.push("שעת סיום אחרי שעת ההתחלה");
+  return out;
+}
+
+const SPLIT_HINT = "אפשר לרשום את כל זמן העבודה, גם אם היו באמצע שיחות — המערכת תוריד לבד את זמן השיחות כדי שלא ייספר פעמיים.";
+
+function errorText(err) {
+  const detail = err?.response?.data?.detail;
+  return typeof detail === "string" ? detail : "השמירה נכשלה — נסה שוב";
+}
+
+function DeleteOfflineBlockModal({ block, part, partsCount, deleting, onConfirm, onCancel }) {
+  // A row of a span split into 2+ rows: delete only that row, or the whole report.
+  const askScope = !!part && partsCount > 1;
+  const { ref, handleKeyDown } = useFocusTrap(onCancel);
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ background: "rgba(15,23,42,0.55)" }}
+      onClick={e => { if (e.target === e.currentTarget) onCancel(); }}
+    >
+      <div
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-offline-block-title"
+        onKeyDown={handleKeyDown}
+        dir="rtl"
+        className="glass-card rounded-2xl p-6 w-full max-w-md flex flex-col gap-5"
+      >
+        <div>
+          <h2 id="delete-offline-block-title" className="font-bold text-slate-900 text-lg">מחיקת עדכון</h2>
+          {askScope ? (
+            <p className="text-sm text-slate-600 mt-1">
+              הדיווח <span dir="ltr">{block.start_time}–{block.end_time}</span> פוצל ל-{partsCount} שורות סביב השיחות.
+              למחוק רק את השורה <span dir="ltr">{part.start_time}–{part.end_time}</span>, או את כל השורות של הדיווח?
+            </p>
+          ) : (
+            <p className="text-sm text-slate-600 mt-1">
+              למחוק את כל הדיווח <span dir="ltr">{block.start_time}–{block.end_time}</span>
+              {partsCount > 1 ? ` (${partsCount} חלקים)` : ""}?
+            </p>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {askScope && (
+            <button onClick={() => onConfirm("part")} disabled={deleting} className="btn-ghost flex-1 whitespace-nowrap text-sm px-4 py-2 text-red-600">
+              {deleting ? "מוחק..." : "מחק רק את השורה הזו"}
+            </button>
+          )}
+          <button onClick={() => onConfirm("block")} disabled={deleting} className="btn-ghost flex-1 whitespace-nowrap text-sm px-4 py-2 text-red-600">
+            {deleting ? "מוחק..." : askScope ? "מחק את כל השורות" : "מחק"}
+          </button>
+          <button onClick={onCancel} disabled={deleting} className="btn-ghost flex-1 whitespace-nowrap text-sm px-4 py-2">ביטול</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function EditScopeModal({ ask, onChoose, onCancel }) {
+  const { ref, handleKeyDown } = useFocusTrap(onCancel);
+  const { block, part, partsCount } = ask;
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ background: "rgba(15,23,42,0.55)" }}
+      onClick={e => { if (e.target === e.currentTarget) onCancel(); }}
+    >
+      <div
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="offline-edit-scope-title"
+        onKeyDown={handleKeyDown}
+        dir="rtl"
+        className="glass-card rounded-2xl p-6 w-full max-w-md flex flex-col gap-5"
+      >
+        <div>
+          <h2 id="offline-edit-scope-title" className="font-bold text-slate-900 text-lg">על מה להחיל את השינוי?</h2>
+          <p className="text-sm text-slate-600 mt-1">
+            הדיווח <span dir="ltr">{block.start_time}–{block.end_time}</span> פוצל ל-{partsCount} שורות סביב השיחות.
+          </p>
+        </div>
+        <div className="flex flex-col gap-2">
+          <button onClick={() => onChoose("part")} className="btn-blue text-sm px-4 py-2">
+            רק השורה הזו (<span dir="ltr">{part.start_time}–{part.end_time}</span>)
+          </button>
+          <button onClick={() => onChoose("block")} className="btn-ghost text-sm px-4 py-2">כל השורות של הדיווח</button>
+          <button onClick={onCancel} className="btn-ghost text-sm px-4 py-2">ביטול</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function UnsavedOfflineWorkModal({ missing, saving, onSave, onDiscard, onCancel }) {
   const { ref, handleKeyDown } = useFocusTrap(onCancel);
   return (
@@ -58,7 +172,7 @@ function UnsavedOfflineWorkModal({ missing, saving, onSave, onDiscard, onCancel 
         <div>
           <h2 id="unsaved-offline-modal-title" className="font-bold text-slate-900 text-lg">נא לשים לב!</h2>
           <p className="text-sm text-slate-500 mt-1">
-            רשומת "עבודה עצמאית" טרם נשמרה, מה ברצונך לעשות?
+            העדכון שהתחלת להוסיף טרם נשמר, מה ברצונך לעשות?
           </p>
           {missing.length > 0 && (
             <p className="text-xs text-red-600 mt-2" role="alert">
@@ -82,26 +196,6 @@ function UnsavedOfflineWorkModal({ missing, saving, onSave, onDiscard, onCancel 
   );
 }
 
-function OfflineTimeInput({ value, ariaLabel, onSave }) {
-  const [local, setLocal] = useState(value || "");
-  useEffect(() => { setLocal(value || ""); }, [value]);
-  return (
-    <input
-      type="text" inputMode="numeric" maxLength={5} dir="ltr" autoComplete="off"
-      aria-label={ariaLabel}
-      value={local}
-      onChange={e => setLocal(e.target.value.replace(/[^\d:]/g, "").slice(0, 5))}
-      onBlur={() => {
-        const n = normalizeTimeValue(local);
-        setLocal(n);
-        if (n && n !== value) onSave(n);
-      }}
-      onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
-      className="w-14 bg-transparent text-sm text-right border-0 outline-none focus:ring-1 focus:ring-blue-300 rounded px-1 py-0.5 hover:bg-slate-100 focus:bg-white"
-    />
-  );
-}
-
 export function MeetingActualDetail({ meeting, onMeetingPatched }) {
   const { openCallNote } = useCallNoteWindows();
   const [loading, setLoading] = useState(true);
@@ -110,8 +204,19 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
   const [usersWithAccess, setUsersWithAccess] = useState([]);
   const [currentUser, setCurrentUser] = useState(null);
   const [addingOffline, setAddingOffline] = useState(false);
-  const [draft, setDraft] = useState({ start_time: "", end_time: "", notes: "" });
+  const [draft, setDraft] = useState({ kind: "", start_time: "", end_time: "", notes: "" });
   const [savingDraft, setSavingDraft] = useState(false);
+  const [draftError, setDraftError] = useState("");
+  // Editing the whole reported span of a split entry (✏️).
+  const [editingBlock, setEditingBlock] = useState(null);
+  const [savingBlock, setSavingBlock] = useState(false);
+  const [blockError, setBlockError] = useState("");
+  const [deletingBlock, setDeletingBlock] = useState(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  // "רק השורה הזו או כל השורות?" before editing one row of a split span: {block, part, partsCount, run(scope)}.
+  const [scopeAsk, setScopeAsk] = useState(null);
+  // "הזמן הזה כבר דווח" — the server refused hours that overlap the user's other offline work.
+  const [overlap, setOverlap] = useState(null);
   const [reassignOpenFor, setReassignOpenFor] = useState(null);
   const reassignAnchorRef = useRef(null);
   const closeReassignMenu = useCallback(() => setReassignOpenFor(null), []);
@@ -143,17 +248,17 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
   }, [meeting.id]);
 
-  const draftMissing = [];
-  if (!normalizeTimeValue(draft.start_time)) draftMissing.push("שעת התחלה");
-  if (!normalizeTimeValue(draft.end_time)) draftMissing.push("שעת סיום");
+  const draftMissing = draft.kind ? [] : ["סוג"];
+  draftMissing.push(...spanProblems(draft.start_time, draft.end_time));
   if (draft.notes.trim().length < 10) draftMissing.push("הערות (לפחות 10 תווים)");
 
-  const draftDirty = addingOffline && (draft.start_time || draft.end_time || draft.notes);
+  const draftDirty = addingOffline && (draft.kind || draft.start_time || draft.end_time || draft.notes);
   const blocker = useBlocker(!!draftDirty);
 
   function resetDraft() {
     setAddingOffline(false);
-    setDraft({ start_time: "", end_time: "", notes: "" });
+    setDraft({ kind: "", start_time: "", end_time: "", notes: "" });
+    setDraftError("");
   }
 
   async function saveDraft() {
@@ -164,15 +269,48 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
         start_time: normalizeTimeValue(draft.start_time),
         end_time: normalizeTimeValue(draft.end_time),
         notes: draft.notes.trim(),
+        kind: draft.kind,
       });
       resetDraft();
       load();
       return true;
-    } catch {
+    } catch (err) {
+      const hit = offlineOverlapOf(err);
+      if (hit) setOverlap(hit);
+      setDraftError(hit ? "" : errorText(err));
       return false;
     } finally {
       setSavingDraft(false);
     }
+  }
+
+  async function saveBlockEdit() {
+    if (!editingBlock || spanProblems(editingBlock.start_time, editingBlock.end_time).length > 0) return;
+    setSavingBlock(true);
+    setBlockError("");
+    try {
+      await axios.patch(`/schools/${meeting.school_id}/meetings/${meeting.id}/offline-work/${editingBlock.id}`, {
+        start_time: normalizeTimeValue(editingBlock.start_time),
+        end_time: normalizeTimeValue(editingBlock.end_time),
+        scope: editingBlock.scope || "block",
+      });
+      setEditingBlock(null);
+      load();
+    } catch (err) {
+      const hit = offlineOverlapOf(err);
+      if (hit) setOverlap(hit);
+      setBlockError(hit ? "" : errorText(err));
+    } finally {
+      setSavingBlock(false);
+    }
+  }
+
+  async function confirmDeleteBlock(scope) {
+    if (!deletingBlock) return;
+    setDeleteBusy(true);
+    await deleteOffline(scope === "part" ? deletingBlock.part.id : deletingBlock.block.id, scope);
+    setDeleteBusy(false);
+    setDeletingBlock(null);
   }
 
   async function saveCallNote(callId, notes) {
@@ -181,13 +319,18 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
   }
 
   async function patchOffline(entryId, patch) {
-    try { await axios.patch(`/schools/${meeting.school_id}/meetings/${meeting.id}/offline-work/${entryId}`, patch); } catch { /* non-fatal */ }
+    try {
+      await axios.patch(`/schools/${meeting.school_id}/meetings/${meeting.id}/offline-work/${entryId}`, patch);
+    } catch (err) {
+      const hit = offlineOverlapOf(err);
+      if (hit) setOverlap(hit);
+    }
     load();
   }
 
-  async function deleteOffline(entryId) {
-    try { await axios.delete(`/schools/${meeting.school_id}/meetings/${meeting.id}/offline-work/${entryId}`); } catch { /* non-fatal */ }
-    load();
+  async function deleteOffline(entryId, scope = "block") {
+    try { await axios.delete(`/schools/${meeting.school_id}/meetings/${meeting.id}/offline-work/${entryId}`, { params: { scope } }); } catch { /* non-fatal */ }
+    await load();
   }
 
   async function reassignCall(callId, targetMeetingId) {
@@ -215,6 +358,214 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
   const calls = detail?.calls || [];
   const offlineEntries = detail?.offline_entries || [];
   const otherMeetings = detail?.other_meetings_same_day || [];
+  // An entry with block_id is a part of a span reported once and split around the calls
+  // (backend offline_work_split); a span fully covered by calls has no part and gets its own row.
+  const blocks = detail?.offline_blocks || [];
+  const blocksById = Object.fromEntries(blocks.map(b => [b.id, b]));
+  const partsCount = {};
+  for (const e of offlineEntries) if (e.block_id) partsCount[e.block_id] = (partsCount[e.block_id] || 0) + 1;
+  const timeline = [
+    ...calls.map(c => ({ kind: "call", start: formatCallTime(c.call_time), key: `c-${c.call_id}`, c })),
+    // `span` = what ✏️/🗑️ edit: the reported block, or a legacy entry (no block) itself — its two
+    // times are always sent together, so a move is never rejected half-way (end before start).
+    ...offlineEntries.map(e => ({ kind: "offline", start: e.start_time || "", key: `o-${e.id}`, e, block: blocksById[e.block_id], span: blocksById[e.block_id] || e })),
+    ...blocks.filter(b => !partsCount[b.id]).map(b => ({ kind: "covered", start: b.start_time || "", key: `b-${b.id}`, block: b, span: b })),
+  ].sort((a, b) => a.start.localeCompare(b.start));
+  // The edit row of a span goes right after its last row.
+  const lastRowOfSpan = {};
+  timeline.forEach((item, i) => { if (item.span) lastRowOfSpan[item.span.id] = i; });
+
+  function renderCallRow(c) {
+    return (
+      <tr className="border-b border-slate-300 last:border-0">
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">שיחה</td>
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{c.advisor_name || "—"}</td>
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{counterpartLabels(c, c.counterpart_phone).role || "—"}</td>
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{counterpartLabels(c, c.counterpart_phone).name || "—"}</td>
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">{formatCallTime(c.call_time)}</td>
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">{computeCallEndHM(c.call_time, c.duration_seconds)}</td>
+        <td className="py-1.5 pl-2">
+          <NotesPopover
+            value={c.notes}
+            canEdit={!!currentUser && (!c.advisor_id || c.advisor_id === currentUser.id)}
+            onSave={v => saveCallNote(c.call_id, v)}
+            ariaLabel="הערה לשיחה"
+          />
+        </td>
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">
+          {formatDuration(c.duration_seconds)}
+          {c.counted_seconds != null && c.counted_seconds < (c.duration_seconds || 0) && (
+            <span className="text-amber-600 text-xs" dir="rtl" title="שיחה זו חופפת לשיחה אחרת של אותו משתמש, ולכן הזמן החופף נספר פעם אחת"> (נספרו {formatDuration(c.counted_seconds)})</span>
+          )}
+        </td>
+        <td className="py-1.5 pl-2 text-center">
+          {c.ai_summary ? (
+            <button type="button"
+              onClick={() => openCallNote({ windowLabel: "סיכום שיחה", title: c.contact_name || "שיחה", kind: "summary", text: c.ai_summary })}
+              className="text-slate-400 hover:text-blue-600 transition-colors" aria-label="הצג סיכום שיחה">📝</button>
+          ) : <span className="text-slate-300 text-xs">—</span>}
+        </td>
+        <td className="py-1.5 text-center">
+          <div className="flex items-center justify-center gap-2">
+            {c.ai_transcript_available ? (
+              <button type="button"
+                onClick={() => openCallNote({ windowLabel: "תמלול שיחה", title: c.contact_name || "שיחה", kind: "transcript", callId: c.call_id })}
+                className="text-slate-400 hover:text-blue-600 transition-colors" aria-label="הצג תמלול שיחה">📝</button>
+            ) : <span className="text-slate-300 text-xs">—</span>}
+            {otherMeetings.length > 0 && (
+              <div>
+                <button type="button" ref={reassignOpenFor === c.call_id ? reassignAnchorRef : undefined}
+                  onClick={() => setReassignOpenFor(reassignOpenFor === c.call_id ? null : c.call_id)}
+                  aria-haspopup="menu" aria-expanded={reassignOpenFor === c.call_id}
+                  className="text-slate-400 hover:text-slate-700 text-xs" aria-label="העבר שיחה לפגישה אחרת" title="העבר לפגישה אחרת">↔</button>
+                {reassignOpenFor === c.call_id && (
+                  <RowActionsMenu anchorRef={reassignAnchorRef} onClose={closeReassignMenu} className="min-w-[170px]">
+                    {otherMeetings.map(om => (
+                      <button key={om.id} type="button" onClick={() => reassignCall(c.call_id, om.id)}
+                        className="w-full text-right px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 whitespace-nowrap">
+                        העבר לפגישה {om.start_time || "—"}-{om.end_time || "—"}
+                      </button>
+                    ))}
+                  </RowActionsMenu>
+                )}
+              </div>
+            )}
+          </div>
+        </td>
+        <td className="py-1.5 text-center text-slate-300 text-xs">—</td>
+      </tr>
+    );
+  }
+
+  // A row of a span split into 2+ rows asks first; anything else goes straight to the whole span.
+  function withScope(e, run) {
+    const block = e.block_id ? blocksById[e.block_id] : null;
+    if (block && (partsCount[block.id] || 0) > 1) setScopeAsk({ block, part: e, partsCount: partsCount[block.id], run });
+    else run("block");
+  }
+
+  function offlineUsersCell(e) {
+    return (
+      <UserMultiSelect
+        options={usersWithAccess.map(u => ({ key: u.id, name: u.full_name }))}
+        selected={(e.users || []).map(u => ({ key: u.id, name: u.full_name }))}
+        onChange={sel => withScope(e, scope => patchOffline(e.id, { user_ids: sel.map(s => s.key), scope }))}
+      />
+    );
+  }
+
+  function offlineNotesCell(e) {
+    return (
+      <NotesPopover
+        value={e.notes}
+        canEdit={!!currentUser && (!e.created_by || e.created_by === currentUser.id)}
+        onSave={v => withScope(e, scope => patchOffline(e.id, { notes: v, scope }))}
+        ariaLabel="הערה לעדכון"
+      />
+    );
+  }
+
+  // `part` = the row clicked when it is one row of a split span (asked "only this row or all?").
+  function blockActions(block, part = null) {
+    function startEdit() {
+      setBlockError("");
+      const editSpan = () => setEditingBlock({ id: block.id, start_time: block.start_time, end_time: block.end_time });
+      if (!part) return editSpan();
+      withScope(part, scope => (scope === "part"
+        ? setEditingBlock({ id: part.id, start_time: part.start_time, end_time: part.end_time, scope: "part" })
+        : editSpan()));
+    }
+    return (
+      <div className="flex items-center justify-center gap-2">
+        <button type="button"
+          onClick={startEdit}
+          aria-label="ערוך את שעות הדיווח" title="ערוך את שעות הדיווח"
+          className="text-slate-400 hover:text-blue-600 transition-colors">✏️</button>
+        <button type="button" onClick={() => setDeletingBlock({ block, part, partsCount: partsCount[block.id] || 0 })}
+          aria-label="מחק את העדכון" className="text-slate-400 hover:text-red-600 transition-colors">🗑️</button>
+      </div>
+    );
+  }
+
+  // Which span a part was split from, under the row type.
+  function blockTag(block) {
+    return (
+      <span className="block text-[11px] text-slate-400 leading-tight" title="זמן השיחות הורד מהדיווח כדי שלא ייספר פעמיים">
+        מתוך דיווח <span dir="ltr">{block.start_time}–{block.end_time}</span>
+      </span>
+    );
+  }
+
+  function renderOfflineRow(e, block, span) {
+    // A part's times come from the split; hours are edited through ✏️ (the whole span).
+    return (
+      <tr className="border-b border-slate-300 last:border-0">
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">
+          {offlineKindLabel(e.kind)}{block && (block.start_time !== e.start_time || block.end_time !== e.end_time) && blockTag(block)}
+        </td>
+        <td className="py-1.5 pl-2">{offlineUsersCell(e)}</td>
+        <td className="py-1.5 pl-2 text-slate-300">—</td>
+        <td className="py-1.5 pl-2 text-slate-300">—</td>
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">{e.start_time}</td>
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">{e.end_time}</td>
+        <td className="py-1.5 pl-2">{offlineNotesCell(e)}</td>
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">{formatDuration(spanSeconds(e.start_time, e.end_time))}</td>
+        <td className="py-1.5 pl-2 text-center text-slate-300 text-xs">—</td>
+        <td className="py-1.5 text-center text-slate-300 text-xs">—</td>
+        <td className="py-1.5 text-center">{blockActions(span, block ? e : null)}</td>
+      </tr>
+    );
+  }
+
+  function renderCoveredRow(block) {
+    return (
+      <tr className="border-b border-slate-300 last:border-0 bg-slate-50/60">
+        <td className="py-1.5 pl-2 text-slate-500 whitespace-nowrap">{offlineKindLabel(block.kind)}{blockTag(block)}</td>
+        <td className="py-1.5 pl-2">{offlineUsersCell(block)}</td>
+        <td colSpan={4} className="py-1.5 pl-2 text-slate-500 text-xs">כל הזמן של הדיווח חופף לשיחות, ולכן הוא כבר נספר בזמן השיחות</td>
+        <td className="py-1.5 pl-2">{offlineNotesCell(block)}</td>
+        <td className="py-1.5 pl-2 text-slate-500 whitespace-nowrap" dir="ltr">0:00</td>
+        <td className="py-1.5 pl-2 text-center text-slate-300 text-xs">—</td>
+        <td className="py-1.5 text-center text-slate-300 text-xs">—</td>
+        <td className="py-1.5 text-center">{blockActions(block)}</td>
+      </tr>
+    );
+  }
+
+  function renderBlockEditRow() {
+    const problems = spanProblems(editingBlock.start_time, editingBlock.end_time);
+    return (
+      <tr className="border-b border-slate-300 bg-blue-50/50">
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{editingBlock.scope === "part" ? "שעות השורה" : "שעות הדיווח"}</td>
+        <td colSpan={3} className="py-1.5 pl-2 text-[11px] text-slate-500">{SPLIT_HINT}</td>
+        <td className="py-1.5 pl-2">
+          <TimeInput value={editingBlock.start_time} ariaLabel="שעת התחלה של הדיווח"
+            onChange={v => setEditingBlock(p => ({ ...p, start_time: v }))}
+            hasError={problems.includes("שעת התחלה")} errorMessage="שדה חובה" />
+        </td>
+        <td className="py-1.5 pl-2">
+          <TimeInput value={editingBlock.end_time} ariaLabel="שעת סיום של הדיווח"
+            onChange={v => setEditingBlock(p => ({ ...p, end_time: v }))}
+            hasError={problems.some(p => p !== "שעת התחלה")} errorMessage="שעת הסיום חייבת להיות אחרי שעת ההתחלה" />
+        </td>
+        <td colSpan={5} className="py-1.5 pl-2">
+          <div className="flex flex-col items-start gap-1">
+            {(problems.length > 0 || blockError) && (
+              <p className="text-red-600 text-[11px] leading-tight" role="alert">
+                {blockError || `יש למלא: ${problems.join(", ")}`}
+              </p>
+            )}
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={saveBlockEdit} disabled={savingBlock || problems.length > 0}
+                className="btn-blue text-xs px-3 py-1.5">{savingBlock ? "שומר..." : "שמור"}</button>
+              <button type="button" onClick={() => setEditingBlock(null)} disabled={savingBlock}
+                className="btn-ghost text-xs px-3 py-1.5">ביטול</button>
+            </div>
+          </div>
+        </td>
+      </tr>
+    );
+  }
 
   return (
     <div className="py-4 pr-6" dir="rtl" style={{ maxWidth: "55%" }}>
@@ -235,113 +586,42 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
           </tr>
         </thead>
         <tbody>
-          {calls.length === 0 && offlineEntries.length === 0 && (
+          {timeline.length === 0 && (
             <tr><td colSpan={11} className="text-center text-slate-400 text-xs py-3">אין פעילות רשומה עבור פגישה זו</td></tr>
           )}
-          {calls.map(c => (
-            <tr key={c.call_id} className="border-b border-slate-300 last:border-0">
-              <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">שיחה</td>
-              <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{c.advisor_name || "—"}</td>
-              <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{counterpartLabels(c, c.counterpart_phone).role || "—"}</td>
-              <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{counterpartLabels(c, c.counterpart_phone).name || "—"}</td>
-              <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">{formatCallTime(c.call_time)}</td>
-              <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">{computeCallEndHM(c.call_time, c.duration_seconds)}</td>
-              <td className="py-1.5 pl-2">
-                <NotesPopover
-                  value={c.notes}
-                  canEdit={!!currentUser && (!c.advisor_id || c.advisor_id === currentUser.id)}
-                  onSave={v => saveCallNote(c.call_id, v)}
-                  ariaLabel="הערה לשיחה"
-                />
-              </td>
-              <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">
-                {formatDuration(c.duration_seconds)}
-                {c.counted_seconds != null && c.counted_seconds < (c.duration_seconds || 0) && (
-                  <span className="text-amber-600 text-xs" dir="rtl" title="שיחה זו חופפת לשיחה אחרת של אותו משתמש, ולכן הזמן החופף נספר פעם אחת"> (נספרו {formatDuration(c.counted_seconds)})</span>
-                )}
-              </td>
-              <td className="py-1.5 pl-2 text-center">
-                {c.ai_summary ? (
-                  <button type="button"
-                    onClick={() => openCallNote({ windowLabel: "סיכום שיחה", title: c.contact_name || "שיחה", kind: "summary", text: c.ai_summary })}
-                    className="text-slate-400 hover:text-blue-600 transition-colors" aria-label="הצג סיכום שיחה">📝</button>
-                ) : <span className="text-slate-300 text-xs">—</span>}
-              </td>
-              <td className="py-1.5 text-center">
-                <div className="flex items-center justify-center gap-2">
-                  {c.ai_transcript_available ? (
-                    <button type="button"
-                      onClick={() => openCallNote({ windowLabel: "תמלול שיחה", title: c.contact_name || "שיחה", kind: "transcript", callId: c.call_id })}
-                      className="text-slate-400 hover:text-blue-600 transition-colors" aria-label="הצג תמלול שיחה">📝</button>
-                  ) : <span className="text-slate-300 text-xs">—</span>}
-                  {otherMeetings.length > 0 && (
-                    <div>
-                      <button type="button" ref={reassignOpenFor === c.call_id ? reassignAnchorRef : undefined}
-                        onClick={() => setReassignOpenFor(reassignOpenFor === c.call_id ? null : c.call_id)}
-                        aria-haspopup="menu" aria-expanded={reassignOpenFor === c.call_id}
-                        className="text-slate-400 hover:text-slate-700 text-xs" aria-label="העבר שיחה לפגישה אחרת" title="העבר לפגישה אחרת">↔</button>
-                      {reassignOpenFor === c.call_id && (
-                        <RowActionsMenu anchorRef={reassignAnchorRef} onClose={closeReassignMenu} className="min-w-[170px]">
-                          {otherMeetings.map(om => (
-                            <button key={om.id} type="button" onClick={() => reassignCall(c.call_id, om.id)}
-                              className="w-full text-right px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 whitespace-nowrap">
-                              העבר לפגישה {om.start_time || "—"}-{om.end_time || "—"}
-                            </button>
-                          ))}
-                        </RowActionsMenu>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </td>
-              <td className="py-1.5 text-center text-slate-300 text-xs">—</td>
-            </tr>
+          {timeline.map((item, i) => (
+            <Fragment key={item.key}>
+              {item.kind === "call" && renderCallRow(item.c)}
+              {item.kind === "offline" && renderOfflineRow(item.e, item.block, item.span)}
+              {item.kind === "covered" && renderCoveredRow(item.block)}
+              {editingBlock && (editingBlock.scope === "part"
+                ? item.e?.id === editingBlock.id
+                : item.span && editingBlock.id === item.span.id && lastRowOfSpan[item.span.id] === i) && renderBlockEditRow()}
+            </Fragment>
           ))}
-          {offlineEntries.map(e => {
-            const [sh, sm] = (e.start_time || "").split(":").map(Number);
-            const [eh, em] = (e.end_time || "").split(":").map(Number);
-            const durSeconds = (!Number.isNaN(sh) && !Number.isNaN(eh))
-              ? Math.max(0, (eh * 60 + em) - (sh * 60 + sm)) * 60
-              : 0;
-            return (
-              <tr key={e.id} className="border-b border-slate-300 last:border-0">
-                <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">עבודה עצמאית</td>
-                <td className="py-1.5 pl-2">
-                  <UserMultiSelect
-                    options={usersWithAccess.map(u => ({ key: u.id, name: u.full_name }))}
-                    selected={(e.users || []).map(u => ({ key: u.id, name: u.full_name }))}
-                    onChange={sel => patchOffline(e.id, { user_ids: sel.map(s => s.key) })}
-                  />
-                </td>
-                <td className="py-1.5 pl-2 text-slate-300">—</td>
-                <td className="py-1.5 pl-2 text-slate-300">—</td>
-                <td className="py-1.5 pl-2">
-                  <OfflineTimeInput value={e.start_time} ariaLabel="שעת התחלה" onSave={v => patchOffline(e.id, { start_time: v })} />
-                </td>
-                <td className="py-1.5 pl-2">
-                  <OfflineTimeInput value={e.end_time} ariaLabel="שעת סיום" onSave={v => patchOffline(e.id, { end_time: v })} />
-                </td>
-                <td className="py-1.5 pl-2">
-                  <NotesPopover
-                    value={e.notes}
-                    canEdit={!!currentUser && (!e.created_by || e.created_by === currentUser.id)}
-                    onSave={v => patchOffline(e.id, { notes: v })}
-                    ariaLabel="הערה לעבודה עצמאית"
-                  />
-                </td>
-                <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">{formatDuration(durSeconds)}</td>
-                <td className="py-1.5 pl-2 text-center text-slate-300 text-xs">—</td>
-                <td className="py-1.5 text-center text-slate-300 text-xs">—</td>
-                <td className="py-1.5 text-center">
-                  <button type="button" onClick={() => deleteOffline(e.id)} aria-label="מחק רשומת עבודה עצמאית"
-                    className="text-slate-400 hover:text-red-600 transition-colors">🗑️</button>
-                </td>
-              </tr>
-            );
-          })}
+          {addingOffline && (
+            <tr className="bg-slate-50/60">
+              <td colSpan={11} className="pt-1.5 pl-2 text-[11px] text-slate-500">{SPLIT_HINT}</td>
+            </tr>
+          )}
           {addingOffline && (
             <tr className="border-b border-slate-300 last:border-0 bg-slate-50/60">
-              <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">עבודה עצמאית</td>
+              <td className="py-1.5 pl-2">
+                <label className="sr-only" htmlFor="new-offline-kind">סוג (חובה)</label>
+                <select
+                  id="new-offline-kind"
+                  value={draft.kind}
+                  onChange={e => setDraft(p => ({ ...p, kind: e.target.value }))}
+                  aria-required="true"
+                  aria-invalid={!draft.kind}
+                  className={`text-xs rounded-lg px-1.5 py-1 outline-none bg-white text-slate-700 ${
+                    !draft.kind ? "border border-red-500 ring-1 ring-red-500" : "border border-slate-200 focus:border-blue-400"
+                  }`}
+                >
+                  <option value="" disabled hidden></option>
+                  {OFFLINE_KIND_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                </select>
+              </td>
               <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{currentUser?.full_name || "—"}</td>
               <td className="py-1.5 pl-2 text-slate-300">—</td>
               <td className="py-1.5 pl-2 text-slate-300">—</td>
@@ -379,13 +659,9 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
                 />
               </td>
               <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap" dir="ltr">
-                {draftMissing.includes("שעת התחלה") || draftMissing.includes("שעת סיום")
+                {spanProblems(draft.start_time, draft.end_time).length > 0
                   ? "—"
-                  : formatDuration(Math.max(0, (() => {
-                      const [sh, sm] = normalizeTimeValue(draft.start_time).split(":").map(Number);
-                      const [eh, em] = normalizeTimeValue(draft.end_time).split(":").map(Number);
-                      return ((eh * 60 + em) - (sh * 60 + sm)) * 60;
-                    })()))
+                  : formatDuration(spanSeconds(normalizeTimeValue(draft.start_time), normalizeTimeValue(draft.end_time)))
                 }
               </td>
               <td className="py-1.5 pl-2 text-center text-slate-300 text-xs">—</td>
@@ -397,6 +673,7 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
                       יש למלא: {draftMissing.join(", ")}
                     </p>
                   )}
+                  {draftError && <p className="text-red-600 text-[11px] leading-tight" role="alert">{draftError}</p>}
                   <div className="flex items-center gap-2">
                     <button type="button" onClick={saveDraft} disabled={savingDraft || draftMissing.length > 0}
                       className="btn-blue text-xs px-3 py-1.5">
@@ -416,11 +693,31 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
         <div className="mt-3">
           <button type="button" onClick={() => setAddingOffline(true)}
             className="text-xs font-medium text-blue-700 hover:text-blue-900 hover:underline">
-            + הוסף עבודה עצמאית
+            + הוסף עדכון
           </button>
         </div>
       )}
 
+      {deletingBlock && (
+        <DeleteOfflineBlockModal
+          block={deletingBlock.block}
+          part={deletingBlock.part}
+          partsCount={deletingBlock.partsCount}
+          deleting={deleteBusy}
+          onConfirm={confirmDeleteBlock}
+          onCancel={() => setDeletingBlock(null)}
+        />
+      )}
+
+      {scopeAsk && (
+        <EditScopeModal
+          ask={scopeAsk}
+          onChoose={scope => { const run = scopeAsk.run; setScopeAsk(null); run(scope); }}
+          onCancel={() => setScopeAsk(null)}
+        />
+      )}
+
+      {overlap && <OfflineOverlapModal overlap={overlap} onClose={() => setOverlap(null)} />}
       {blocker.state === "blocked" && (
         <UnsavedOfflineWorkModal
           missing={draftMissing}

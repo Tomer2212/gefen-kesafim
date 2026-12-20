@@ -6,6 +6,8 @@ import { RichNoteView, plainTextToHtml } from "./RichNoteView";
 import { draftKey, writeDraft, removeDraft, findDrafts } from "./meetingNoteDrafts";
 import { useMentionUsers } from "./mentionAccess";
 import { EditorBoundary, EditorFooter, UnsavedChangesDialog, DeleteConfirmDialog, formatTime } from "./noteDialogs";
+import { useNoteEmail } from "../../context/NoteEmailContext";
+import { SentNoteEmailDialog } from "./NoteEmailComposer";
 
 const MIN_WIDTH = 420;
 const MIN_HEIGHT = 340;
@@ -98,6 +100,11 @@ export default function MeetingNotesWindow() {
 function MeetingNotesWindowItem({ win, minimizedOrder }) {
   const { id, meetingId, schoolId, minimized, highlightNoteId } = win;
   const { closeMeetingNotes, setMinimized } = useMeetingNotes();
+  const { openNoteEmail, version: noteEmailVersion } = useNoteEmail();
+  // "✉ שלח מייל": { available, by_note: { [noteId]: { sent: [...], draft } } } (note_emails.py)
+  const [noteEmail, setNoteEmail] = useState({ available: false, by_note: {} });
+  const [sentView, setSentView] = useState(null); // emailId shown in SentNoteEmailDialog
+  const lastSavedRef = useRef(null); // { segmentId, html } of the last successful save
   const [pos, setPos] = useState(null);
   const [size, setSize] = useState(defaultSize);
   const [currentUser, setCurrentUser] = useState(null);
@@ -139,6 +146,7 @@ function MeetingNotesWindowItem({ win, minimizedOrder }) {
       if (cancelled) return;
       setGroups(data.groups || []);
       setMeetingDate(data.meeting_date || null);
+      if (data.note_email) setNoteEmail(data.note_email);
       setLoading(false);
     }).catch(err => {
       if (cancelled) return;
@@ -154,6 +162,16 @@ function MeetingNotesWindowItem({ win, minimizedOrder }) {
     });
     return () => { cancelled = true; };
   }, [schoolId, meetingId]);
+
+  // An email was sent / a draft saved or deleted (any composer) — refresh the "נשלח ל…" lines.
+  useEffect(() => {
+    if (!noteEmailVersion) return;
+    let cancelled = false;
+    axios.get(`/schools/${schoolId}/meetings/${meetingId}/notes`).then(({ data }) => {
+      if (!cancelled && data.note_email) setNoteEmail(data.note_email);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [noteEmailVersion, schoolId, meetingId]);
 
   // Unsaved backups left by a crash / closed tab, offered once the notes are loaded.
   useEffect(() => {
@@ -289,6 +307,7 @@ function MeetingNotesWindowItem({ win, minimizedOrder }) {
       }
       // Typing that happened while the request was in flight is still unsaved.
       const stillDirty = changeSeqRef.current !== seq;
+      lastSavedRef.current = { segmentId: saved.segmentId || e.segmentId, html: e.html || plainTextToHtml(content) };
       if (!stillDirty) {
         clearTimeout(draftTimerRef.current);
         const key = keyFor(saved.segmentId || e.segmentId);
@@ -302,6 +321,29 @@ function MeetingNotesWindowItem({ win, minimizedOrder }) {
       patchEditing({ saving: false, error: `${typeof detail === "string" ? detail : "השמירה נכשלה"} — התוכן לא נמחק, נסו לשמור שוב` });
       return false;
     }
+  }
+
+  function openEmailFor(segmentId, html) {
+    openNoteEmail({ schoolId, meetingId, noteId: segmentId, schoolName: win.schoolName, noteHtml: html });
+  }
+
+  // "✉ שלח מייל" in the editor footer: unsaved changes are saved first, so the email and the
+  // note in the system always say the same thing; a failed save opens nothing.
+  async function emailFromEditor() {
+    const e = editingRef.current;
+    if (!e || e.saving) return;
+    if (e.dirty) {
+      lastSavedRef.current = null;
+      const ok = await save();
+      if (!ok || !lastSavedRef.current?.segmentId) return;
+      openEmailFor(lastSavedRef.current.segmentId, lastSavedRef.current.html);
+      return;
+    }
+    if (!e.segmentId) {
+      patchEditing({ error: 'אין עדיין מה לשלוח — כתבו את ההערה ואז לחצו "שלח מייל"' });
+      return;
+    }
+    openEmailFor(e.segmentId, e.html || e.initialHtml);
   }
 
   async function promptSave() {
@@ -527,7 +569,14 @@ function MeetingNotesWindowItem({ win, minimizedOrder }) {
           autoFocus
           height={editorHeight}
           placeholder="הכנס הערה כאן... השתמש ב-@ לתיוג משתמש"
-          footer={<EditorFooter editing={editing} onSave={() => save({ close: true })} onCancel={() => requestLeave(null)} />}
+          footer={<EditorFooter editing={editing} onSave={() => save({ close: true })} onCancel={() => requestLeave(null)}
+            extraAction={noteEmail.available ? (
+              <button type="button" onClick={emailFromEditor} disabled={editing.saving}
+                title="שליחת ההערה במייל מתיבת הדואר שלך (לפני כן ההערה תישמר)"
+                className="text-xs px-3 py-1.5 rounded-full border border-blue-300 text-blue-700 hover:bg-blue-50 font-semibold transition-colors disabled:opacity-60 flex items-center gap-1">
+                <span aria-hidden="true">✉</span> שלח מייל
+              </button>
+            ) : null} />}
         />
       </Suspense></EditorBoundary>
     );
@@ -695,7 +744,21 @@ function MeetingNotesWindowItem({ win, minimizedOrder }) {
                                 {renderEditor("עריכת תוכן ההערה", `meeting-edit-note-${seg.id}`)}
                               </div>
                             ) : (
-                              <RichNoteView html={seg.content_html} text={seg.content} className="flex-1 min-w-0" />
+                              <div className="flex-1 min-w-0">
+                                <RichNoteView html={seg.content_html} text={seg.content} />
+                                <NoteEmailLines info={noteEmail.by_note[seg.id]} own={editable}
+                                  onOpenSent={emailId => setSentView(emailId)}
+                                  onOpenDraft={() => openEmailFor(seg.id, seg.content_html || plainTextToHtml(seg.content))} />
+                              </div>
+                            )}
+                            {noteEmail.available && !isEditing && (
+                              <button type="button" disabled={!editable}
+                                aria-label={editable ? "שלח הערה זו במייל" : "רק כותב/ת ההערה יכול/ה לשלוח אותה במייל"}
+                                title={editable ? "שלח מייל" : "רק כותב/ת ההערה יכול/ה לשלוח אותה"}
+                                className={`text-xs flex-shrink-0 ${editable ? "text-slate-400 hover:text-blue-700" : "text-slate-300 cursor-not-allowed"}`}
+                                onClick={e => { e.stopPropagation(); openEmailFor(seg.id, seg.content_html || plainTextToHtml(seg.content)); }}>
+                                ✉
+                              </button>
                             )}
                             {(isOwnSegment(currentUser, seg) || currentUser?.role === "owner" || currentUser?.role === "manager") && !isEditing && (
                               <button type="button" aria-label="מחק הערה זו" className="text-slate-400 hover:text-red-600 text-xs flex-shrink-0"
@@ -731,11 +794,48 @@ function MeetingNotesWindowItem({ win, minimizedOrder }) {
             onConfirm={confirmDeleteNow}
           />
         )}
+        {sentView && (
+          <SentNoteEmailDialog schoolId={schoolId} meetingId={meetingId} emailId={sentView} onClose={() => setSentView(null)} />
+        )}
         {unsavedPrompt && (
           <UnsavedChangesDialog onSave={promptSave} onDiscard={promptDiscard} onCancel={promptBackToEditing} />
         )}
       </div>
     </>
+  );
+}
+
+function recipientShort(r) {
+  if (r.name) return r.kind === "contact" && r.label ? `${r.name} (${r.label})` : r.name;
+  return r.email;
+}
+
+// Under a note: every email it was sent in ("✉ נשלח ל…", click → what was sent; "⚠ לא נמסר"
+// when the sender's inbox got a bounce), and the caller's own open draft.
+function NoteEmailLines({ info, own, onOpenSent, onOpenDraft }) {
+  if (!info || (!info.sent?.length && !(own && info.draft))) return null;
+  return (
+    <div className="mt-1 flex flex-col items-start gap-0.5">
+      {(info.sent || []).map(m => {
+        const people = [...(m.to || []), ...(m.cc || [])].map(recipientShort).join(", ");
+        const when = new Date(m.sent_at);
+        const files = m.attachments?.length ? ` · 📎 ${m.attachments.length === 1 ? "קובץ" : `${m.attachments.length} קבצים`}` : "";
+        return (
+          <button key={m.id} type="button" onClick={e => { e.stopPropagation(); onOpenSent(m.id); }}
+            title="הצגת המייל שנשלח"
+            className={`text-right text-[11px] hover:underline ${m.bounced ? "text-amber-700 font-semibold" : "text-slate-500"}`}>
+            {m.bounced ? "⚠ המייל לא נמסר לאחד הנמענים או יותר · " : "✉ "}
+            נשלח ל-{people}{files} · {when.toLocaleDateString("he-IL", { day: "2-digit", month: "2-digit" })} {formatTime(when)}
+          </button>
+        );
+      })}
+      {own && info.draft && (
+        <button type="button" onClick={e => { e.stopPropagation(); onOpenDraft(); }}
+          className="text-right text-[11px] text-blue-700 hover:underline">
+          📝 טיוטת מייל — להמשך כתיבה
+        </button>
+      )}
+    </div>
   );
 }
 

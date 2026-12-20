@@ -30,7 +30,8 @@ export function formatTime(d) {
   return d.toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" });
 }
 
-export function EditorFooter({ editing, onSave, onCancel }) {
+// `extraAction` (optional) sits at the far (left) end — the meeting notes' "✉ שלח מייל".
+export function EditorFooter({ editing, onSave, onCancel, extraAction = null }) {
   const { saving, dirty, savedAt, error } = editing;
   let status = null;
   if (error) {
@@ -56,6 +57,7 @@ export function EditorFooter({ editing, onSave, onCancel }) {
         {dirty ? "ביטול" : "סגירה"}
       </button>
       <div className="text-[11px] min-w-0 flex-1" aria-live="polite">{status}</div>
+      {extraAction}
     </div>
   );
 }

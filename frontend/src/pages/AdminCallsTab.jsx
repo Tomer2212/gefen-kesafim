@@ -50,6 +50,7 @@ export default function AdminCallsTab({ users }) {
         const params = {
           date_from: `${rangeStart}T00:00:00`,
           date_to: `${rangeEnd}T23:59:59`,
+          include_meetings: true,
         };
         if (advisorId) params.advisor_id = advisorId;
         const res = await axios.get("/calls/calls", { params });
@@ -143,7 +144,7 @@ export default function AdminCallsTab({ users }) {
           <p className="text-slate-400 text-sm mb-4">נסה לבחור יום או שבוע אחר, או לשנות את הסינון</p>
         </div>
       ) : (
-        <CallsTable calls={displayedCalls} view={tableView} />
+        <CallsTable calls={displayedCalls} showMeetingColumn view={tableView} />
       )}
     </div>
   );

@@ -4,6 +4,7 @@ import axios from "axios";
 import { supabase } from "../lib/supabase";
 import Sidebar from "../components/Sidebar";
 import PersonalMeetingsTab from "./PersonalMeetingsTab";
+import PersonalHomeTab from "../components/personalHome/PersonalHomeTab";
 import PersonalTasksSection from "../components/personTasks/PersonalTasksSection";
 import PersonalCallsTab from "./PersonalCallsTab";
 import PersonalAttendanceTab from "./PersonalAttendanceTab";
@@ -26,6 +27,7 @@ function formatWorkPhone(p) {
 }
 
 const BASE_TABS = [
+  { id: "home", label: "ראשי" },
   { id: "meetings", label: "פגישות" },
   { id: "tasks", label: "משימות" },
   { id: "calls", label: "שיחות" },
@@ -42,10 +44,10 @@ export default function ProfilePage() {
   const navigate = useNavigate();
   const location = useLocation();
   // ?tab= in the URL (same pattern as AdminPage.jsx) — a page refresh must land back on the
-  // same tab instead of always resetting to "meetings".
+  // same tab instead of always resetting to "ראשי" (the default).
   const [activeTab, setActiveTabState] = useState(() => {
     const t = new URLSearchParams(location.search).get("tab");
-    return TAB_IDS.includes(t) ? t : "meetings";
+    return TAB_IDS.includes(t) ? t : "home";
   });
   function setActiveTab(id) {
     setActiveTabState(id);
@@ -56,9 +58,9 @@ export default function ProfilePage() {
   const [userId, setUserId] = useState(null);
   const [userRole, setUserRole] = useState(null);
   const [loading, setLoading] = useState(true);
-  // Default false so the tab never flashes briefly before we know whether the org has a
-  // calls integration configured at all.
-  const [callsTabEnabled, setCallsTabEnabled] = useState(false);
+  // null (falsy) until known, so the tab never flashes briefly before we know whether the org has
+  // a calls integration configured at all — and "ראשי" can tell "not known yet" from "none".
+  const [callsTabEnabled, setCallsTabEnabled] = useState(null);
 
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
@@ -404,7 +406,7 @@ export default function ProfilePage() {
           </div>
         </div>
 
-        <div className={`mx-auto px-6 pb-10 ${["personal", "connections"].includes(activeTab) ? "max-w-4xl" : activeTab === "meetings" ? "max-w-none" : "max-w-[100rem]"}`}>
+        <div className={`mx-auto px-6 pb-10 ${["personal", "connections"].includes(activeTab) ? "max-w-4xl" : ["meetings", "home"].includes(activeTab) ? "max-w-none" : "max-w-[100rem]"}`}>
           {loading ? (
             <div role="status" aria-label="טוען פרטים" className="flex items-center gap-3 text-slate-400 text-sm">
               <span aria-hidden="true" className="w-4 h-4 border-2 border-slate-200 border-t-slate-500 rounded-full inline-block animate-spin" />
@@ -412,6 +414,10 @@ export default function ProfilePage() {
             </div>
           ) : (
             <>
+              {activeTab === "home" && (
+                <PersonalHomeTab userId={userId} role={userRole} callsEnabled={callsTabEnabled} />
+              )}
+
               {activeTab === "meetings" && (
                 <PersonalMeetingsTab
                   userId={userId}

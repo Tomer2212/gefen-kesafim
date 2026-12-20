@@ -6,6 +6,7 @@ import { supabase } from "../lib/supabase";
 import Sidebar from "../components/Sidebar";
 import FileUpload from "../components/FileUpload";
 import LoadingScreen from "../components/LoadingScreen";
+import { FocusToggleButton } from "../components/rounds/RoundQuadrants";
 import ResultsView from "../components/ResultsView";
 import ClassifyModal from "../components/ClassifyModal";
 import { SchoolSymbolMismatchModal } from "../components/SchoolSymbolMismatchModal";
@@ -2978,6 +2979,33 @@ export default function SchoolPage() {
   const [voicenterEnabled, setVoicenterEnabled] = useState(true);
   const [loading, setLoading] = useState(!location.state?.school);
   const [activeTab, setActiveTab] = useState("info");
+  // The "פרטי בית הספר" section shown alone (like the round dashboard's panels); not saved —
+  // another school or tab starts from the full view, edit mode / year keep it.
+  const [focusedSection, setFocusedSection] = useState(null);
+  useEffect(() => { setFocusedSection(null); }, [schoolId, activeTab]);
+  // User-driven change: the sections above disappear / come back, so keep the user's place —
+  // expanding shows the "back" bar (top of the section), going back shows the section it left.
+  function changeFocusedSection(next) {
+    const prev = focusedSection;
+    setFocusedSection(next);
+    requestAnimationFrame(() => {
+      const el = next
+        ? document.querySelector("[data-section-focus-bar]")
+        : prev && document.querySelector(`[data-section-focus-key="${prev}"]`);
+      el?.scrollIntoView({ block: next ? "nearest" : "center" });
+    });
+  }
+  useEffect(() => {
+    if (!focusedSection) return;
+    const onKey = e => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const t = e.target;
+      if (t?.closest?.("input, textarea, select, [contenteditable='true'], [role='dialog']")) return;
+      changeFocusedSection(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [focusedSection]);
   const [activeSubTab, setActiveSubTab] = useState("tikkon");
   // One "בדיקות"/"יעדים" tab per Gefen account (legacy stage-implied accounts for a school with
   // none saved yet); activeSubTab is the active account's division_type.
@@ -3318,6 +3346,15 @@ export default function SchoolPage() {
   const [saving, setSaving] = useState(false);
   const [triedSave, setTriedSave] = useState(false);
   const [saveError, setSaveError] = useState("");
+  // A failed save may point at a field of a hidden section — show them all again.
+  useEffect(() => { if (saveError) setFocusedSection(null); }, [saveError]);
+  // Edit mode has only some of the sections — a section it lacks can't stay alone on screen.
+  useEffect(() => {
+    if (!isEditing || !focusedSection) return;
+    const inEdit = ["institution", "accompaniment", "contacts"];
+    if (role === "owner" || role === "manager") inEdit.push("advisors");
+    if (!inEdit.includes(focusedSection)) setFocusedSection(null);
+  }, [isEditing, focusedSection, role]);
 
   const [isRequesting, setIsRequesting] = useState(false);
   const [requestForm, setRequestForm] = useState({});
@@ -3573,7 +3610,9 @@ export default function SchoolPage() {
     const formData = new FormData();
     formData.append("file", file);
     formData.append("description", description || "");
-    const { data: created } = await axios.post(`/schools/${schoolId}/files`, formData);
+    const { data: created } = await axios.post(`/schools/${schoolId}/files`, formData, {
+      headers: { "X-Client-Surface": "school_card" },
+    });
     setFilesData(prev => [created, ...(prev || [])]);
   }
 
@@ -3583,7 +3622,12 @@ export default function SchoolPage() {
   }
 
   async function deleteSchoolFile(fileId) {
-    await axios.delete(`/schools/${schoolId}/files/${fileId}`);
+    try {
+      await axios.delete(`/schools/${schoolId}/files/${fileId}`, { headers: { "X-Client-Surface": "school_card" } });
+    } catch (err) {
+      // Already deleted (another user / another tab) — the file is gone, so just drop the row.
+      if (err?.response?.status !== 404) throw err;
+    }
     setFilesData(prev => (prev || []).filter(f => f.id !== fileId));
   }
 
@@ -4407,6 +4451,29 @@ export default function SchoolPage() {
   function sectionTitle(Icon, text, accentCls = ACCENT_BLUE) {
     return <p className={sectionTitleCls}>{text}{iconBadge(Icon, accentCls)}</p>;
   }
+  // A section shown alone: the others are hidden with CSS (never unmounted — edit drafts and
+  // field state inside them stay), its row turns into one column, and it fills the screen.
+  const sectionHidden = key => (focusedSection && focusedSection !== key ? "hidden" : "");
+  const sectionFocusCls = key => (focusedSection === key ? "min-h-[calc(100vh-220px)]" : "");
+  const rowCls = keys => (!focusedSection ? "grid grid-cols-2 gap-4"
+    : keys.includes(focusedSection) ? "grid grid-cols-1" : "hidden");
+  // "פרטי מוסד" alone: every tile shows, five to a row, no inner scroll.
+  const instFocused = focusedSection === "institution";
+  const instTilesOuterCls = instFocused ? "" : "relative flex-1 min-h-[252px]";
+  const instTilesScrollCls = instFocused ? "" : "absolute inset-0 overflow-y-auto pr-1";
+  const instTilesGridCls = `grid ${instFocused ? "grid-cols-5" : "grid-cols-3"} gap-3`;
+  const focusBtn = (key, title) => (
+    <FocusToggleButton focused={focusedSection === key} title={title} data-section-focus-key={key}
+      onClick={() => changeFocusedSection(focusedSection === key ? null : key)} />
+  );
+  const focusBackBar = focusedSection && (
+    <div data-section-focus-bar="">
+      <button type="button" onClick={() => changeFocusedSection(null)}
+        className="text-xs px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100">
+        חזרה לתצוגה המלאה
+      </button>
+    </div>
+  );
   const colDividerCls = "border-slate-200/80";
   // Elegant outline button (Stripe/Linear-style) for secondary "+ add" actions.
   const outlineBtnCls = "border border-slate-300 hover:border-slate-400 text-slate-700 bg-white text-xs font-semibold px-3.5 py-2 rounded-lg transition-all";
@@ -4815,12 +4882,15 @@ export default function SchoolPage() {
                         setEditForm(f => ({ ...f, advisor_pending_types: types }));
                       }} />
                   )}
+                  {focusBackBar}
                   {/* פרטי מוסד + ליווי side by side at the top of the page */}
-                  <div className="grid grid-cols-2 gap-4">
+                  <div className={rowCls(["institution", "accompaniment"])}>
                   {/* פרטי מוסד card */}
-                  <div className={sectionCardCls}>
+                  <div className={`${sectionCardCls} ${sectionHidden("institution") || "flex"} flex-col ${sectionFocusCls("institution")}`}>
                   <div className={sectionHeaderCls}>
                     {sectionTitle(Building2, "פרטי מוסד")}
+                    <span className="flex items-center gap-1">
+                    {focusBtn("institution", "פרטי מוסד")}
                     {(isRequestMode || canDeleteSchool) && (
                       <div className="relative" ref={editDotsRef}>
                         <button
@@ -4851,15 +4921,18 @@ export default function SchoolPage() {
                         )}
                       </div>
                     )}
+                    </span>
                   </div>
-                  <div className={sectionBodyCls}>
+                  <div className={`${sectionBodyCls} flex-1 flex flex-col`}>
                   {saveError && (
                     <p role="alert" className="text-sm text-red-600 mb-3 text-right">{saveError}</p>
                   )}
 
                   {/* Live data tiles — 3×3 grid, one editable stat-tile per field (scrolls to reveal 2 extra rows) */}
-                  <div className="max-h-[252px] overflow-y-auto pr-1">
-                  <div className="grid grid-cols-3 gap-3">
+                  {/* Fills the card's height — the card stretches with "פרטי ליווי" beside it (e.g. when "תוכניות שהוזנו במערכת הגפן" rows are added), so more tiles show instead of white space. */}
+                  <div className={instTilesOuterCls}>
+                  <div className={instTilesScrollCls}>
+                  <div className={instTilesGridCls}>
                     <div className={`${tileCls} min-w-0`}>
                       <label htmlFor="edit-name" className={`${tileLabelCls} block`}>שם מוסד</label>
                       <input id="edit-name" className={`${editFieldCls(triedSave && !editForm.name, !editForm.name)} truncate`} value={editForm.name}
@@ -5018,14 +5091,14 @@ export default function SchoolPage() {
                     <SchoolProfileFieldTiles form={editForm} setForm={setEditForm} idPrefix="edit"
                       tileCls={tileCls} labelCls={tileLabelCls} fieldCls={editFieldCls} showErrors={triedSave} />
                   </div>
-                  </div>
+                  </div></div>
                   </div>
                   </div>
 
                   {/* ליווי — top 3-column grid only; the per-service-type advisor editor
                       below it moved into its own separate "יועצים מלווים" card. */}
-                  {(role === "owner" || role === "manager" || role === "advisor") && <div className={sectionCardCls}>
-                    <div className={sectionHeaderCls}>{sectionTitle(Handshake, "פרטי ליווי", ACCENT_EMERALD)}</div>
+                  {(role === "owner" || role === "manager" || role === "advisor") && <div className={`${sectionCardCls} ${sectionHidden("accompaniment")} ${sectionFocusCls("accompaniment")}`}>
+                    <div className={sectionHeaderCls}>{sectionTitle(Handshake, "פרטי ליווי", ACCENT_EMERALD)}{focusBtn("accompaniment", "פרטי ליווי")}</div>
                     <div className={sectionBodyCls}>
                     <div className="grid grid-cols-3 gap-3">
                       {(role === "owner" || role === "manager") && (
@@ -5124,11 +5197,12 @@ export default function SchoolPage() {
                   </div>
 
                   {/* אנשי קשר + יועצים מלווים side by side; אנשי קשר מימין, יועצים מלווים משמאלו */}
-                  <div className="grid grid-cols-2 gap-4">
+                  <div className={rowCls(["contacts", "advisors"])}>
                   {/* אנשי קשר card */}
-                  <div className={sectionCardCls}>
+                  <div className={`${sectionCardCls} ${sectionHidden("contacts")} ${sectionFocusCls("contacts")}`}>
                   <div className={sectionHeaderCls}>
                     {sectionTitle(Phone, "אנשי קשר", ACCENT_INDIGO)}
+                    {focusBtn("contacts", "אנשי קשר")}
                   </div>
                   <div className={sectionBodyCls}>
                     {(() => {
@@ -5394,8 +5468,8 @@ export default function SchoolPage() {
                   {/* יועצים מלווים — per-service-type advisor editor (גפן/שוטף/מחוז), split
                       out into its own card, mirroring display mode's separate card. */}
                   {(role === "owner" || role === "manager") && (
-                  <div className={sectionCardCls}>
-                    <div className={sectionHeaderCls}>{sectionTitle(UsersRound, "יועצים מלווים", ACCENT_VIOLET)}</div>
+                  <div className={`${sectionCardCls} ${sectionHidden("advisors")} ${sectionFocusCls("advisors")}`}>
+                    <div className={sectionHeaderCls}>{sectionTitle(UsersRound, "יועצים מלווים", ACCENT_VIOLET)}{focusBtn("advisors", "יועצים מלווים")}</div>
                     <div className={sectionBodyCls}>
                       <div className="grid grid-cols-3 gap-4">
                         {TYPED_SERVICE_TYPES.map(({ key, label }, idx) => {
@@ -5489,19 +5563,23 @@ export default function SchoolPage() {
                 ) : (
                 /* ─── DISPLAY MODE ─── */
                 <div className="space-y-10">
+                  {focusBackBar}
                   {/* פרטי מוסד + ליווי side by side at the top of the page */}
-                  <div className="grid grid-cols-2 gap-4">
+                  <div className={rowCls(["institution", "accompaniment"])}>
                   {/* פרטי מוסד card */}
-                  <div className={sectionCardCls}>
+                  <div className={`${sectionCardCls} ${sectionHidden("institution") || "flex"} flex-col ${sectionFocusCls("institution")}`}>
                   {/* Header */}
                   <div className={sectionHeaderCls}>
                     {sectionTitle(Building2, "פרטי מוסד")}
+                    {focusBtn("institution", "פרטי מוסד")}
                   </div>
-                  <div className={sectionBodyCls}>
+                  <div className={`${sectionBodyCls} flex-1 flex flex-col`}>
 
                   {/* Live data tiles — 3×3 grid, one stat-tile per field (scrolls to reveal 2 extra rows) */}
-                  <div className="max-h-[252px] overflow-y-auto pr-1">
-                  <div className="grid grid-cols-3 gap-3">
+                  {/* Fills the card's height — the card stretches with "פרטי ליווי" beside it (e.g. when "תוכניות שהוזנו במערכת הגפן" rows are added), so more tiles show instead of white space. */}
+                  <div className={instTilesOuterCls}>
+                  <div className={instTilesScrollCls}>
+                  <div className={instTilesGridCls}>
                     <div className={`${tileCls} min-w-0`}>
                       <p className={tileLabelCls}>שם מוסד</p>
                       <p className={`${tileValueCls} truncate`} title={school?.name || undefined}>{school?.name || "—"}</p>
@@ -5582,13 +5660,13 @@ export default function SchoolPage() {
                       <p className={tileValueCls}>{school?.founded_year ?? "—"}</p>
                     </div>
                   </div>
-                  </div>
+                  </div></div>
                   </div>
                   </div>
 
                   {/* ליווי section — same 3-column label/value grid format as פרטי מוסד */}
-                  <div className={sectionCardCls}>
-                    <div className={sectionHeaderCls}>{sectionTitle(Handshake, "פרטי ליווי", ACCENT_EMERALD)}</div>
+                  <div className={`${sectionCardCls} ${sectionHidden("accompaniment")} ${sectionFocusCls("accompaniment")}`}>
+                    <div className={sectionHeaderCls}>{sectionTitle(Handshake, "פרטי ליווי", ACCENT_EMERALD)}{focusBtn("accompaniment", "פרטי ליווי")}</div>
                     <div className={sectionBodyCls}>
                     <div className="grid grid-cols-3 gap-3">
                       <div className={tileCls}>
@@ -5665,10 +5743,10 @@ export default function SchoolPage() {
                   </div>
 
                   {/* אנשי קשר + יועצים מלווים side by side; אנשי קשר מימין, יועצים מלווים משמאלו */}
-                  <div className="grid grid-cols-2 gap-4">
+                  <div className={rowCls(["contacts", "advisors"])}>
                   {/* אנשי קשר card */}
-                  <div className={sectionCardCls}>
-                    <div className={sectionHeaderCls}>{sectionTitle(Phone, "אנשי קשר", ACCENT_INDIGO)}</div>
+                  <div className={`${sectionCardCls} ${sectionHidden("contacts")} ${sectionFocusCls("contacts")}`}>
+                    <div className={sectionHeaderCls}>{sectionTitle(Phone, "אנשי קשר", ACCENT_INDIGO)}{focusBtn("contacts", "אנשי קשר")}</div>
                     <div className={sectionBodyCls}>
                     {(() => {
                       const activeSlots = slotsForSchool(school, yearAdminData.service_type);
@@ -5835,8 +5913,8 @@ export default function SchoolPage() {
 
                   {/* Per-service-type read-only columns: 3 columns side by side (גפן/שוטף/
                       מחוז), each with יועץ מלווה / הקצאת פגישות / זמן לפגישה stacked below. */}
-                  <div className={sectionCardCls}>
-                    <div className={sectionHeaderCls}>{sectionTitle(UsersRound, "יועצים מלווים", ACCENT_VIOLET)}</div>
+                  <div className={`${sectionCardCls} ${sectionHidden("advisors")} ${sectionFocusCls("advisors")}`}>
+                    <div className={sectionHeaderCls}>{sectionTitle(UsersRound, "יועצים מלווים", ACCENT_VIOLET)}{focusBtn("advisors", "יועצים מלווים")}</div>
                     <div className={sectionBodyCls}>
                     <div className="grid grid-cols-3 gap-4">
                       {TYPED_SERVICE_TYPES.map(({ key, label }) => (
@@ -5886,11 +5964,12 @@ export default function SchoolPage() {
 
                   {/* הערות + קבצים — visible to everyone (including advisors); side by side
                       instead of stacked to take up less vertical space */}
-                  <div className="grid grid-cols-2 gap-4">
-                    <div className={sectionCardCls}>
+                  <div className={rowCls(["notes", "files"])}>
+                    <div className={`${sectionCardCls} ${sectionHidden("notes")} ${sectionFocusCls("notes")}`}>
                         {notesData && (
                           <NotesThread
                             title={<>הערות{iconBadge(MessageSquareText, ACCENT_AMBER)}</>}
+                            headerAction={focusBtn("notes", "הערות")}
                             groups={notesData.general || []}
                             currentUser={currentUser}
                             onCreate={content => createSchoolNote("general", null, content)}
@@ -5900,10 +5979,11 @@ export default function SchoolPage() {
                         )}
                     </div>
 
-                    <div className={sectionCardCls}>
+                    <div className={`${sectionCardCls} ${sectionHidden("files")} ${sectionFocusCls("files")}`}>
                         {filesData && (
                           <FilesThread
                             title={<>קבצים{iconBadge(Folder, ACCENT_AMBER)}</>}
+                            headerAction={focusBtn("files", "קבצים")}
                             files={filesData}
                             currentUser={currentUser}
                             onUpload={uploadSchoolFile}
@@ -5917,8 +5997,8 @@ export default function SchoolPage() {
 
                   {/* הערות רבעוניות — manager/owner only */}
                   {(role === "owner" || role === "manager") && (
-                    <div className={sectionCardCls}>
-                      <div className={sectionHeaderCls}>{sectionTitle(CalendarDays, "הערות רבעוניות", ACCENT_AMBER)}</div>
+                    <div className={`${sectionCardCls} ${sectionHidden("quarterly")} ${sectionFocusCls("quarterly")}`}>
+                      <div className={sectionHeaderCls}>{sectionTitle(CalendarDays, "הערות רבעוניות", ACCENT_AMBER)}{focusBtn("quarterly", "הערות רבעוניות")}</div>
                       <div className={sectionBodyCls}>
                       {notesData && (
                         <div className="overflow-x-auto">
@@ -6150,7 +6230,7 @@ export default function SchoolPage() {
                   <p className="text-slate-400 text-sm">בטווח שנת הלימודים הנבחרת לא נמצאו שיחות עם אנשי הקשר של בית הספר</p>
                 </div>
               ) : (
-                <CallsTable calls={calls} hideSchoolColumn canManage={canRemoveCallFromSchool} schoolId={schoolId} />
+                <CallsTable calls={calls} hideSchoolColumn canManage={canRemoveCallFromSchool} schoolId={schoolId} cardName={school?.name} />
               )}
             </div>
           )}

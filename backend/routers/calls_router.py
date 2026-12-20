@@ -273,27 +273,32 @@ def _get_manual_school_overrides(org_id: str, call_ids: list[str]) -> tuple[dict
       tab: it never touches the underlying call/AI data, never affects any other school's
       tab, and never affects the admin "ניהול-שיחות" table, which always shows every call
       regardless of any school's exclusion.
-    Returns (linked_by_call_id, excluded_by_call_id), each call_id -> list of school_ids."""
+    Returns (linked_by_call_id, excluded_by_call_id, link_owners): the first two call_id -> list
+    of school_ids; link_owners call_id -> {school_id: linked_by} of the 'linked' rows (who may
+    undo them — see _can_undo_link)."""
     if not call_ids:
-        return {}, {}
+        return {}, {}, {}
     try:
         db = get_admin_client()
         rows = (
             db.table("calls_call_school_links")
-            .select("call_id, school_id, state")
+            .select("call_id, school_id, state, linked_by")
             .eq("org_id", org_id)
             .in_("call_id", call_ids)
             .execute()
         ).data or []
         linked: dict = {}
         excluded: dict = {}
+        owners: dict = {}
         for r in rows:
             target = excluded if r.get("state") == "excluded" else linked
             target.setdefault(r["call_id"], []).append(r["school_id"])
-        return linked, excluded
+            if r.get("state") != "excluded":
+                owners.setdefault(r["call_id"], {})[r["school_id"]] = r.get("linked_by")
+        return linked, excluded, owners
     except Exception as exc:
         logger.warning("calls: manual school overrides lookup failed (non-fatal): %s", exc)
-        return {}, {}
+        return {}, {}, {}
 
 
 def _linked_card_names(org_id: str, school_ids: set) -> dict:
@@ -375,6 +380,9 @@ def _resolve_contact_for_call(contact_map: dict, profile_phone_map: dict, resolu
             "contact_name": chosen["name"] if chosen else (resolution.get("resolved_contact_name") or resolution.get("contact_name")),
             "contact_role": chosen["role"] if chosen else resolution.get("resolved_contact_role"),
             "school_id": resolved_id,
+            # Not a certain match: someone answered "which school?" (perhaps by a manual link).
+            # One school with several people on the number is certain — only the person was asked.
+            "school_from_resolution": len(_unique_schools(options)) > 1,
             "school_name": chosen["school_name"] if chosen else None,
             "pending_school_resolution": False,
             "candidate_schools": None,
@@ -955,7 +963,7 @@ def _enrich_raw_calls(org_id: str, provider: str, raw_calls: list[dict]) -> list
     contact_map = _build_contact_map(org_id)
     profile_phone_map = _build_profile_phone_map(org_id)
     resolutions_by_call_id = _get_call_resolutions(org_id, call_ids)
-    manual_links_by_call_id, manual_exclusions_by_call_id = _get_manual_school_overrides(org_id, call_ids)
+    manual_links_by_call_id, manual_exclusions_by_call_id, link_owners_by_call_id = _get_manual_school_overrides(org_id, call_ids)
     linked_card_by_id = _linked_card_names(org_id, {sid for ids in manual_links_by_call_id.values() for sid in ids})
 
     calls = []
@@ -991,6 +999,9 @@ def _enrich_raw_calls(org_id: str, provider: str, raw_calls: list[dict]) -> list
             "linked_school_ids": manual_links_by_call_id.get(call_id, []),
             # Names of the manually linked cards, for the "שם מוסד" column.
             "linked_schools": [linked_card_by_id[sid] for sid in manual_links_by_call_id.get(call_id, []) if sid in linked_card_by_id],
+            # school_id -> who linked it (mark_unlinkable decides from it who may undo the link).
+            "link_owners": link_owners_by_call_id.get(call_id, {}),
+            "school_from_resolution": bool(contact.get("school_from_resolution")),
             "excluded_school_ids": manual_exclusions_by_call_id.get(call_id, []),
             # Kept as representative_code/representative_name in the response (rather than
             # agent_key/agent_label) so the existing frontend keeps working unmodified.
@@ -1057,6 +1068,44 @@ def collapse_school_calls(calls: list[dict]) -> list[dict]:
         {**c, "mirror_call_ids": dropped.get(c["call_id"], []), "counted_seconds": seconds[c["call_id"]]}
         for c in kept
     ]
+
+
+def _can_undo_link(user: dict, linked_by) -> bool:
+    """"הסר שיוך שיחה": owners/managers undo any manual link of the org, anyone else only their own."""
+    return user["role"] in _MANAGER_ROLES or (bool(linked_by) and linked_by == user["id"])
+
+
+def _certainly_matched(call: dict, school_id: str) -> bool:
+    """The call belongs to the card by its contact numbers alone — undoing a manual link would
+    change nothing there, so it isn't offered."""
+    return call.get("school_id") == school_id and not call.get("school_from_resolution")
+
+
+def mark_unlinkable(calls: list[dict], user: dict) -> list[dict]:
+    """Personal area: each card in `linked_schools` gets `can_unlink` for this user."""
+    for c in calls:
+        owners = c.get("link_owners") or {}
+        c["linked_schools"] = [
+            {**s, "can_unlink": s["id"] in owners and _can_undo_link(user, owners[s["id"]]) and not _certainly_matched(c, s["id"])}
+            for s in (c.get("linked_schools") or [])
+        ]
+    return calls
+
+
+def mark_school_unlinkable(calls: list[dict], school_calls: list[dict], user: dict, school_id: str) -> list[dict]:
+    """A card's calls tab (`calls` = collapse_school_calls of `school_calls`): `unlink_call_ids` =
+    the records of the row (itself + its mirrors) that are manually linked to this card, when the
+    user may undo every one of them and no record belongs to the card by its numbers — otherwise
+    the row would stay after the undo. Empty = no "הסר שיוך שיחה"."""
+    by_id = {c["call_id"]: c for c in school_calls}
+    for c in calls:
+        records = [by_id[i] for i in [c["call_id"], *(c.get("mirror_call_ids") or [])] if i in by_id]
+        linked = [r for r in records if school_id in (r.get("link_owners") or {})]
+        ok = bool(linked) and not any(_certainly_matched(r, school_id) for r in records) and all(
+            _can_undo_link(user, r["link_owners"][school_id]) for r in linked
+        )
+        c["unlink_call_ids"] = [r["call_id"] for r in linked] if ok else []
+    return calls
 
 
 # Fields of a provider call (before enrichment) kept on a manual link — see _pull_school_calls.
@@ -1229,12 +1278,19 @@ def list_calls(
     date_from: str,
     date_to: str,
     advisor_id: str | None = None,
+    include_meetings: bool = False,
 ):
+    """include_meetings: ניהול → שיחות's "שיוך לפגישה" column (ביצועים doesn't need it)."""
     _require_manager(user)
     _require_span_within(date_from, date_to, _ADMIN_CALLS_MAX_SPAN_DAYS, "ניתן להציג עד שבוע אחד בכל פעם")
     result = _pull_org_calls(user["org_id"], date_from, date_to)
+    org_calls = result["calls"]
     if advisor_id:
-        result["calls"] = [c for c in result["calls"] if c["advisor_id"] == advisor_id]
+        result["calls"] = [c for c in org_calls if c["advisor_id"] == advisor_id]
+    if include_meetings:
+        # Mirrors are looked up among all the org's calls, so a colleague's linked record
+        # is still found when the list is filtered to one advisor.
+        result["calls"] = _with_linked_meetings(user["org_id"], result["calls"], org_calls)
     return result
 
 
@@ -1267,7 +1323,7 @@ def list_my_calls(
         c for c in result["calls"]
         if c["advisor_id"] == user["id"] or user["id"] in (c.get("handler_ids") or [])
     ]
-    calls = _with_linked_meetings(user["org_id"], calls, result["calls"])
+    calls = mark_unlinkable(_with_linked_meetings(user["org_id"], calls, result["calls"]), user)
     return {"calls": calls, "calls_enabled": True}
 
 
@@ -1279,19 +1335,21 @@ _LINKED_MEETING_SELECT = (
 
 
 def _with_linked_meetings(org_id: str, calls: list[dict], org_calls: list[dict]) -> list[dict]:
-    """Adds `linked_meeting` (the meeting a call counts in, or None) for the personal area's
-    "שיוך לפגישה" column. An internal call is two provider records and only one of them is
-    linked (meeting_call_links is unique per call), so a call whose own record isn't linked
-    shows its mirror's meeting (`via_mirror` + the colleague's name). Non-fatal."""
+    """Adds `linked_meeting` (the meeting a call counts in, or None) for the "שיוך לפגישה"
+    column (אזור אישי + ניהול → שיחות). An internal call is two provider records and only one
+    of them is linked (meeting_call_links is unique per call), so a call whose own record isn't
+    linked shows its mirror's meeting (`via_mirror` + the colleague's name). Non-fatal."""
     out = [{**c, "linked_meeting": None} for c in calls]
     if not calls:
         return out
     try:
         db = get_admin_client()
         mirrors = {}
+        # Only records with both side keys can be mirrors (is_mirror) — keeps an org-wide week cheap.
+        internal = [o for o in org_calls if o.get("own_key") and o.get("other_key")]
         for c in calls:
             if c.get("counterpart_user_id"):
-                twin = call_conversations.find_mirror(c, org_calls)
+                twin = call_conversations.find_mirror(c, internal)
                 if twin:
                     mirrors[c["call_id"]] = twin
         ids = list({c["call_id"] for c in calls} | {t["call_id"] for t in mirrors.values()})
@@ -1317,7 +1375,7 @@ def _with_linked_meetings(org_id: str, calls: list[dict], org_calls: list[dict])
                     for p in db.table("profiles").select("id, full_name, email").in_("id", advisor_ids).execute().data or []
                 }
             except Exception as exc:
-                logger.warning("my-calls: advisor names for linked meetings failed (non-fatal): %s", exc)
+                logger.warning("linked meetings: advisor names failed (non-fatal): %s", exc)
 
         for c in out:
             twin = mirrors.get(c["call_id"])
@@ -1334,7 +1392,7 @@ def _with_linked_meetings(org_id: str, calls: list[dict], org_calls: list[dict])
                 "mirror_advisor_name": ((twin or {}).get("advisor_profile") or {}).get("full_name") if via_mirror else None,
             }
     except Exception as exc:
-        logger.warning("my-calls: linked meetings enrichment failed (non-fatal): %s", exc)
+        logger.warning("linked meetings enrichment failed (non-fatal): %s", exc)
     return out
 
 
@@ -1368,9 +1426,39 @@ def _find_call_on_day(org_id: str, call_id: str, call_time_iso: str) -> tuple[di
     return next((c for c in day_calls if c.get("call_id") == call_id), None), day_calls
 
 
-def _close_prompt_answered_by_link(db, org_id: str, call_id: str, school_id: str, user_id: str) -> None:
+def _write_manual_link(db, org_id: str, call_id: str, school_id: str, user_id: str,
+                       extra: dict | None = None, answered_resolution_id: str | None = None) -> tuple[bool, str | None]:
+    """Writes the manual 'linked' row of (call, card). A link that already exists keeps its
+    linker — nobody takes over a colleague's link, and with it the right to undo it; only
+    `extra` (time/snapshot) is refreshed. A link over an exclusion remembers it
+    (previous_state), so undoing the link hides the call again. Returns (made by this call,
+    who the link belongs to)."""
+    existing = (
+        db.table("calls_call_school_links").select("id, state, linked_by")
+        .eq("org_id", org_id).eq("call_id", call_id).eq("school_id", school_id).limit(1).execute()
+    ).data or []
+    if existing and existing[0].get("state") == "linked":
+        if extra:
+            db.table("calls_call_school_links").update(extra).eq("id", existing[0]["id"]).execute()
+        return False, existing[0].get("linked_by")
+    db.table("calls_call_school_links").upsert({
+        "org_id": org_id,
+        "call_id": call_id,
+        "school_id": school_id,
+        "linked_by": user_id,
+        "linked_at": datetime.now(timezone.utc).isoformat(),
+        "state": "linked",
+        "previous_state": "excluded" if existing else None,
+        "answered_resolution_id": answered_resolution_id,
+        **(extra or {}),
+    }, on_conflict="org_id,call_id,school_id").execute()
+    return True, user_id
+
+
+def _close_prompt_answered_by_link(db, org_id: str, call_id: str, school_id: str, user_id: str) -> str | None:
     """A manual link that answers the call's open "which school?" question closes it, so its
     popup/bell stop asking: any school answers an 'unknown' one, a candidate an 'ambiguous' one.
+    Returns the closed question's id (kept on the link, so undoing the link reopens it).
     Non-fatal — the link itself is already saved."""
     try:
         rows = (
@@ -1379,11 +1467,11 @@ def _close_prompt_answered_by_link(db, org_id: str, call_id: str, school_id: str
             .limit(1).execute()
         ).data or []
         if not rows:
-            return
+            return None
         resolution = rows[0]
         if (resolution.get("kind") or "ambiguous") != "unknown":
             if school_id not in [s.get("id") for s in (resolution.get("candidate_schools") or [])]:
-                return
+                return None
         now_iso = datetime.now(timezone.utc).isoformat()
         updated = (
             db.table("calls_call_contact_resolutions")
@@ -1392,8 +1480,10 @@ def _close_prompt_answered_by_link(db, org_id: str, call_id: str, school_id: str
         ).data
         if updated:
             _mark_call_notifications_read(db, call_id, _resolution_readers(resolution, user_id), now_iso)
+            return resolution["id"]
     except Exception as exc:
         logger.warning("link_call_school: closing the open prompt failed (non-fatal): %s", exc)
+    return None
 
 
 def _already_counted_via(org_id: str, call_id: str, body: LinkCallSchoolIn, day_calls: list[dict] | None) -> str | None:
@@ -1471,14 +1561,7 @@ def link_call_school(
     for attempt in range(2):
         try:
             db = get_admin_client()
-            db.table("calls_call_school_links").upsert({
-                "org_id": user["org_id"],
-                "call_id": call_id,
-                "school_id": body.school_id,
-                "linked_by": user["id"],
-                "state": "linked",
-                **_link_time_fields(call),
-            }, on_conflict="org_id,call_id,school_id").execute()
+            created, owner = _write_manual_link(db, user["org_id"], call_id, body.school_id, user["id"], _link_time_fields(call))
             break
         except Exception as exc:
             if attempt == 0:
@@ -1488,7 +1571,13 @@ def link_call_school(
                 logger.error("link_call_school failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
 
-    _close_prompt_answered_by_link(get_admin_client(), user["org_id"], call_id, body.school_id, user["id"])
+    answered_id = _close_prompt_answered_by_link(get_admin_client(), user["org_id"], call_id, body.school_id, user["id"])
+    if created and answered_id:
+        try:
+            get_admin_client().table("calls_call_school_links").update({"answered_resolution_id": answered_id}) \
+                .eq("org_id", user["org_id"]).eq("call_id", call_id).eq("school_id", body.school_id).execute()
+        except Exception as exc:
+            logger.warning("link_call_school: recording the answered prompt failed (non-fatal): %s", exc)
     counted_via = _already_counted_via(user["org_id"], call_id, body, day_calls)
 
     if body.call_time:
@@ -1500,7 +1589,8 @@ def link_call_school(
         # After the response: a manager's link would otherwise wait on the provider pull.
         background_tasks.add_task(_after_manual_school_attribution, user["org_id"], body.school_id, body.call_time, day_calls)
 
-    return {"ok": True, "already_counted_via": counted_via}
+    # A link a colleague made before stays theirs — this user may then not undo it ("הסר שיוך שיחה").
+    return {"ok": True, "already_counted_via": counted_via, "can_unlink": _can_undo_link(user, owner)}
 
 
 class ExcludeCallSchoolIn(BaseModel):
@@ -1571,6 +1661,175 @@ def exclude_call_from_school(
         logger.warning("exclude_call_from_school: meeting update failed (non-fatal): %s", exc)
 
     return {"ok": True}
+
+
+class UnlinkCallSchoolIn(BaseModel):
+    school_id: str
+    # The same conversation's other records linked to this card (mark_school_unlinkable) —
+    # undone with it, or the twin would keep the row in the tab.
+    mirror_call_ids: list[str] = Field(default_factory=list, max_length=10)
+    # Only picks the day whose meetings are recomputed when the link has no stored time.
+    call_time: str | None = None
+
+
+def _within_seconds(a_iso, b_iso, seconds: int) -> bool:
+    try:
+        a, b = (datetime.fromisoformat(str(x).replace("Z", "+00:00")) for x in (a_iso, b_iso))
+    except ValueError:
+        return False
+    return abs((a - b).total_seconds()) <= seconds
+
+
+def _reopen_prompt_answered_by_link(db, org_id: str, call_id: str, school_id: str, link: dict) -> dict | None:
+    """Undoing a link that answered the call's "which school?" question asks it again — unless
+    another manual link of the call still answers it. A link without answered_resolution_id (made
+    before it was recorded, or one that closed nothing): an 'unknown' question resolved to this
+    card (only a link answers one), or an 'ambiguous' one the same user resolved to it within
+    seconds of the link — the link closed it; an answer given in the popup stays. Returns the
+    reopened question, or None. Non-fatal."""
+    try:
+        rows = (
+            db.table("calls_call_contact_resolutions").select("id, kind, resolved_school_id, resolved_by, resolved_at, candidate_schools")
+            .eq("org_id", org_id).eq("call_id", call_id).limit(1).execute()
+        ).data or []
+        if not rows or rows[0].get("resolved_school_id") != school_id:
+            return None
+        resolution = rows[0]
+        kind = resolution.get("kind") or "ambiguous"
+        if link.get("answered_resolution_id"):
+            if link["answered_resolution_id"] != resolution["id"]:
+                return None
+        elif kind != "unknown" and not (
+            resolution.get("resolved_by") == link.get("linked_by")
+            and _within_seconds(link.get("linked_at"), resolution.get("resolved_at"), 60)
+        ):
+            return None
+        others = [
+            r["school_id"] for r in (
+                db.table("calls_call_school_links").select("school_id")
+                .eq("org_id", org_id).eq("call_id", call_id).eq("state", "linked").execute()
+            ).data or []
+        ]
+        candidates = {s.get("id") for s in (resolution.get("candidate_schools") or [])}
+        still_answered = bool(others) if kind == "unknown" else any(o in candidates for o in others)
+        if still_answered:
+            return None
+        reopened = (
+            db.table("calls_call_contact_resolutions").update({
+                "resolved_school_id": None, "resolved_by": None, "resolved_at": None,
+                "resolved_contact_name": None, "resolved_contact_role": None,
+            }).eq("id", resolution["id"]).eq("resolved_school_id", school_id).execute()
+        ).data
+        return resolution if reopened else None
+    except Exception as exc:
+        logger.warning("unlink_call_school: reopening the prompt failed (non-fatal): %s", exc)
+        return None
+
+
+def _after_unlink(org_id: str, call_ids: list[str], school_id: str, call_time_iso) -> None:
+    """The cards the call still belongs to (by its numbers, or other links) get it back on that
+    day's meeting — the undo removed it from the card's meeting. The card itself too: the other
+    side's record of the same conversation may still be linked to it (an internal call), and the
+    meeting must keep counting it through that record. Non-fatal."""
+    date_str = _call_date_il(call_time_iso)
+    if not date_str:
+        return
+    try:
+        day_calls = _pull_org_calls(org_id, f"{date_str}T00:00:00", f"{date_str}T23:59:59")["calls"]
+        school_ids = {school_id} | {
+            sid for c in day_calls if c.get("call_id") in call_ids
+            for sid in [c.get("school_id"), *(c.get("linked_school_ids") or [])]
+            if sid and sid not in (c.get("excluded_school_ids") or [])
+        }
+        for sid in school_ids:
+            _after_manual_school_attribution(org_id, sid, call_time_iso, day_calls)
+    except Exception as exc:
+        logger.warning("unlink_call_school: re-attribution failed (non-fatal): %s", exc)
+
+
+@router.post("/calls/{call_id}/unlink-school")
+def unlink_call_school(
+    call_id: str,
+    body: UnlinkCallSchoolIn,
+    user: Annotated[dict, Depends(get_current_user)],
+    background_tasks: BackgroundTasks,
+):
+    """"הסר שיוך שיחה": undoes a manual link of a call to a card (a "שייך שיחה" or an "unknown
+    number" answer) — back to how it was before: the row is removed (or hidden again, when the
+    link was made over an exclusion), the question it answered is asked again, and the card's
+    meeting stops counting the call. Owners/managers undo any link of the org, anyone else only
+    links they made. A certain (contact-number) match is never a link, so it can't be undone."""
+    call_ids = list(dict.fromkeys([call_id, *body.mirror_call_ids]))
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            links = (
+                db.table("calls_call_school_links")
+                .select("id, call_id, linked_by, linked_at, state, previous_state, answered_resolution_id, call_time")
+                .eq("org_id", user["org_id"]).eq("school_id", body.school_id).in_("call_id", call_ids)
+                .eq("state", "linked").execute()
+            ).data or []
+            break
+        except Exception as exc:
+            if attempt == 0:
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("unlink_call_school failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+
+    if not any(l["call_id"] == call_id for l in links):
+        raise HTTPException(status_code=404, detail="השיוך לא נמצא — ייתכן שכבר הוסר")
+    if not all(_can_undo_link(user, l.get("linked_by")) for l in links):
+        raise HTTPException(status_code=403, detail="ניתן להסיר רק שיוך שביצעת בעצמך")
+
+    removed = []
+    for link in links:
+        try:
+            db = get_admin_client()
+            q = db.table("calls_call_school_links")
+            if link.get("previous_state") == "excluded":
+                q = q.update({"state": "excluded", "previous_state": None, "answered_resolution_id": None})
+            else:
+                q = q.delete()
+            if q.eq("id", link["id"]).eq("state", "linked").execute().data:
+                removed.append(link)
+        except Exception as exc:
+            logger.error("unlink_call_school: removing link %s failed: %s", link["id"], exc, exc_info=True)
+            raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    if not removed:
+        raise HTTPException(status_code=404, detail="השיוך לא נמצא — ייתכן שכבר הוסר")
+
+    db = get_admin_client()
+    reopened = None
+    for link in removed:
+        reopened = _reopen_prompt_answered_by_link(db, user["org_id"], link["call_id"], body.school_id, link) or reopened
+
+    # The card's meeting stops counting it (same as exclude-from-school).
+    removed_ids = [l["call_id"] for l in removed]
+    try:
+        from routers.schools_router import _recompute_meeting_aggregates
+        dropped = (
+            db.table("meeting_call_links").delete()
+            .eq("org_id", user["org_id"]).eq("school_id", body.school_id).in_("call_id", removed_ids).execute()
+        ).data or []
+        for mid in {r["meeting_id"] for r in dropped}:
+            _recompute_meeting_aggregates(db, mid)
+    except Exception as exc:
+        logger.warning("unlink_call_school: meeting update failed (non-fatal): %s", exc)
+
+    call_time = next((l["call_time"] for l in removed if l.get("call_time")), None) or body.call_time
+    if call_time:
+        background_tasks.add_task(_after_unlink, user["org_id"], removed_ids, body.school_id, call_time)
+    # What the row shows again: an ambiguous call "ממתין לשיוך" (with its candidates, so a new
+    # link answers it); an unknown number nothing — its popup asks again.
+    ambiguous = bool(reopened) and (reopened.get("kind") or "ambiguous") != "unknown"
+    return {
+        "ok": True,
+        "prompt_reopened": bool(reopened),
+        "pending_school_resolution": ambiguous,
+        "candidate_schools": (reopened.get("candidate_schools") or []) if ambiguous else [],
+    }
 
 
 class ResolveCallContactSchoolIn(BaseModel):
@@ -1667,15 +1926,12 @@ def resolve_call_contact_school(
                 # Unknown numbers have no contact_map entry to flow through — persist the
                 # school attribution as a manual per-call link (same mechanism as the admin
                 # "שייך שיחה לבית ספר" action).
-                db.table("calls_call_school_links").upsert({
-                    "org_id": user["org_id"],
-                    "call_id": call_id,
-                    "school_id": body.school_id,
-                    "linked_by": user["id"],
-                    "state": "linked",
+                _write_manual_link(
+                    db, user["org_id"], call_id, body.school_id, user["id"],
                     # Server-stored from the provider at scan time (never from the client).
-                    **({"call_time": resolution["call_time"]} if resolution.get("call_time") else {}),
-                }, on_conflict="org_id,call_id,school_id").execute()
+                    {"call_time": resolution["call_time"]} if resolution.get("call_time") else None,
+                    answered_resolution_id=resolution["id"],
+                )
             # Mark the notification tied to this call as read only for the recipient who
             # actually resolved it — other owners/managers notified as a fallback (unmapped
             # line) still see their own copy until they open and act on it themselves.

@@ -75,7 +75,9 @@ import call_conversations
 import meeting_plan
 import client_entities
 import meeting_activity
+import meeting_end_prompts
 import meeting_overlaps
+import offline_work_split
 import shared_meetings
 import overdue_status_alerts
 import school_activity
@@ -7076,6 +7078,7 @@ def get_me(user: Annotated[dict, Depends(get_current_user)]):
         result["can_edit_school_directly"] = _check_permission(db, user, "can_edit_school_directly")
         result["can_request_school_update"] = _check_permission(db, user, "can_request_school_update")
         result["can_delete_own_meetings"] = _check_permission(db, user, "can_delete_own_meetings")
+        result["can_delete_school_files"] = _check_permission(db, user, "can_delete_school_files")
         result["can_invite_users"] = _check_permission(db, user, "can_invite_users")
         result["can_delete_users"] = _check_permission(db, user, "can_delete_users")
         result["can_manage_user_permissions"] = _check_permission(db, user, "can_manage_user_permissions")
@@ -7107,6 +7110,7 @@ def get_me(user: Annotated[dict, Depends(get_current_user)]):
         result["can_edit_school_directly"] = _role in ("owner", "manager")
         result["can_request_school_update"] = _role == "owner" or PERMISSION_DEFAULTS["can_request_school_update"].get(_role, False)
         result["can_delete_own_meetings"] = user.get("role") in ("owner", "manager")
+        result["can_delete_school_files"] = _role == "owner" or PERMISSION_DEFAULTS["can_delete_school_files"].get(_role, False)
         result["can_invite_users"] = user.get("role") in ("owner", "manager")
         result["can_delete_users"] = user.get("role") == "owner"
         result["can_manage_user_permissions"] = user.get("role") == "owner"
@@ -9196,6 +9200,7 @@ async def upload_school_file(
     user: Annotated[dict, Depends(get_current_user)],
     file: UploadFile = File(...),
     description: str = Form(""),
+    x_client_surface: Annotated[str | None, Header()] = None,
 ):
     import secrets
     import shutil
@@ -9223,6 +9228,13 @@ async def upload_school_file(
     created = row.data[0]
     created["author_name"] = user.get("full_name")
     created["author_role"] = user.get("role")
+    school_activity.log_school_activity(
+        db, school_id=school_id, org_id=user["org_id"], actor_id=user["id"],
+        source=school_activity.client_surface(x_client_surface), action="file_uploaded",
+        changes={"file": {"from": None, "to": {
+            "file_name": created.get("file_name"), "description": created.get("description"),
+        }}},
+    )
     return created
 
 
@@ -9230,21 +9242,25 @@ class SchoolFileUpdateIn(BaseModel):
     description: str
 
 
-def _get_school_file_author(db, school_id: str, file_id: str) -> tuple[str, str | None, str, str]:
-    existing = db.table("school_files").select("author_id, storage_key, file_name").eq("id", file_id).eq("school_id", school_id).execute()
+def _get_school_file(db, school_id: str, file_id: str) -> tuple[str, str | None, dict]:
+    """(author_id, author_role, row). author_role is None when the author's profile is gone or
+    the lookup failed — every cross-user action treats that as "not allowed"."""
+    existing = (db.table("school_files")
+                .select("author_id, storage_key, file_name, description, created_at")
+                .eq("id", file_id).eq("school_id", school_id).execute())
     if not existing.data:
         raise HTTPException(status_code=404, detail="הקובץ לא נמצא")
-    author_id = existing.data[0]["author_id"]
-    storage_key = existing.data[0]["storage_key"]
-    file_name = existing.data[0]["file_name"]
+    row = existing.data[0]
+    author_id = row["author_id"]
     author_role = None
     try:
-        prof = db.table("profiles").select("role").eq("id", author_id).execute()
+        prof = db.table("profiles").select("role, full_name").eq("id", author_id).execute()
         if prof.data:
             author_role = prof.data[0].get("role")
+            row["author_name"] = prof.data[0].get("full_name")
     except Exception as exc:
         logger.warning("school-files author role lookup failed (fails closed on cross-user actions): %s", exc)
-    return author_id, author_role, storage_key, file_name
+    return author_id, author_role, row
 
 
 def _can_edit_school_file(user: dict, author_id: str, author_role: str | None) -> bool:
@@ -9255,14 +9271,23 @@ def _can_edit_school_file(user: dict, author_id: str, author_role: str | None) -
     return _PARTIAL_UPDATE_ROLE_RANK.get(user["role"], 0) > _PARTIAL_UPDATE_ROLE_RANK.get(author_role, 0)
 
 
-def _can_delete_school_file(user: dict, author_id: str, author_role: str | None) -> bool:
-    if user["role"] not in ("owner", "manager"):
-        return False
-    if user["id"] == author_id:
-        return True
-    if not author_role:
-        return False
-    return _PARTIAL_UPDATE_ROLE_RANK.get(user["role"], 0) > _PARTIAL_UPDATE_ROLE_RANK.get(author_role, 0)
+def _school_file_delete_refusal(db, user: dict, author_id: str, author_role: str | None) -> str | None:
+    """None when the user may delete the file, else the reason (shown to the user).
+    Owner: any file. Otherwise only with can_delete_school_files — a manager deletes files
+    uploaded by managers/advisors (never the owner's; an unknown uploader may have been the
+    owner, so it is refused too), an advisor only their own."""
+    role = user.get("role")
+    if role == "owner":
+        return None
+    if role not in ("manager", "advisor") or not _check_permission(db, user, "can_delete_school_files"):
+        return "אין לך הרשאה למחוק קבצים"
+    if role == "advisor":
+        return None if user["id"] == author_id else "יועץ יכול למחוק רק קבצים שהוא העלה"
+    if user["id"] == author_id or author_role in ("manager", "advisor"):
+        return None
+    if author_role == "owner":
+        return "מנהל לא יכול למחוק קובץ שהבעלים העלה"
+    return "לא ניתן לזהות מי העלה את הקובץ — רק הבעלים יכול למחוק אותו"
 
 
 @router.patch("/{school_id}/files/{file_id}")
@@ -9274,7 +9299,7 @@ def edit_school_file(
 ):
     db = get_admin_client()
     _require_school_in_org(db, user, school_id)
-    author_id, author_role, _storage_key, _file_name = _get_school_file_author(db, school_id, file_id)
+    author_id, author_role, _row = _get_school_file(db, school_id, file_id)
     if not _can_edit_school_file(user, author_id, author_role):
         raise HTTPException(status_code=403, detail="אין הרשאה לערוך קובץ זה")
     from datetime import datetime, timezone
@@ -9291,17 +9316,32 @@ def delete_school_file(
     school_id: str,
     file_id: str,
     user: Annotated[dict, Depends(get_current_user)],
+    x_client_surface: Annotated[str | None, Header()] = None,
 ):
     db = get_admin_client()
     _require_school_in_org(db, user, school_id)
-    author_id, author_role, storage_key, _file_name = _get_school_file_author(db, school_id, file_id)
-    if not _can_delete_school_file(user, author_id, author_role):
-        raise HTTPException(status_code=403, detail="אין הרשאה למחוק קובץ זה")
-    db.table("school_files").delete().eq("id", file_id).eq("school_id", school_id).execute()
+    author_id, author_role, file_row = _get_school_file(db, school_id, file_id)
+    refusal = _school_file_delete_refusal(db, user, author_id, author_role)
+    if refusal:
+        raise HTTPException(status_code=403, detail=refusal)
+    deleted = db.table("school_files").delete().eq("id", file_id).eq("school_id", school_id).execute()
+    if not deleted.data:
+        raise HTTPException(status_code=404, detail="הקובץ כבר נמחק")
     try:
-        db.storage.from_("check-files").remove([storage_key])
+        db.storage.from_("check-files").remove([file_row["storage_key"]])
     except Exception as exc:
         logger.warning("school-files storage cleanup failed (non-fatal, DB row already removed): %s", exc)
+    school_activity.log_school_activity(
+        db, school_id=school_id, org_id=user["org_id"], actor_id=user["id"],
+        source=school_activity.client_surface(x_client_surface), action="file_deleted",
+        changes={"file": {"from": {
+            "file_name": file_row.get("file_name"),
+            "description": file_row.get("description"),
+            "uploaded_by_id": author_id,
+            "uploaded_by_name": file_row.get("author_name"),
+            "uploaded_at": file_row.get("created_at"),
+        }, "to": None}},
+    )
     return {"ok": True}
 
 
@@ -9439,7 +9479,7 @@ def list_school_calls(
     """Calls (from Voicenter) matched to this school's contacts — same visibility as the
     rest of the school card (advisor assigned / restrict_access_to / manager+)."""
     from academic_years import get_academic_year_date_range
-    from routers.calls_router import _pull_school_calls, collapse_school_calls
+    from routers.calls_router import _pull_school_calls, collapse_school_calls, mark_school_unlinkable
 
     for attempt in range(2):
         try:
@@ -9466,7 +9506,8 @@ def list_school_calls(
     date_to = f"{end_date.isoformat()}T23:59:59"
 
     try:
-        calls = collapse_school_calls(_pull_school_calls(user["org_id"], school_id, date_from, date_to))
+        school_calls = _pull_school_calls(user["org_id"], school_id, date_from, date_to)
+        calls = mark_school_unlinkable(collapse_school_calls(school_calls), school_calls, user, school_id)
     except HTTPException as exc:
         if exc.status_code == 400:
             # Calls integration not configured/enabled for this org — friendly empty state, not an error
@@ -9572,11 +9613,11 @@ def _recompute_meeting_aggregates(db, meeting_id: str) -> None:
         calls_start_time = None
         calls_duration_seconds = 0
     activity_before = meeting_activity.fetch_tracked(db, meeting_id)
-    db.table("meetings").update({
+    updated = db.table("meetings").update({
         "calls_start_time": calls_start_time,
         "calls_duration_seconds": calls_duration_seconds,
         "calls_synced_at": datetime.now(timezone.utc).isoformat(),
-    }).eq("id", meeting_id).execute()
+    }).eq("id", meeting_id).execute().data or []
     # Logged only when the call times really changed (no-op recomputes are dropped).
     meeting_activity.log_meeting_activity(
         db, meeting_id=meeting_id, school_id=(activity_before or {}).get("school_id"), org_id=None,
@@ -9584,6 +9625,103 @@ def _recompute_meeting_aggregates(db, meeting_id: str) -> None:
         before=activity_before,
         after={"calls_start_time": calls_start_time, "calls_duration_seconds": calls_duration_seconds},
     )
+    # Every change to a meeting's calls passes here, so offline work reported as one span is
+    # re-split around them (offline_work_split). Non-fatal: the call totals are already saved.
+    # The update returned the row, so a meeting without reported spans costs no extra request.
+    try:
+        if not updated or updated[0].get("offline_work_blocks"):
+            _resplit_offline_work(db, meeting_id)
+    except Exception as exc:
+        logger.warning("offline work re-split failed for meeting %s (non-fatal): %s", meeting_id, exc)
+    if rows and (not updated or updated[0].get("status") == "scheduled"):
+        _complete_meetings_waiting_for_calls(db, meeting_id, rows)
+
+
+def _complete_meetings_waiting_for_calls(db, meeting_id: str, links: list[dict]) -> None:
+    """An advisor answered the end-of-meeting popup "רק השיחות שזוהו" before any call of theirs
+    was linked (meeting_end_prompts.CALLS_PENDING): the first such call completes the meeting —
+    whatever the org's auto-completion setting or the call's length, since the advisor already
+    said the meeting was these calls. Non-fatal."""
+    try:
+        waiting = meeting_end_prompts.waiting_users(db, meeting_id, links)
+        if not waiting:
+            return
+        m = (db.table("meetings").select("school_id, status, auto_complete_blocked")
+             .eq("id", meeting_id).execute().data or [{}])[0]
+        if m.get("status") == "scheduled" and not m.get("auto_complete_blocked"):
+            _apply_meeting_patch(db, waiting[0]["org_id"], m["school_id"], meeting_id, {"status": "completed"},
+                                 actor_type="system", source="auto_complete")
+        for row in waiting:
+            db.table("meeting_end_prompts").update({"answer": "calls_only"}).eq("id", row["id"]).execute()
+    except Exception as exc:
+        logger.warning("completing a meeting waiting for its calls failed (non-fatal) %s: %s", meeting_id, exc)
+
+
+_OFFLINE_MEETING_SELECT = "id, school_id, meeting_date, offline_work_entries, offline_work_blocks"
+
+
+def _offline_lock_key(meeting_id: str) -> str:
+    return f"offline:{meeting_id}"
+
+
+def _meeting_call_link_rows(db, meeting_id: str) -> list[dict]:
+    return db.table("meeting_call_links").select(_CALL_LINK_COUNT_SELECT).eq("meeting_id", meeting_id).execute().data or []
+
+
+def _offline_parts_by_block(entries: list[dict]) -> dict:
+    out: dict = {}
+    for e in entries or []:
+        if e.get("block_id"):
+            out.setdefault(e["block_id"], []).append([e.get("start_time"), e.get("end_time")])
+    return out
+
+
+def _write_offline_work(db, meeting: dict, blocks: list[dict], links: list[dict] | None = None) -> list[dict]:
+    """Saves the meeting's blocks + the entries rebuilt from them. Call under the offline lock."""
+    if links is None:
+        links = _meeting_call_link_rows(db, meeting["id"])
+    entries = offline_work_split.rebuild_entries(
+        meeting.get("offline_work_entries"), blocks, links, meeting.get("meeting_date"))
+    db.table("meetings").update({"offline_work_entries": entries, "offline_work_blocks": blocks or None}).eq("id", meeting["id"]).execute()
+    return entries
+
+
+def _resplit_offline_work(db, meeting_id: str) -> None:
+    """Re-splits the meeting's reported offline spans around its current calls; writes and logs
+    only when a part really changed. A meeting without blocks costs one small read (callers that
+    already know it has none skip the call)."""
+    rows = db.table("meetings").select("offline_work_blocks").eq("id", meeting_id).execute().data or []
+    if not rows or not rows[0].get("offline_work_blocks"):
+        return
+    with booking_lock.booking_locks([_offline_lock_key(meeting_id)]):
+        m_rows = db.table("meetings").select(_OFFLINE_MEETING_SELECT).eq("id", meeting_id).execute().data or []
+        if not m_rows:
+            return
+        meeting = m_rows[0]
+        blocks = meeting.get("offline_work_blocks") or []
+        # Read under the lock: two syncs of one meeting at once must not split by a stale list.
+        links = _meeting_call_link_rows(db, meeting_id)
+        before = meeting.get("offline_work_entries") or []
+        after = offline_work_split.rebuild_entries(before, blocks, links, meeting.get("meeting_date"))
+        if after == before:
+            return
+        db.table("meetings").update({"offline_work_entries": after}).eq("id", meeting_id).execute()
+    before_parts, after_parts = _offline_parts_by_block(before), _offline_parts_by_block(after)
+    for block in blocks:
+        old, new = before_parts.get(block["id"], []), after_parts.get(block["id"], [])
+        if old == new:
+            continue
+        meeting_activity.log_meeting_activity(
+            db, meeting_id=meeting_id, school_id=meeting.get("school_id"), org_id=None,
+            actor_id=None, actor_type="system", source="calls_sync", action="offline_split",
+            meta={"entry": _offline_meta(block), "before_parts": old, "parts": new},
+        )
+
+
+def _offline_meta(entry: dict | None) -> dict:
+    entry = entry or {}
+    return {"start_time": entry.get("start_time"), "end_time": entry.get("end_time"), "notes": entry.get("notes"),
+            "kind": entry.get("kind")}
 
 
 def _recompute_meeting_call_activity(db, org_id: str, school_id: str, meeting_date: str, calls_for_school: list[dict]) -> list[str]:
@@ -10154,13 +10292,16 @@ def get_meeting_actual_detail(school_id: str, meeting_id: str, user: Annotated[d
             logger.warning("actual-detail AI enrichment failed (non-fatal): %s", exc)
 
     offline_entries = meeting.get("offline_work_entries") or []
+    # The reported spans the entries were split from (offline_work_split); a span fully covered
+    # by calls has no entry and is shown from here.
+    offline_blocks = meeting.get("offline_work_blocks") or []
 
     # Non-fatal enrichment: resolve advisor_id (calls) and user_ids/created_by (offline entries)
     # to display names in one batched profiles query.
     names_by_id: dict = {}
     try:
         needed_ids = {r["advisor_id"] for r in link_rows if r.get("advisor_id")}
-        for e in offline_entries:
+        for e in offline_entries + offline_blocks:
             for uid in (e.get("user_ids") or ([e["created_by"]] if e.get("created_by") else [])):
                 needed_ids.add(uid)
         if needed_ids:
@@ -10188,7 +10329,7 @@ def get_meeting_actual_detail(school_id: str, meeting_id: str, user: Annotated[d
             "ai_transcript_available": bool(ai and ai.get("transcript_path")),
         })
 
-    for e in offline_entries:
+    for e in offline_entries + offline_blocks:
         user_ids = e.get("user_ids") or ([e["created_by"]] if e.get("created_by") else [])
         e["users"] = [{"id": uid, "full_name": names_by_id.get(uid)} for uid in user_ids]
 
@@ -10210,6 +10351,7 @@ def get_meeting_actual_detail(school_id: str, meeting_id: str, user: Annotated[d
         "total_seconds": calls_seconds + offline_seconds,
         "calls": calls_out,
         "offline_entries": offline_entries,
+        "offline_blocks": offline_blocks,
         "other_meetings_same_day": other_meetings_same_day,
         "meeting_patch": {
             "status": meeting.get("status"),
@@ -10217,6 +10359,7 @@ def get_meeting_actual_detail(school_id: str, meeting_id: str, user: Annotated[d
             "calls_duration_seconds": calls_seconds,
             "calls_synced_at": meeting.get("calls_synced_at"),
             "offline_work_entries": offline_entries,
+            "offline_work_blocks": offline_blocks,
         },
     }
 
@@ -10279,6 +10422,8 @@ class OfflineWorkIn(BaseModel):
     start_time: str
     end_time: str
     notes: str
+    # offline_work_split.KINDS; optional only for tabs loaded before it (= "offline").
+    kind: str | None = None
 
 
 class OfflineWorkPatchIn(BaseModel):
@@ -10286,91 +10431,268 @@ class OfflineWorkPatchIn(BaseModel):
     end_time: str | None = None
     notes: str | None = None
     user_ids: list[str] | None = None
+    # "part" = only the one row of a split span ("רק השורה הזו"); "block" (default, also every tab
+    # loaded before this) = the whole reported span.
+    scope: str = "block"
+
+
+def _offline_part(entry_id: str, entries: list[dict]) -> dict | None:
+    """A part (one row of a split span) by its id, or None for a block id / legacy entry."""
+    return next((e for e in entries if e.get("id") == entry_id and e.get("block_id")), None)
+
+
+def _cut_keeps_rows(cut: dict, links: list[dict], meeting_date) -> bool:
+    """After one row was cut out of a span: keep the span only while it still shows a row. A span
+    left with only its calls' time would show as "covered by calls" though the user removed
+    every row of it — it is removed instead."""
+    intervals = offline_work_split.call_intervals_for_block(links, cut.get("user_ids"), meeting_date)
+    return bool(offline_work_split.split_block(cut, intervals))
+
+
+def _validate_offline_span(start_time: str | None, end_time: str | None) -> None:
+    start, end = offline_work_split.hm_to_seconds(start_time), offline_work_split.hm_to_seconds(end_time)
+    if start is None or end is None:
+        raise HTTPException(status_code=400, detail="יש להזין שעת התחלה ושעת סיום בפורמט HH:MM")
+    if end <= start:
+        raise HTTPException(status_code=400, detail="שעת הסיום חייבת להיות אחרי שעת ההתחלה")
+
+
+def _load_offline_meeting(db, school_id: str, meeting_id: str) -> dict:
+    rows = db.table("meetings").select(_OFFLINE_MEETING_SELECT).eq("id", meeting_id).eq("school_id", school_id).execute().data
+    if not rows:
+        raise HTTPException(status_code=404, detail="פגישה לא נמצאה")
+    return rows[0]
+
+
+def _offline_work_response(entries: list[dict], blocks: list[dict]) -> dict:
+    return {"ok": True, "offline_work_entries": entries, "offline_work_blocks": blocks}
+
+
+def _day_offline_reports(db, org_id: str, meeting_date: str, exclude_meeting_id: str) -> list[dict]:
+    """The org's other meetings of that day that hold offline work: {id, school_id, school_name, items}."""
+    rows = (db.table("meetings").select("id, school_id, offline_work_entries, offline_work_blocks, schools!inner(org_id, name)")
+            .eq("meeting_date", meeting_date).eq("schools.org_id", org_id).neq("id", exclude_meeting_id)
+            .execute().data) or []
+    out = []
+    for r in rows:
+        items = offline_work_split.reported_items(r.get("offline_work_entries"), r.get("offline_work_blocks"))
+        if items:
+            out.append({"id": r["id"], "school_id": r.get("school_id"),
+                        "school_name": (r.get("schools") or {}).get("name") or "", "items": items})
+    return out
+
+
+def _require_no_offline_overlap(db, user: dict, meeting: dict, item: dict, here_items: list[dict]) -> None:
+    """A user reports any minute of offline work once — in this meeting or any other meeting of
+    that day (any school / district / ownership). 409 `offline_overlap` naming the report it
+    overlaps; calls don't count here (they are cut from offline work on their own)."""
+    others = [{**i, "_meeting": None} for i in here_items]
+    if meeting.get("meeting_date"):
+        for m in _day_offline_reports(db, user["org_id"], meeting["meeting_date"], meeting["id"]):
+            others.extend({**i, "_meeting": m} for i in m["items"])
+    hit = offline_work_split.first_overlap(item, others, prefer_user=user["id"])
+    if not hit:
+        return
+    where = hit["other"].get("_meeting")
+    school_name = where["school_name"] if where else None
+    own = hit["user_id"] == user["id"]
+    user_name = None
+    if not own:
+        try:
+            p = db.table("profiles").select("full_name").eq("id", hit["user_id"]).execute().data or []
+            user_name = (p[0].get("full_name") if p else None) or None
+        except Exception as exc:
+            logger.warning("offline overlap: profile name failed (non-fatal): %s", exc)
+    place = f"בפגישה עם {school_name}" if where else "בפגישה הזו"
+    who = "כבר דיווחת" if own else f"{user_name or 'משתמש אחר'} כבר דיווח/ה"
+    raise HTTPException(status_code=409, detail={
+        "code": "offline_overlap",
+        "message": f"{who} עבודה עצמאית {place} בין {hit['start_time']} ל-{hit['end_time']}. "
+                   "אי אפשר לדווח על אותו זמן פעמיים, לכן יש לבחור שעות שלא חופפות לטווח הזה.",
+        "own": own, "user_name": user_name, "school_name": school_name,
+        "same_meeting": where is None, "start_time": hit["start_time"], "end_time": hit["end_time"],
+    })
+
+
+def _span_or_users_changed(before: dict, after: dict) -> bool:
+    return ((before.get("start_time"), before.get("end_time")) != (after.get("start_time"), after.get("end_time"))
+            or offline_work_split.users_of(before) != offline_work_split.users_of(after))
 
 
 @router.post("/{school_id}/meetings/{meeting_id}/offline-work")
 def add_offline_work(school_id: str, meeting_id: str, body: OfflineWorkIn, user: Annotated[dict, Depends(get_current_user)]):
-    import uuid
+    """One reported span (a block); what counts is its parts outside the meeting's calls."""
     if len(body.notes.strip()) < 10:
         raise HTTPException(status_code=400, detail="יש להוסיף הערה של לפחות 10 תווים")
+    _validate_offline_span(body.start_time, body.end_time)
+    if body.kind is not None and body.kind not in offline_work_split.KINDS:
+        raise HTTPException(status_code=400, detail="סוג העדכון לא תקין")
     db = get_admin_client()
     _require_school_access_for_meeting_activity(db, user, school_id)
-    m_res = db.table("meetings").select("id, offline_work_entries").eq("id", meeting_id).eq("school_id", school_id).execute()
-    if not m_res.data:
-        raise HTTPException(status_code=404, detail="פגישה לא נמצאה")
-    entries = m_res.data[0].get("offline_work_entries") or []
-    entry = {
+    entries, blocks, block = _add_offline_block(db, user, school_id, meeting_id, body.start_time, body.end_time, body.notes,
+                                                kind=body.kind or "offline")
+    return {**_offline_work_response(entries, blocks), "entry": block}
+
+
+def _add_offline_block(db, user: dict, school_id: str, meeting_id: str, start_time: str, end_time: str,
+                       notes: str, source: str | None = None,
+                       skip_own_reported: bool = False, kind: str = "offline") -> tuple[list[dict], list[dict], dict]:
+    """Adds one reported span of the caller (split around the meeting's calls), logs it and runs
+    auto-completion. The caller validated the span and the school access. skip_own_reported (the
+    end-of-meeting popup's "כן" / "זמן שונה"): time the caller already reported on this meeting
+    is left out of the new span, so answering after a manual report never counts it twice."""
+    import uuid
+    block = {
         "id": str(uuid.uuid4()),
-        "start_time": body.start_time,
-        "end_time": body.end_time,
-        "notes": body.notes,
+        "start_time": offline_work_split.normalize_hm(start_time),
+        "end_time": offline_work_split.normalize_hm(end_time),
+        "notes": notes,
+        "kind": kind,
         "created_by": user["id"],
         "user_ids": [user["id"]],
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    entries.append(entry)
-    db.table("meetings").update({"offline_work_entries": entries}).eq("id", meeting_id).execute()
+    with booking_lock.booking_locks([_offline_lock_key(meeting_id)]):
+        meeting = _load_offline_meeting(db, school_id, meeting_id)
+        here = offline_work_split.reported_items(meeting.get("offline_work_entries"), meeting.get("offline_work_blocks"))
+        if skip_own_reported:
+            for item in here:
+                if user["id"] in offline_work_split.users_of(item):
+                    for s, e in offline_work_split.reported_spans(item):
+                        block = offline_work_split.with_hole(
+                            block, offline_work_split._seconds_to_hm(s), offline_work_split._seconds_to_hm(e))
+            if not offline_work_split.split_block(block, []):
+                # Everything was already reported — nothing to add (never an empty "covered" row).
+                return meeting.get("offline_work_entries") or [], meeting.get("offline_work_blocks") or [], block
+        _require_no_offline_overlap(db, user, meeting, block, here)
+        blocks = (meeting.get("offline_work_blocks") or []) + [block]
+        entries = _write_offline_work(db, meeting, blocks)
     meeting_activity.log_meeting_activity(
         db, meeting_id=meeting_id, school_id=school_id, org_id=user["org_id"],
-        actor_id=user["id"], actor_type="user", source=None, action="offline_added",
-        meta={"entry": {"start_time": entry.get("start_time"), "end_time": entry.get("end_time"), "notes": entry.get("notes")}},
+        actor_id=user["id"], actor_type="user", source=source, action="offline_added",
+        meta={"entry": _offline_meta(block)},
     )
     _maybe_auto_complete_meeting(db, user["org_id"], meeting_id)
-    return {"ok": True, "entry": entry}
+    return entries, blocks, block
 
 
 @router.patch("/{school_id}/meetings/{meeting_id}/offline-work/{entry_id}")
 def update_offline_work(school_id: str, meeting_id: str, entry_id: str, body: OfflineWorkPatchIn, user: Annotated[dict, Depends(get_current_user)]):
+    """Edits the whole reported span — entry_id may name the block or one of its parts. A legacy
+    entry (no block) becomes a block on its first edit, so from then on it is split too.
+    scope="part" edits one row of a split span only: the row leaves the span as a hole and
+    becomes a span of its own with the new values."""
+    import uuid
     db = get_admin_client()
     _require_school_access_for_meeting_activity(db, user, school_id)
-    m_res = db.table("meetings").select("id, offline_work_entries").eq("id", meeting_id).eq("school_id", school_id).execute()
-    if not m_res.data:
-        raise HTTPException(status_code=404, detail="פגישה לא נמצאה")
     if body.user_ids is not None and len(body.user_ids) == 0:
         raise HTTPException(status_code=400, detail="חייב להישאר לפחות משתמש אחד ברשומת עבודה עצמאית")
-    entries = m_res.data[0].get("offline_work_entries") or []
-    found = False
-    previous_entry = None
-    for e in entries:
-        if e.get("id") == entry_id:
-            previous_entry = dict(e)
-            if body.start_time is not None: e["start_time"] = body.start_time
-            if body.end_time is not None: e["end_time"] = body.end_time
-            if body.notes is not None: e["notes"] = body.notes
-            if body.user_ids is not None: e["user_ids"] = body.user_ids
-            found = True
-            break
-    if not found:
-        raise HTTPException(status_code=404, detail="רשומת עבודה עצמאית לא נמצאה")
-    db.table("meetings").update({"offline_work_entries": entries}).eq("id", meeting_id).execute()
-    updated_entry = next((e for e in entries if e.get("id") == entry_id), {})
+    if body.scope not in ("part", "block"):
+        raise HTTPException(status_code=400, detail="היקף עריכה לא תקין")
+    with booking_lock.booking_locks([_offline_lock_key(meeting_id)]):
+        meeting = _load_offline_meeting(db, school_id, meeting_id)
+        entries = meeting.get("offline_work_entries") or []
+        blocks = [dict(b) for b in (meeting.get("offline_work_blocks") or [])]
+        block = offline_work_split.block_of_entry(entry_id, entries, blocks)
+        if body.scope == "part":
+            part = _offline_part(entry_id, entries)
+            if part is None or block is None:
+                raise HTTPException(status_code=409, detail="השורה השתנתה בינתיים — רענן ונסה שוב")
+            previous = {**block, "start_time": part["start_time"], "end_time": part["end_time"]}
+            new_block = {
+                "id": str(uuid.uuid4()),
+                "start_time": offline_work_split.normalize_hm(body.start_time) if body.start_time is not None else part["start_time"],
+                "end_time": offline_work_split.normalize_hm(body.end_time) if body.end_time is not None else part["end_time"],
+                "notes": body.notes if body.notes is not None else block.get("notes"),
+                "user_ids": body.user_ids if body.user_ids is not None else block.get("user_ids"),
+                "created_by": block.get("created_by"),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if block.get("kind"):
+                new_block["kind"] = block["kind"]
+            _validate_offline_span(new_block["start_time"], new_block["end_time"])
+            cut = offline_work_split.with_hole(block, part["start_time"], part["end_time"])
+            # New hours over another row of the same span: that time is now this row's, never both.
+            cut = offline_work_split.with_hole(cut, new_block["start_time"], new_block["end_time"])
+            links = _meeting_call_link_rows(db, meeting_id)
+            blocks = [b for b in blocks if b.get("id") != block["id"]]
+            if _cut_keeps_rows(cut, links, meeting.get("meeting_date")):
+                blocks.append(cut)
+            blocks.append(new_block)
+            block = new_block
+        else:
+            if block is None:
+                legacy = next((e for e in entries if e.get("id") == entry_id and not e.get("block_id")), None)
+                if legacy is None:
+                    raise HTTPException(status_code=404, detail="רשומת עבודה עצמאית לא נמצאה")
+                block = {k: v for k, v in legacy.items() if k != "users"}
+                blocks.append(block)
+                meeting["offline_work_entries"] = [e for e in entries if e.get("id") != entry_id]
+            previous = dict(block)
+            # A time sent for a part (a tab loaded before parts existed, which edits a part's hours
+            # inline) moves the span only at its own edge: the first part's start, the last part's end.
+            first, last = offline_work_split.part_position(entry_id, entries) or (True, True)
+            if body.start_time is not None and first:
+                block["start_time"] = offline_work_split.normalize_hm(body.start_time) or body.start_time
+            if body.end_time is not None and last:
+                block["end_time"] = offline_work_split.normalize_hm(body.end_time) or body.end_time
+            if body.notes is not None: block["notes"] = body.notes
+            if body.user_ids is not None: block["user_ids"] = body.user_ids
+            _validate_offline_span(block.get("start_time"), block.get("end_time"))
+        # Only a change of hours / users is checked: editing the notes of a report that already
+        # overlaps another (saved before this rule) is never refused.
+        if _span_or_users_changed(previous, block):
+            here = offline_work_split.reported_items(
+                meeting.get("offline_work_entries"), [b for b in blocks if b.get("id") != block["id"]])
+            _require_no_offline_overlap(db, user, meeting, block, here)
+        new_entries = _write_offline_work(db, meeting, blocks)
     meeting_activity.log_meeting_activity(
         db, meeting_id=meeting_id, school_id=school_id, org_id=user["org_id"],
         actor_id=user["id"], actor_type="user", source=None, action="offline_edited",
-        meta={"entry": {"start_time": updated_entry.get("start_time"), "end_time": updated_entry.get("end_time"), "notes": updated_entry.get("notes")}, "previous": {"start_time": previous_entry.get("start_time"), "end_time": previous_entry.get("end_time"), "notes": previous_entry.get("notes")}},
+        meta={"entry": _offline_meta(block), "previous": _offline_meta(previous)},
     )
     _maybe_auto_complete_meeting(db, user["org_id"], meeting_id)
-    return {"ok": True}
+    return _offline_work_response(new_entries, blocks)
 
 
 @router.delete("/{school_id}/meetings/{meeting_id}/offline-work/{entry_id}")
-def delete_offline_work(school_id: str, meeting_id: str, entry_id: str, user: Annotated[dict, Depends(get_current_user)]):
+def delete_offline_work(school_id: str, meeting_id: str, entry_id: str, user: Annotated[dict, Depends(get_current_user)],
+                        scope: str = "block"):
+    """Deletes the whole reported span (all its parts) — or a legacy entry, as before.
+    scope="part" deletes one row of a split span only (a hole in the span)."""
+    if scope not in ("part", "block"):
+        raise HTTPException(status_code=400, detail="היקף מחיקה לא תקין")
     db = get_admin_client()
     _require_school_access_for_meeting_activity(db, user, school_id)
-    m_res = db.table("meetings").select("id, offline_work_entries").eq("id", meeting_id).eq("school_id", school_id).execute()
-    if not m_res.data:
-        raise HTTPException(status_code=404, detail="פגישה לא נמצאה")
-    deleted_entry = next((e for e in (m_res.data[0].get("offline_work_entries") or []) if e.get("id") == entry_id), {})
-    entries = [e for e in (m_res.data[0].get("offline_work_entries") or []) if e.get("id") != entry_id]
-    db.table("meetings").update({"offline_work_entries": entries}).eq("id", meeting_id).execute()
-    if deleted_entry:
+    with booking_lock.booking_locks([_offline_lock_key(meeting_id)]):
+        meeting = _load_offline_meeting(db, school_id, meeting_id)
+        entries = meeting.get("offline_work_entries") or []
+        blocks = meeting.get("offline_work_blocks") or []
+        deleted = offline_work_split.block_of_entry(entry_id, entries, blocks)
+        if scope == "part":
+            part = _offline_part(entry_id, entries)
+            if part is None or deleted is None:
+                raise HTTPException(status_code=409, detail="השורה השתנתה בינתיים — רענן ונסה שוב")
+            cut = offline_work_split.with_hole(deleted, part["start_time"], part["end_time"])
+            links = _meeting_call_link_rows(db, meeting_id)
+            blocks = [b for b in blocks if b.get("id") != deleted["id"]]
+            if _cut_keeps_rows(cut, links, meeting.get("meeting_date")):
+                blocks.append(cut)
+            deleted = {**deleted, "start_time": part["start_time"], "end_time": part["end_time"]}
+        elif deleted is not None:
+            blocks = [b for b in blocks if b.get("id") != deleted["id"]]
+        else:
+            deleted = next((e for e in entries if e.get("id") == entry_id and not e.get("block_id")), None)
+            meeting["offline_work_entries"] = [e for e in entries if e.get("id") != entry_id]
+        new_entries = _write_offline_work(db, meeting, blocks)
+    if deleted:
         meeting_activity.log_meeting_activity(
             db, meeting_id=meeting_id, school_id=school_id, org_id=user["org_id"],
             actor_id=user["id"], actor_type="user", source=None, action="offline_deleted",
-            meta={"entry": {"start_time": deleted_entry.get("start_time"), "end_time": deleted_entry.get("end_time"), "notes": deleted_entry.get("notes")}},
+            meta={"entry": _offline_meta(deleted)},
         )
     _maybe_auto_complete_meeting(db, user["org_id"], meeting_id)
-    return {"ok": True}
+    return _offline_work_response(new_entries, blocks)
 
 
 @router.post("/meetings/recompute-call-activity")
@@ -12732,6 +13054,12 @@ def merge_meeting_into(school_id: str, meeting_id: str, target_id: str, backgrou
         ]
         before = meeting_activity.snapshot_of(target)
         filled = {"advisor_ids": new_ids, "offline_work_entries": entries}
+        if meeting.get("offline_work_blocks"):
+            # Re-split around the target's calls by _recompute_meeting_aggregates below.
+            known_blocks = {b.get("id") for b in target.get("offline_work_blocks") or []}
+            filled["offline_work_blocks"] = (target.get("offline_work_blocks") or []) + [
+                b for b in meeting["offline_work_blocks"] if b.get("id") not in known_blocks
+            ]
         mine, theirs = meeting_overlaps.without_placeholder_hours(db, [meeting, target])
         if meeting_overlaps.has_hours(mine) and not meeting_overlaps.has_hours(theirs):
             filled.update(start_time=meeting["start_time"], end_time=meeting["end_time"])
@@ -13004,7 +13332,12 @@ def get_meeting_notes(school_id: str, meeting_id: str, user: Annotated[dict, Dep
     except Exception as exc:
         logger.warning("get_meeting_notes meeting date enrichment failed (non-fatal): %s", exc)
 
-    return {"groups": _group_meeting_note_rows(rows, profiles_map), "meeting_date": meeting_date}
+    # "✉ שלח מייל" (note_emails.py): is email available, and each note's sent emails / own draft.
+    import note_emails
+    note_email = note_emails.summary_for_meeting(get_admin_client(), user["org_id"], meeting_id, school_id, user["id"])
+
+    return {"groups": _group_meeting_note_rows(rows, profiles_map), "meeting_date": meeting_date,
+            "note_email": note_email}
 
 
 _ACTIVITY_MERGE_WINDOW_SECONDS = 600
@@ -13399,8 +13732,11 @@ class MeetingNoteSegmentIn(BaseModel):
     content_html: str | None = None
 
 
-def _get_meeting_note_author(db, meeting_id: str, segment_id: str) -> str:
-    existing = db.table("meeting_notes").select("author_id").eq("id", segment_id).eq("meeting_id", meeting_id).execute()
+def _get_meeting_note_author(db, user: dict, school_id: str, meeting_id: str, segment_id: str) -> str:
+    # The school must be the caller's org's (and an advisor's), and the note that school's.
+    _require_school_in_org(db, user, school_id)
+    existing = (db.table("meeting_notes").select("author_id").eq("id", segment_id)
+                .eq("meeting_id", meeting_id).eq("school_id", school_id).execute())
     if not existing.data:
         raise HTTPException(status_code=404, detail="ההערה לא נמצאה")
     return existing.data[0]["author_id"]
@@ -13417,7 +13753,7 @@ def edit_meeting_note_segment(school_id: str, meeting_id: str, segment_id: str, 
         raise HTTPException(status_code=400, detail="לא ניתן לשמור הערה ריקה")
     content_html = _sanitize_note_html(body.content_html)
     db = get_admin_client()
-    author_id = _get_meeting_note_author(db, meeting_id, segment_id)
+    author_id = _get_meeting_note_author(db, user, school_id, meeting_id, segment_id)
     if user["id"] != author_id:
         raise HTTPException(status_code=403, detail="ניתן לערוך רק הערות שכתבת בעצמך")
     old_content = None
@@ -13447,7 +13783,7 @@ def delete_meeting_note_segment(school_id: str, meeting_id: str, segment_id: str
     # any user's note, gated in the frontend behind a "are you sure" confirmation naming the
     # original author. An advisor may still only delete their own.
     db = get_admin_client()
-    author_id = _get_meeting_note_author(db, meeting_id, segment_id)
+    author_id = _get_meeting_note_author(db, user, school_id, meeting_id, segment_id)
     if user["id"] != author_id and user["role"] not in ("owner", "manager"):
         raise HTTPException(status_code=403, detail="ניתן למחוק רק הערות שכתבת בעצמך")
     deleted_content = None
@@ -13480,6 +13816,9 @@ PERMISSION_DEFAULTS: dict[str, dict[str, bool]] = {
     "can_edit_school_directly":     {"manager": True,  "advisor": False},
     "can_request_school_update":    {"manager": True,  "advisor": True},
     "can_delete_own_meetings":      {"manager": True,  "advisor": True},
+    # Advisor: only files they uploaded; manager: any file a manager/advisor uploaded, never the
+    # owner's (schools_router._school_file_delete_refusal).
+    "can_delete_school_files":      {"manager": True,  "advisor": True},
     "can_manage_user_permissions":  {"manager": False, "advisor": False},
     "can_manage_manager_permissions": {"manager": False, "advisor": False},
     "can_view_billing":             {"manager": False, "advisor": False},
@@ -13517,6 +13856,7 @@ PERMISSION_LABELS: dict[str, str] = {
     "can_edit_school_directly":     "לערוך בית ספר קיים ישירות (מבלי להגיש בקשה לעריכת פרטים)",
     "can_request_school_update":    "להגיש בקשה לעריכת פרטי בית ספר",
     "can_delete_own_meetings":      "למחוק נתוני פגישה של בית ספר",
+    "can_delete_school_files":      "למחוק קבצים מאזור 'קבצים' בכרטיס בית ספר",
     "can_manage_user_permissions":  "לערוך הרשאות של יועצים",
     "can_manage_manager_permissions": "לערוך הרשאות בהתאמה אישית של מנהלים אחרים",
     "can_view_billing":             "לצפות באזור 'חיובים' של הארגון",
@@ -13731,13 +14071,16 @@ def get_meeting_automations(user: Annotated[dict, Depends(get_current_user)]):
         "overdue_summary_frequency": org.get("overdue_summary_frequency") or "weekly",
         "overdue_summary_weekday": org.get("overdue_summary_weekday") if org.get("overdue_summary_weekday") is not None else 0,
         "overdue_summary_hour": org.get("overdue_summary_hour") if org.get("overdue_summary_hour") is not None else 8,
+        # "חלונית סוף פגישה" — NULL = as before the setting; the effective value is shown.
+        **{f"end_prompt_{k}": v for k, v in meeting_end_prompts.settings_of(org).items() if k != "since"},
     }
 
 
 _OVERDUE_SETTINGS_COLS = (
     "overdue_status_alerts_enabled, overdue_status_alert_days, overdue_status_alert_hours, "
     "overdue_summary_enabled, overdue_summary_recipient_ids, overdue_summary_frequency, "
-    "overdue_summary_weekday, overdue_summary_hour"
+    "overdue_summary_weekday, overdue_summary_hour, "
+    "end_prompt_scope, end_prompt_delay_minutes, end_prompt_mode, end_prompt_dismiss"
 )
 
 
@@ -13753,6 +14096,10 @@ class MeetingAutomationsIn(BaseModel):
     overdue_summary_frequency: str | None = None
     overdue_summary_weekday: int | None = None
     overdue_summary_hour: int | None = None
+    end_prompt_scope: str | None = None
+    end_prompt_delay_minutes: int | None = None
+    end_prompt_mode: str | None = None
+    end_prompt_dismiss: str | None = None
 
 
 @router.put("/meetings/automations")
@@ -13784,6 +14131,17 @@ def set_meeting_automations(body: MeetingAutomationsIn, user: Annotated[dict, De
             )
         } if wanted else set()
         patch["overdue_summary_recipient_ids"] = [x for x in wanted if x in own]
+    for field, allowed in (("end_prompt_scope", meeting_end_prompts.SCOPES),
+                           ("end_prompt_delay_minutes", meeting_end_prompts.DELAYS),
+                           ("end_prompt_mode", meeting_end_prompts.MODES),
+                           ("end_prompt_dismiss", meeting_end_prompts.DISMISS)):
+        if field in patch and patch[field] not in allowed:
+            raise HTTPException(status_code=400, detail="ערך לא תקין בהגדרות חלונית סוף פגישה")
+    if patch.get("end_prompt_dismiss") == "until_answered":
+        # Asked again only about meetings that ended from now on — never a flood of the past week.
+        current = db.table("organizations").select("end_prompt_dismiss").eq("id", user["org_id"]).execute().data or [{}]
+        if current[0].get("end_prompt_dismiss") != "until_answered":
+            patch["end_prompt_since"] = datetime.now(timezone.utc).isoformat()
     if not patch:
         return {"ok": True}
     db.table("organizations").update(patch).eq("id", user["org_id"]).execute()
@@ -13797,6 +14155,128 @@ def set_meeting_automations(body: MeetingAutomationsIn, user: Annotated[dict, De
             logger.warning("set_meeting_automations: closing pending overdue alerts failed (non-fatal): %s", exc)
     return {"ok": True, **({"overdue_summary_recipient_ids": patch["overdue_summary_recipient_ids"]}
                            if "overdue_summary_recipient_ids" in patch else {})}
+
+
+# "עדכון סטטוס פגישה" — the end-of-meeting popup (meeting_end_prompts.py).
+
+def _end_prompt_org(db, org_id: str) -> dict:
+    rows = db.table("organizations").select(meeting_end_prompts.SETTINGS_COLS).eq("id", org_id).execute().data
+    return rows[0] if rows else {}
+
+
+@router.get("/meetings/end-prompts/due")
+def get_due_end_prompts(user: Annotated[dict, Depends(get_current_user)]):
+    """Polled by the sidebar every minute — never raises (§9)."""
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            org = _end_prompt_org(db, user["org_id"])
+            settings = meeting_end_prompts.settings_of(org)
+            return {"mode": settings["mode"], "dismiss": settings["dismiss"],
+                    "prompts": meeting_end_prompts.due_for_user(db, org, user["org_id"], user["id"])}
+        except Exception as exc:
+            if attempt == 0:
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.warning("get_due_end_prompts failed after 2 attempts: %s", exc)
+    # mode None = unknown: the sidebar then holds a manager's manual reminder until the next poll.
+    return {"mode": None, "dismiss": "allow", "prompts": []}
+
+
+def _end_prompt_meeting(db, user: dict, meeting_id: str, school_id: str | None = None) -> dict:
+    """A meeting of the caller's org on which the caller is a performing advisor."""
+    q = (db.table("meetings").select("id, school_id, meeting_date, start_time, end_time, status, advisor_ids, schools!inner(org_id)")
+         .eq("id", meeting_id).eq("schools.org_id", user["org_id"]))
+    if school_id:
+        q = q.eq("school_id", school_id)
+    rows = q.execute().data or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="פגישה לא נמצאה")
+    if user["id"] not in (rows[0].get("advisor_ids") or []):
+        raise HTTPException(status_code=403, detail="אינך יועץ מבצע בפגישה זו")
+    return rows[0]
+
+
+class EndPromptActionIn(BaseModel):
+    action: str  # "shown" | "later" | "answered"
+    answer: str | None = None
+
+
+@router.post("/meetings/{meeting_id}/end-prompt")
+def record_end_prompt(meeting_id: str, body: EndPromptActionIn, user: Annotated[dict, Depends(get_current_user)]):
+    if body.action not in ("shown", "later", "answered"):
+        raise HTTPException(status_code=400, detail="פעולה לא תקינה")
+    db = get_admin_client()
+    meeting = _end_prompt_meeting(db, user, meeting_id)
+    settings = meeting_end_prompts.settings_of(_end_prompt_org(db, user["org_id"]))
+    meeting_end_prompts.record(db, org_id=user["org_id"], meeting=meeting, user_id=user["id"],
+                               action=body.action, answer=body.answer, settings=settings)
+    return {"ok": True}
+
+
+@router.get("/meetings/{meeting_id}/end-prompt/calls")
+def get_end_prompt_calls(meeting_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """The caller's calls linked to the meeting now — the popup re-reads it on "זמן שונה", since a
+    call may be linked after the popup opened."""
+    db = get_admin_client()
+    _end_prompt_meeting(db, user, meeting_id)
+    count, seconds = meeting_end_prompts.my_calls(db, [meeting_id], user["id"]).get(meeting_id, (0, 0))
+    return {"my_calls_count": count, "my_calls_seconds": seconds}
+
+
+class EndReportIn(BaseModel):
+    kind: str  # "yes" | "other_time" | "calls_only"
+    start_time: str | None = None
+    end_time: str | None = None
+    details: str | None = None
+
+
+@router.post("/{school_id}/meetings/{meeting_id}/end-report")
+def report_meeting_end(school_id: str, meeting_id: str, body: EndReportIn, user: Annotated[dict, Depends(get_current_user)]):
+    """The popup's answer when the org reports offline work ("שמור תכנון ורשום עבודה עצמאית"): the
+    planned hours stay; the caller's time is added as their own offline work (split around the
+    calls), and a still-scheduled meeting becomes completed. "calls_only" adds nothing."""
+    if body.kind not in ("yes", "other_time", "calls_only"):
+        raise HTTPException(status_code=400, detail="תשובה לא תקינה")
+    db = get_admin_client()
+    _require_school_access_for_meeting_activity(db, user, school_id)
+    meeting = _end_prompt_meeting(db, user, meeting_id, school_id)
+    span = None
+    if body.kind != "calls_only":
+        start = body.start_time if body.kind == "other_time" else (meeting.get("start_time") or "")[:5]
+        end = body.end_time if body.kind == "other_time" else (meeting.get("end_time") or "")[:5]
+        _validate_offline_span(start, end)
+        span = (start, end)
+    elif meeting.get("status") == "scheduled" and not meeting_end_prompts.my_calls(db, [meeting_id], user["id"]).get(meeting_id):
+        # No call of the caller is linked yet: the meeting stays "נקבעה" until one is
+        # (_complete_meetings_waiting_for_calls), so it is never "בוצעה" with no actual time.
+        meeting_end_prompts.record(db, org_id=user["org_id"], meeting=meeting, user_id=user["id"],
+                                   action="answered", answer=meeting_end_prompts.CALLS_PENDING)
+        return {"ok": True, "waiting_for_calls": True}
+    if span:
+        # A span overlapping the caller's offline work in another meeting is refused (409
+        # offline_overlap) before anything changes. Time already reported on this meeting is
+        # simply left out of the span (skip_own_reported below).
+        probe = {"id": "-", "start_time": offline_work_split.normalize_hm(span[0]),
+                 "end_time": offline_work_split.normalize_hm(span[1]), "user_ids": [user["id"]]}
+        _require_no_offline_overlap(db, user, _load_offline_meeting(db, school_id, meeting_id), probe, [])
+    # The status first: a retry after a failure in between finds it completed and adds the time
+    # once — the other order would report the span twice.
+    current = db.table("meetings").select("status").eq("id", meeting_id).execute().data or [{}]
+    if current[0].get("status") == "scheduled":
+        data = {"status": "completed"}
+        _apply_auto_complete_block(db, school_id, meeting_id, data)
+        _apply_meeting_patch(db, user["org_id"], school_id, meeting_id, data,
+                             actor_id=user["id"], actor_type="user", source="status_popup")
+    if span:
+        details = (body.details or "").strip()
+        notes = f"{meeting_end_prompts.AUTO_REPORT_NOTE}: {details}" if details else meeting_end_prompts.AUTO_REPORT_NOTE
+        _add_offline_block(db, user, school_id, meeting_id, span[0], span[1], notes, source="status_popup",
+                           skip_own_reported=True)
+    meeting_end_prompts.record(db, org_id=user["org_id"], meeting=meeting, user_id=user["id"],
+                               action="answered", answer=body.kind)
+    return {"ok": True}
 
 
 # "תזכורת לעדכון סטטוס פגישות שהתאריך שלהן עבר" (overdue_status_alerts.py) — the live lists behind the

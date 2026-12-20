@@ -169,6 +169,65 @@ function OverdueSettings({ settings, save, saving }) {
   );
 }
 
+// "חלונית סוף פגישה" (backend meeting_end_prompts.py) — the popup each performing advisor gets
+// after a meeting's planned end. Always on; these choose how it works.
+const END_PROMPT_FIELDS = [
+  {
+    key: "end_prompt_scope", label: "מתי לשאול",
+    options: [
+      ["scheduled", "רק כשהפגישה עדיין בסטטוס \"נקבעה\""],
+      ["always", "תמיד — גם כשהשיחות כבר סימנו אותה \"בוצעה\" (עד שהיועץ דיווח זמן עבודה)"],
+    ],
+  },
+  {
+    key: "end_prompt_delay_minutes", label: "כמה זמן אחרי סיום הפגישה", numeric: true,
+    options: [[0, "מיד בסיום"], [15, "15 דקות אחרי"], [30, "30 דקות אחרי"], [60, "שעה אחרי"]],
+  },
+  {
+    key: "end_prompt_mode", label: "מה התשובה של היועץ עושה",
+    options: [
+      ["times", "מעדכנת את שעות הפגישה (שעות התכנון מוחלפות)"],
+      ["offline", "שומרת את שעות התכנון ורושמת את הזמן כעבודה עצמאית של היועץ"],
+    ],
+  },
+  {
+    key: "end_prompt_dismiss", label: "אפשר לסגור בלי לענות?",
+    options: [
+      ["allow", "כן — סגירה בלי מענה סוגרת את החלונית לתמיד"],
+      ["until_answered", "לא — החלונית חוזרת אחרי חצי שעה או בכניסה הבאה, עד שעונים (עד שבוע)"],
+    ],
+  },
+];
+
+function EndPromptSettings({ settings, save, saving }) {
+  return (
+    <div className="grid gap-3 mt-3 rounded-xl bg-slate-50 border border-slate-200 p-3 sm:grid-cols-2">
+      {END_PROMPT_FIELDS.map(f => (
+        <div key={f.key}>
+          <label htmlFor={`automation-${f.key}`} className="block text-xs font-semibold text-slate-600 mb-1">{f.label}</label>
+          <select id={`automation-${f.key}`} value={settings?.[f.key] ?? f.options[0][0]} disabled={saving}
+            onChange={e => save({ [f.key]: f.numeric ? Number(e.target.value) : e.target.value })}
+            className="input-field text-sm py-1.5 w-full">
+            {f.options.map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+          </select>
+        </div>
+      ))}
+      {settings?.end_prompt_mode === "offline" && (
+        <p className="text-xs text-slate-500 leading-relaxed sm:col-span-2">
+          כש"כן": הזמן המתוכנן נרשם כעבודה עצמאית של היועץ. ב"זמן שונה" הוא מקליד את השעות, או בוחר "רק השיחות שזוהו".
+          זמן השיחות של אותה פגישה מורד אוטומטית, כך ששום דקה לא נספרת פעמיים.
+        </p>
+      )}
+      {settings?.end_prompt_mode === "offline" && !settings?.overdue_status_alerts_enabled && (
+        <p role="note" className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 leading-relaxed sm:col-span-2">
+          שימו לב: יועץ שבוחר "רק שיחות" לפני שהשיחות נקלטו — הפגישה נשארת "נקבעה" עד שהשיחות מגיעות.
+          אם הן לא מגיעות, תזכורת לבדוק את הפגישה תישלח רק כשהאוטומציה "תזכורת לעדכון סטטוס פגישות שהתאריך שלהן עבר" פעילה (כרגע היא כבויה).
+        </p>
+      )}
+    </div>
+  );
+}
+
 export default function MeetingAutomationsModal({ onClose }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [settings, setSettings] = useState(null);
@@ -254,6 +313,17 @@ export default function MeetingAutomationsModal({ onClose }) {
                   </tr>
                 );
               })}
+              <tr className="border-b border-slate-300">
+                <td className="py-3 px-2 text-slate-700">
+                  חלונית "עדכון סטטוס פגישה" ליועץ המבצע בסוף פגישה
+                  <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                    כל יועץ מבצע מקבל חלונית ששואלת אם הפגישה התקיימה כמתוכנן, ועונה על הזמן שלו בלבד.
+                  </p>
+                  <EndPromptSettings settings={settings} saving={savingKey === "end_prompt"}
+                    save={patch => save(patch, "end_prompt")} />
+                </td>
+                <td className="py-3 px-2 align-top text-xs font-semibold text-emerald-700">תמיד פעילה</td>
+              </tr>
             </tbody>
           </table>
         )}

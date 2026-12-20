@@ -1,12 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import axios from "axios";
 import { fetchRangeBusyByDate } from "../components/meetings/dayScheduleUtils";
-import { callSchoolCards, computeEndTimeIso } from "../components/calls/CallRow";
-import { PerformanceDayCard } from "../components/performance/PerformanceDayCard";
+import { addCallItems, addOfficeItems, addOfflineItems } from "../components/performance/performanceItems";
+import { PerformanceLegend, PerformanceDayCard } from "../components/performance/PerformanceDayCard";
 import DateField from "../components/DateField";
+import ColumnPickerButton, { loadColVisible } from "../components/tasks/ColumnPickerButton";
 
 const INPUT_CLS = "text-sm border border-slate-200 rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-400 bg-white";
 const WEEKDAY_LABELS = ["יום א׳", "יום ב׳", "יום ג׳", "יום ד׳", "יום ה׳", "יום ו׳", "שבת"];
+// "ימים להצגה" — key = JS getDay() (0 = Sunday); Sunday–Friday shown by default.
+const WEEKDAY_COLUMNS = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"]
+  .map((label, i) => ({ key: String(i), label, defaultVisible: i < 6 }));
+const DAYS_LS_KEY = "admin_performance_days_visible";
+const CALENDAR_ICON = (
+  <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="3" y="4" width="18" height="18" rx="2" /><line x1="16" y1="2" x2="16" y2="6" /><line x1="8" y1="2" x2="8" y2="6" /><line x1="3" y1="10" x2="21" y2="10" />
+  </svg>
+);
 
 function pad(n) { return String(n).padStart(2, "0"); }
 function toISODate(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
@@ -23,16 +33,6 @@ function startOfWeek(dateStr) {
 function formatDayLabel(dateStr) {
   const d = new Date(`${dateStr}T00:00:00`);
   return `${WEEKDAY_LABELS[d.getDay()]} ${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
-}
-function timeFromIso(iso) {
-  const d = new Date(iso);
-  if (isNaN(d)) return null;
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-function dateKeyFromIso(iso) {
-  const d = new Date(iso);
-  if (isNaN(d)) return null;
-  return toISODate(d);
 }
 
 const TODAY = toISODate(new Date());
@@ -122,6 +122,8 @@ export default function AdminPerformanceTab({ users, loadingUsers, loadUsers }) 
   const [actualByDate, setActualByDate] = useState({});
   const [callsError, setCallsError] = useState("");
   const [offlineError, setOfflineError] = useState("");
+  const [officeError, setOfficeError] = useState("");
+  const [dayVisible, setDayVisible] = useState(() => loadColVisible(WEEKDAY_COLUMNS, DAYS_LS_KEY));
 
   // Users are only ever fetched centrally in AdminPage when the "משתמשים"/"חיובים" tabs are
   // visited — landing on "ביצועים" directly (without visiting one of those first) would
@@ -136,11 +138,12 @@ export default function AdminPerformanceTab({ users, loadingUsers, loadUsers }) 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [advisors.length]);
 
-  // Week view shows Sunday–Friday only (6 days) — Saturday is never a work day here, no need
-  // to render an always-empty column for it.
+  // The whole week (Sun–Sat) is always loaded; "ימים להצגה" only filters what is drawn, so
+  // toggling a day never refetches.
   const datesInRange = viewMode === "day"
     ? [anchorDate]
-    : Array.from({ length: 6 }, (_, i) => addDays(startOfWeek(anchorDate), i));
+    : Array.from({ length: 7 }, (_, i) => addDays(startOfWeek(anchorDate), i));
+  const shownDates = datesInRange.filter(d => dayVisible[String(new Date(`${d}T00:00:00`).getDay())]);
 
   useEffect(() => {
     if (!advisorId) return;
@@ -150,6 +153,7 @@ export default function AdminPerformanceTab({ users, loadingUsers, loadUsers }) 
       setLoading(true);
       setCallsError("");
       setOfflineError("");
+      setOfficeError("");
       const rangeStart = datesInRange[0];
       const rangeEnd = datesInRange[datesInRange.length - 1];
       const rangeEndExclusive = addDays(rangeEnd, 1);
@@ -164,8 +168,11 @@ export default function AdminPerformanceTab({ users, loadingUsers, loadUsers }) 
       const offlinePromise = axios.get("/performance/offline-work", {
         params: { advisor_id: advisorId, date_from: rangeStart, date_to: rangeEnd },
       }).catch(e => { setOfflineError(e.response?.data?.detail || "שגיאה בטעינת עבודה עצמאית"); return null; });
+      const officePromise = axios.get("/performance/office-work", {
+        params: { advisor_id: advisorId, date_from: rangeStart, date_to: rangeEnd },
+      }).catch(e => { setOfficeError(e.response?.data?.detail || "שגיאה בטעינת עבודה כללית"); return null; });
 
-      const [plannedRes, callsRes, offlineRes] = await Promise.all([plannedPromise, callsPromise, offlinePromise]);
+      const [plannedRes, callsRes, offlineRes, officeRes] = await Promise.all([plannedPromise, callsPromise, offlinePromise, officePromise]);
       if (cancelled) return;
 
       if (plannedRes === null) {
@@ -177,34 +184,9 @@ export default function AdminPerformanceTab({ users, loadingUsers, loadUsers }) 
       }
 
       const byDate = {};
-      for (const call of (callsRes?.data?.calls || [])) {
-        const dateKey = dateKeyFromIso(call.start_time);
-        const startHM = timeFromIso(call.start_time);
-        const endHM = timeFromIso(computeEndTimeIso(call.start_time, call.duration_seconds));
-        if (!dateKey || !startHM || !endHM) continue;
-        if (!byDate[dateKey]) byDate[dateKey] = [];
-        byDate[dateKey].push({
-          id: `call-${call.call_id}`,
-          startHM, endHM, kind: "call",
-          subject: call.contact_name || callSchoolCards(call)[0]?.name || "שיחה",
-          call: {
-            contactName: call.contact_name,
-            contactRole: call.contact_role,
-            schoolName: callSchoolCards(call).map(c => c.name).join(" / ") || (call.candidate_schools || []).map(s => s.name).filter(Boolean).join(" / "),
-            durationSeconds: call.duration_seconds || 0,
-          },
-        });
-      }
-      for (const entry of (offlineRes?.data?.entries || [])) {
-        const dateKey = entry.entry_date;
-        if (!dateKey || !entry.start_time || !entry.end_time) continue;
-        if (!byDate[dateKey]) byDate[dateKey] = [];
-        byDate[dateKey].push({
-          id: `offline-${entry.entry_id}`,
-          startHM: entry.start_time, endHM: entry.end_time, kind: "offline",
-          subject: entry.notes || `עבודה עצמאית - ${entry.school_name || ""}`,
-        });
-      }
+      addCallItems(byDate, callsRes?.data?.calls);
+      addOfflineItems(byDate, offlineRes?.data?.entries);
+      addOfficeItems(byDate, officeRes?.data?.entries);
       setActualByDate(byDate);
       setLoading(false);
     }
@@ -254,10 +236,16 @@ export default function AdminPerformanceTab({ users, loadingUsers, loadUsers }) 
             <button type="button" onClick={goToday} className="btn-ghost text-sm px-3 py-1.5 rounded-lg">היום</button>
             <button type="button" onClick={goNext} aria-label="הבא" className="btn-ghost text-sm px-3 py-1.5 rounded-lg">◀</button>
           </div>
-          <div className="flex items-center gap-4 self-end mr-auto text-xs text-slate-500">
-            <span className="flex items-center gap-1.5"><span aria-hidden="true" className="w-3 h-3 rounded bg-amber-100 border border-amber-300" /> מתוכנן (Outlook)</span>
-            <span className="flex items-center gap-1.5"><span aria-hidden="true" className="w-3 h-3 rounded bg-green-100 border border-green-300" /> שיחה</span>
-            <span className="flex items-center gap-1.5"><span aria-hidden="true" className="w-3 h-3 rounded bg-purple-100 border border-purple-300" /> עבודה עצמאית</span>
+          <div className="flex flex-col items-end gap-2 self-end mr-auto">
+            <ColumnPickerButton
+              label="ימים להצגה"
+              icon={CALENDAR_ICON}
+              columns={WEEKDAY_COLUMNS}
+              storageKey={DAYS_LS_KEY}
+              colVisible={dayVisible}
+              setColVisible={setDayVisible}
+            />
+            <PerformanceLegend />
           </div>
         </div>
       </div>
@@ -279,13 +267,22 @@ export default function AdminPerformanceTab({ users, loadingUsers, loadUsers }) 
           {offlineError && (
             <div role="alert" className="glass-card rounded-xl p-3 mb-3 text-sm text-red-600 border border-red-200">{offlineError}</div>
           )}
+          {officeError && (
+            <div role="alert" className="glass-card rounded-xl p-3 mb-3 text-sm text-red-600 border border-red-200">{officeError}</div>
+          )}
           {loading ? (
             <div className="glass-card rounded-2xl p-10 flex justify-center">
               <div role="status" aria-label="טוען נתוני ביצועים"><div aria-hidden="true" className="spinner w-8 h-8" /></div>
             </div>
+          ) : shownDates.length === 0 ? (
+            <div className="glass-card rounded-2xl p-12 text-center">
+              <p className="text-slate-400 text-sm">
+                {viewMode === "day" ? "יום זה מוסתר — ניתן להציג אותו דרך 'ימים להצגה'" : "לא נבחרו ימים להצגה"}
+              </p>
+            </div>
           ) : (
             <div className="flex gap-4 overflow-x-auto pb-2">
-              {datesInRange.map(dateStr => (
+              {shownDates.map(dateStr => (
                 <PerformanceDayCard
                   key={dateStr}
                   dayLabel={formatDayLabel(dateStr)}

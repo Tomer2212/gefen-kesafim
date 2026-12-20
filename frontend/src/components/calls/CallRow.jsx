@@ -102,6 +102,18 @@ export function linkAnswersPending(call, cardId) {
   return !!call.pending_school_resolution && (call.candidate_schools || []).some(s => s.id === cardId);
 }
 
+// The call after "הסר שיוך שיחה" took cardId off it: an ambiguous question the link had answered
+// shows "ממתין לשיוך" again (with its candidates, so a new link answers it); an unknown number's
+// shows nothing — its popup asks again. `reopened` = the unlink-school response.
+export function unlinkedCallPatch(call, cardId, reopened) {
+  const patch = { linked_schools: (call.linked_schools || []).filter(x => x.id !== cardId) };
+  if (reopened?.pending_school_resolution) {
+    patch.pending_school_resolution = true;
+    patch.candidate_schools = reopened.candidate_schools || [];
+  }
+  return { ...call, ...patch };
+}
+
 // A line assigned to an office phone (ניהול → הגדרות) is named after it: "{label} – {org name}".
 export function callAdvisorLabel(call) {
   return call.advisor_profile?.full_name || call.advisor_profile?.email || call.org_phone_label || call.representative_name || "—";
@@ -120,7 +132,7 @@ function buildWindowTitle(call, advisorLabel) {
   return parts.join(" - ");
 }
 
-// "שיוך לפגישה" (personal area): "כן" opens the meeting the call counts in on hover / focus.
+// "שיוך לפגישה" (personal area + ניהול → שיחות): "כן" opens the meeting the call counts in on hover / focus.
 function LinkedMeetingCell({ meeting }) {
   const anchorRef = useRef(null);
   const [open, setOpen] = useState(false);
@@ -157,10 +169,64 @@ function AlreadyCountedModal({ note, onClose }) {
   );
 }
 
-// showMeetingColumn: "שיוך לפגישה" (personal area only — call.linked_meeting from /my-calls).
+// "לבית הספר X" / "למחוז דרום" (a district's name already says "מחוז") / "לבעלות X".
+function toCardPhrase(card) {
+  if (card.client_type === "district") return `ל${card.name}`;
+  return `${card.client_type === "ownership" ? "לבעלות" : "לבית הספר"} ${card.name}`;
+}
+
+// "הסר שיוך שיחה" — undoes a manual link (calls_router.unlink_call_school). The server decides who
+// may (call.unlink_call_ids in a card's tab, linked_schools[].can_unlink in the personal area).
+function UnlinkCallModal({ call, card, schoolTab, onClose, onUnlinked }) {
+  const { ref, handleKeyDown } = useFocusTrap(onClose);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  async function confirm() {
+    setBusy(true);
+    setError(null);
+    try {
+      const ids = schoolTab ? call.unlink_call_ids : [call.call_id];
+      const res = await axios.post(`/calls/calls/${ids[0]}/unlink-school`, {
+        school_id: card.id, mirror_call_ids: ids.slice(1), call_time: call.start_time,
+      });
+      onUnlinked(res.data || {});
+    } catch (e) {
+      const detail = e.response?.data?.detail;
+      setError(typeof detail === "string" ? detail : "הסרת השיוך נכשלה — נסו שוב");
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "rgba(15,23,42,0.55)" }} dir="rtl">
+      <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="unlink-call-title" onKeyDown={handleKeyDown}
+        className="glass-card rounded-2xl p-6 w-full max-w-md flex flex-col gap-4">
+        <h2 id="unlink-call-title" className="font-bold text-slate-900">הסרת שיוך שיחה</h2>
+        <p className="text-sm text-slate-700 leading-relaxed">
+          האם אתה בטוח שאתה מעוניין לבטל את שיוך השיחה {toCardPhrase(card)}?
+        </p>
+        <p className="text-xs text-slate-500 leading-relaxed">
+          השיחה תוסר מטאב "שיחות" של הכרטיס ולא תיספר בפגישה של אותו יום. אם השיוך ענה על השאלה "לאיזה בית ספר שייכת השיחה?" — השאלה תחזור.
+        </p>
+        {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+        <div className="flex gap-2 justify-end">
+          <button type="button" onClick={onClose} disabled={busy} className="btn-ghost text-sm px-4 py-2">ביטול</button>
+          <button type="button" onClick={confirm} disabled={busy}
+            className="text-sm px-4 py-2 rounded-xl font-medium text-white bg-red-600 hover:bg-red-700 transition-colors disabled:opacity-60">
+            {busy ? "מסיר..." : "אישור"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// showMeetingColumn: "שיוך לפגישה" — call.linked_meeting from /my-calls or /calls?include_meetings.
 // canLink: offer "שייך שיחה" (defaults to canManage). With canLink but not canManage the menu
 // has only that action — the personal area, where every call is the user's own.
-function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, showMeetingColumn, canManage = true, canLink = canManage, schoolId, cardNoun = "בית הספר", onLinked }) {
+// cardName / cardType: the card whose tab this is (with schoolId) — named in "הסר שיוך שיחה".
+// onUnlinked(callId, cardId, reopened): a manual link was undone from the personal area;
+// reopened = the server's {pending_school_resolution, candidate_schools} (unlinkedCallPatch).
+function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, showMeetingColumn, canManage = true, canLink = canManage, schoolId, cardNoun = "בית הספר", cardName, cardType = "school", onLinked, onUnlinked }) {
   const { openCallNote } = useCallNoteWindows();
   const [menuOpen, setMenuOpen] = useState(false);
   const menuAnchorRef = useRef(null);
@@ -175,6 +241,13 @@ function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, show
   const schoolCards = callSchoolCards(call, addedCards);
   const pending = call.pending_school_resolution && !addedCards.some(c => linkAnswersPending(call, c.id));
   const canLinkHere = canLink && !schoolId;
+  // The card being unlinked (confirmation open), or null.
+  const [unlinkCard, setUnlinkCard] = useState(null);
+  const unlinkableCards = schoolId
+    ? ((call.unlink_call_ids || []).length ? [{ id: schoolId, name: cardName || "", client_type: cardType }] : [])
+    : [...(call.linked_schools || []), ...addedCards].filter((c, i, all) => c.can_unlink && all.findIndex(x => x.id === c.id) === i
+      // The card the call certainly belongs to (by its numbers) — undoing changes nothing (as the server rules).
+      && !(c.id === call.school_id && !call.school_from_resolution));
   const status = STATUS_LABELS[call.status] || DEFAULT_STATUS;
   const endIso = computeEndTimeIso(call.start_time, call.duration_seconds);
   const advisorLabel = callAdvisorLabel(call);
@@ -184,6 +257,19 @@ function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, show
   return (
     <>
       {countedNote && <AlreadyCountedModal note={countedNote} onClose={() => setCountedNote(null)} />}
+      {unlinkCard && (
+        <UnlinkCallModal call={call} card={unlinkCard} schoolTab={!!schoolId} onClose={() => setUnlinkCard(null)}
+          onUnlinked={reopened => {
+            const cardId = unlinkCard.id;
+            setUnlinkCard(null);
+            if (schoolId) {
+              onDelete?.(call.call_id);
+            } else {
+              setAddedCards(prev => prev.filter(c => c.id !== cardId));
+              onUnlinked?.(call.call_id, cardId, reopened);
+            }
+          }} />
+      )}
       {confirmDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "rgba(15,23,42,0.55)" }} dir="rtl">
           <div role="dialog" aria-modal="true" aria-labelledby="delete-call-title" className="glass-card rounded-2xl p-6 w-full max-w-md flex flex-col gap-4">
@@ -234,7 +320,8 @@ function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, show
                 throw new Error(typeof detail === "string" ? detail : "השיוך נכשל — נסו שוב");
               }
               if (res.data?.already_counted_via) setCountedNote({ via: res.data.already_counted_via, card: s.name });
-              const card = { id: s.id, name: s.name, client_type: s.client_type || "school" };
+              // Whether this user may undo it: not when a colleague had already linked it (theirs stays).
+              const card = { id: s.id, name: s.name, client_type: s.client_type || "school", can_unlink: res.data?.can_unlink !== false };
               setAddedCards(prev => [...prev, card]);
               onLinked?.(call.call_id, card);
               setLinkModalOpen(false);
@@ -323,7 +410,7 @@ function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, show
         )}
       </td>
       <td className="py-2.5 px-2 text-center">
-        {(canManage || canLinkHere) && (
+        {(canManage || canLinkHere || unlinkableCards.length > 0) && (
         <button ref={menuAnchorRef} type="button" onClick={() => setMenuOpen(v => !v)} aria-label="פעולות נוספות"
           aria-haspopup="menu" aria-expanded={menuOpen}
           className="text-slate-400 hover:text-slate-700 transition-colors text-base leading-none px-1.5">
@@ -350,6 +437,13 @@ function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, show
                   שייך שיחה
                 </button>
               )}
+              {unlinkableCards.map(card => (
+                <button key={card.id} type="button"
+                  onClick={() => { setMenuOpen(false); setUnlinkCard(card); }}
+                  className="w-full text-right px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 transition-colors">
+                  {unlinkableCards.length > 1 ? `הסר שיוך מ־${card.name}` : "הסר שיוך שיחה"}
+                </button>
+              ))}
               {canManage && (
                 <button type="button"
                   onClick={() => { setMenuOpen(false); setConfirmDelete(true); }}

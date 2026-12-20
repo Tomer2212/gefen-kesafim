@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import axios from "axios";
 import { CallsTable, callsInView, useCallsTableView } from "../components/calls/CallsTable";
 import { exportCallsToExcel } from "../components/calls/callsExport";
-import { linkAnswersPending } from "../components/calls/CallRow";
+import { linkAnswersPending, unlinkedCallPatch } from "../components/calls/CallRow";
 import { clearDailyRange, readDailyRange, saveDailyRange, todayRange, useResetRangeOnNewDay } from "../lib/dailyDateRange";
 import DateField from "../components/DateField";
 
@@ -103,6 +103,11 @@ export default function PersonalCallsTab({ userId }) {
     )));
   }, []);
 
+  // "הסר שיוך שיחה": the card leaves the call here too (Excel export); a reopened question shows again.
+  const handleUnlinked = useCallback((callId, cardId, reopened) => {
+    setCalls(prev => prev.map(c => (c.call_id === callId ? unlinkedCallPatch(c, cardId, reopened) : c)));
+  }, []);
+
   const displayedCalls = direction ? calls.filter(c => c.direction === direction) : calls;
   const exportedCalls = callsInView(displayedCalls, tableView);
   const canExport = !loading && !error && callsEnabled && exportedCalls.length > 0 && !!loadedRange;
@@ -181,7 +186,7 @@ export default function PersonalCallsTab({ userId }) {
           <p className="text-slate-400 text-sm mb-4">נסה לשנות את טווח התאריכים או הסינון</p>
         </div>
       ) : (
-        <CallsTable calls={displayedCalls} hideAdvisorColumn showMeetingColumn canManage={false} canLink onLinked={handleLinked} view={tableView} />
+        <CallsTable calls={displayedCalls} hideAdvisorColumn showMeetingColumn canManage={false} canLink onLinked={handleLinked} onUnlinked={handleUnlinked} view={tableView} />
       )}
     </div>
   );

@@ -41,6 +41,7 @@ const INSTITUTION_FIELDS = new Set([
 const ESCORT_FIELDS = new Set(["client_status", "service_type", "order_amount_gefen", "order_method", "order_method_other_text"]);
 
 function categoryOf(field) {
+  if (field === "file") return "files";
   if (INSTITUTION_FIELDS.has(field)) return "institution";
   if (ESCORT_FIELDS.has(field)) return "escort";
   if (field === "restrict_access_to") return "access";
@@ -56,6 +57,7 @@ const CATEGORIES = [
   { key: "escort", label: "פרטי ליווי" },
   { key: "advisors", label: "יועצים מלווים" },
   { key: "access", label: "הרשאות גישה" },
+  { key: "files", label: "קבצים" },
 ];
 
 function personName(profiles, id) {
@@ -207,7 +209,8 @@ export function SchoolActivityModal({ schoolId, schoolName, academicYear, onClos
     return { ev, rows };
   }).filter(Boolean);
 
-  const lastChange = events.find(e => e.kind !== "created");
+  // "עודכן לאחרונה" = the school's details — adding/removing a file in "קבצים" isn't one.
+  const lastChange = events.find(e => !["created", "file_uploaded", "file_deleted"].includes(e.kind));
   const created = events.find(e => e.kind === "created");
 
   function pickField(field) {
@@ -270,6 +273,34 @@ export function SchoolActivityModal({ schoolId, schoolName, academicYear, onClos
                 הצג ערכים התחלתיים ({rows.length})
               </button>
             ))}
+        </article>
+      );
+    }
+
+    if (ev.kind === "file_uploaded" || ev.kind === "file_deleted") {
+      const deleted = ev.kind === "file_deleted";
+      const file = (deleted ? ev.changes?.file?.from : ev.changes?.file?.to) || {};
+      const uploader = file.uploaded_by_name || (file.uploaded_by_id ? personName(profiles, file.uploaded_by_id) : null);
+      return (
+        <article key={ev.id} className={`rounded-xl border p-3 text-xs ${deleted ? "border-red-200 bg-red-50/60" : "border-slate-200 bg-white"}`}>
+          <header className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-600">
+            {actorBadge}
+            <span className={deleted ? "font-semibold text-red-700" : "text-slate-700"}>
+              {deleted ? "מחק/ה לצמיתות את הקובץ" : "העלה/תה את הקובץ"}
+            </span>
+            <strong className="text-slate-800 break-all">{file.file_name || "—"}</strong>
+            <span>{deleted ? "מאזור 'קבצים'" : "לאזור 'קבצים'"}</span>
+            <span className="text-slate-400">· {formatUpdateDate(ev.created_at)}</span>
+            {source && <span className="text-slate-500">· {source}</span>}
+          </header>
+          {(file.description || (deleted && (uploader || file.uploaded_at))) && (
+            <div className="mt-1.5 text-slate-600 flex flex-col gap-0.5">
+              {deleted && (uploader || file.uploaded_at) && (
+                <span>הקובץ הועלה{uploader ? ` ע"י ${uploader}` : ""}{file.uploaded_at ? ` · ${formatUpdateDate(file.uploaded_at)}` : ""}</span>
+              )}
+              {file.description && <span style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>תיאור: {file.description}</span>}
+            </div>
+          )}
         </article>
       );
     }

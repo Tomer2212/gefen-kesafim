@@ -1,8 +1,9 @@
 import { useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import NotePreview from "./NotePreview";
+import NotePreview, { noteReminderLink, noteReminderTitle } from "./NotePreview";
 
 const TYPE_ICONS = {
+  note_email_bounced: "⚠️",
   update_request_submitted: "✏️",
   update_request_approved:  "✅",
   update_request_rejected:  "❌",
@@ -18,6 +19,7 @@ const TYPE_ICONS = {
   round_capacity_alert:     "⏳",
   round_meeting_reassigned: "🔁",
   unknown_report_code:      "🔢",
+  personal_note_reminder:   "📝",
 };
 
 function Toast({ notif, onDismiss }) {
@@ -29,10 +31,11 @@ function Toast({ notif, onDismiss }) {
     return () => clearTimeout(timerRef.current);
   }, [notif.id, onDismiss]);
 
-  const title  = notif.data?.title  || "התראה חדשה";
+  const isNoteReminder = notif.type === "personal_note_reminder";
+  const title  = isNoteReminder ? noteReminderTitle(notif) : (notif.data?.title || "התראה חדשה");
   const school = notif.data?.school_name || "";
   const icon   = TYPE_ICONS[notif.type] || "🔔";
-  const deeplink = notif.data?.deeplink;
+  const deeplink = isNoteReminder ? noteReminderLink(notif) : notif.data?.deeplink;
 
   function handleClick() {
     onDismiss(notif.id);

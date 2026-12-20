@@ -34,6 +34,7 @@ export default defineConfig({
       "/contact/send": { target: "http://127.0.0.1:8000", changeOrigin: true },
       "/performance": { target: "http://127.0.0.1:8000", changeOrigin: true },
       "/person-tasks": { target: "http://127.0.0.1:8000", changeOrigin: true },
+      "/personal": { target: "http://127.0.0.1:8000", changeOrigin: true },
       "/platform": { target: "http://127.0.0.1:8000", changeOrigin: true },
       "/directory": { target: "http://127.0.0.1:8000", changeOrigin: true },
       "/org-settings": { target: "http://127.0.0.1:8000", changeOrigin: true },

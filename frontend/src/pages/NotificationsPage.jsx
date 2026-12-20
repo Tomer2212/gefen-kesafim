@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import axios from "axios";
 import { supabase } from "../lib/supabase";
@@ -15,7 +15,7 @@ import { formatUpdateDate } from "../components/SchoolNotesModal";
 import { NotificationMembershipPanel } from "../components/rounds/RoundMembershipAlerts";
 import OverdueMeetingsPanel from "../components/meetings/OverdueMeetingsPanel";
 import AdvisorPendingPanel from "../components/AdvisorPendingPanel";
-import NotePreview from "../components/NotePreview";
+import NotePreview, { noteReminderLink, noteReminderText, noteReminderTitle } from "../components/NotePreview";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
 import { CheckFileRequestsList } from "../components/checkFileRequests/CheckFileRequestsLog";
 import { ambiguousCallOptions } from "../components/calls/ambiguousCallOptions";
@@ -74,6 +74,7 @@ const TYPE_ICON = {
   voicenter_rep_unmapped:   "☎️",
   platform_usage_alert:     "📊",
   unknown_report_code:      "🔢",
+  personal_note_reminder:   "📝",
 };
 
 // Field labels / value formatting live in components/schoolFieldLabels.js (shared with the
@@ -556,8 +557,22 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
   const { addCallAttribReminder } = useMeetingReminders();
   const { openMeetingNotes } = useMeetingNotes();
   const icon      = TYPE_ICON[notif.type] || "🔔";
-  const title     = notif.data?.title || "התראה";
   const data      = notif.data || {};
+  // ⏰ on a personal note: the note's text is in the title (one line); the row's end opens the
+  // whole note when it doesn't fit, the rest of the row goes to the note.
+  const isNoteReminder = notif.type === "personal_note_reminder";
+  const title     = isNoteReminder ? noteReminderTitle(notif) : (data.title || "התראה");
+  const titleRef = useRef(null);
+  const [titleCut, setTitleCut] = useState(false);
+  useLayoutEffect(() => {
+    const el = titleRef.current;
+    if (!isNoteReminder || !el) return;
+    const measure = () => setTitleCut(el.scrollWidth > el.clientWidth + 1 || noteReminderText(notif).includes("\n"));
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isNoteReminder, notif]);
   const isProfileRequest = notif.type === "profile_update_request_submitted";
   const isActionable = notif.type === "update_request_submitted" || isProfileRequest;
   // A request already reviewed (by anyone) needs no attention — never show it as unread.
@@ -639,7 +654,9 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
         call_time: data.call_time,
       });
       if (isUnread) onRead(notif.id);
-    } else if (notif.type === "mention" && data.meeting_id) {
+    } else if (isNoteReminder) {
+      navigate(noteReminderLink(notif));
+    } else if ((notif.type === "mention" || notif.type === "note_email_bounced") && data.meeting_id) {
       // Opens the floating meeting-notes window directly (it's mounted globally above the
       // router — see MeetingNotesContext) instead of just navigate()-ing to the school page,
       // so the tagged note opens and is highlighted from wherever the user currently is,
@@ -719,10 +736,11 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
       }`}
     >
       {/* Row header */}
+      <div className="flex items-stretch">
       <button
-        className="w-full flex items-center gap-3 px-4 py-3.5 text-right"
+        className="flex-1 min-w-0 flex items-center gap-3 px-4 py-3.5 text-right"
         onClick={handleNavigate}
-        aria-expanded={isExpanded}
+        aria-expanded={isNoteReminder ? undefined : isExpanded}
       >
         {/* Unread dot */}
         <span className={`w-2 h-2 rounded-full flex-shrink-0 mt-0.5 ${isUnread ? "bg-blue-500" : "bg-transparent"}`} aria-hidden="true" />
@@ -730,7 +748,7 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
         <span className="text-xl flex-shrink-0" aria-hidden="true">{icon}</span>
 
         <span className={`flex-1 min-w-0 text-sm leading-snug text-right ${isUnread ? "font-semibold text-slate-900" : "font-normal text-slate-600"}`}>
-          {title}
+          {isNoteReminder ? <span ref={titleRef} className="block truncate">{title}</span> : title}
           <NotePreview notif={notif} className="block mt-1 text-xs font-normal text-slate-500 line-clamp-2" />
         </span>
 
@@ -740,6 +758,24 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
           <span aria-hidden="true" className={`text-slate-400 transition-transform ${isExpanded ? "rotate-90" : ""}`}>›</span>
         )}
       </button>
+      {isNoteReminder && titleCut && (
+        <button type="button" onClick={() => onToggle(notif.id)} aria-expanded={isExpanded}
+          aria-label={isExpanded ? "הסתר את נוסח הפתק" : "הצג את כל נוסח הפתק"} title={isExpanded ? "הסתר" : "הצג את כל הפתק"}
+          className="flex-shrink-0 px-3 text-slate-400 hover:text-slate-700 hover:bg-slate-50 rounded-l-2xl">
+          <span aria-hidden="true" className={`inline-block transition-transform ${isExpanded ? "rotate-90" : ""}`}>›</span>
+        </button>
+      )}
+      </div>
+
+      {/* Expanded: the whole note of a reminder */}
+      {isExpanded && isNoteReminder && (
+        <div className="px-4 pb-4 border-t border-slate-100">
+          <p className="text-sm text-slate-700 leading-relaxed pt-3" style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+            {noteReminderText(notif)}
+          </p>
+          <button type="button" onClick={handleNavigate} className="mt-2 text-sm text-blue-700 underline">לפתק באזור האישי</button>
+        </div>
+      )}
 
       {/* Expanded: ambiguous-contact call — pick which school (or which contact) it belongs to */}
       {isExpanded && isCallResolvable && (

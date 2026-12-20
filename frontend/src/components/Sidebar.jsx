@@ -27,8 +27,6 @@ function roleLabel(role, gender) {
 // When the "auto-complete meeting status from activity" org automation is ON, defer the
 // end-of-meeting status popup by 1h (window 1h–3h after end) so the automation has time to
 // flip the meeting to "completed" first, avoiding a race between the two mechanisms.
-const STATUS_POPUP_AUTO_DELAY_MS = 60 * 60 * 1000;
-const STATUS_POPUP_AUTO_WINDOW_END_MS = 3 * 60 * 60 * 1000;
 
 function sessionIsValid(session) {
   if (!session?.access_token) return false;
@@ -334,7 +332,6 @@ export default function Sidebar({ dark = false }) {
   const prevCountRef = useRef(0);
   const lastPollTimeRef = useRef(Date.now());
   const notifPrefsRef = useRef({ meeting_reminder: true, meeting_reminder_minutes: 10 });
-  const autoCompleteRef = useRef(false);
   const wakeRefreshRef = useRef(null);
 
   const dismissToast = useCallback((id) => {
@@ -383,7 +380,6 @@ export default function Sidebar({ dark = false }) {
         if (res.data.notification_preferences) {
           notifPrefsRef.current = res.data.notification_preferences;
         }
-        autoCompleteRef.current = !!res.data.org?.auto_complete_meetings_from_activity_enabled;
       } catch {
         setUserName(metaName || session.user.email || "");
         setRole(metaRole);
@@ -459,7 +455,6 @@ export default function Sidebar({ dark = false }) {
       if (wakeRefreshRef.current) await wakeRefreshRef.current;
       const { data: { session } } = await supabase.auth.getSession();
       if (!sessionIsValid(session)) return;
-      const userId = session.user.id;
       const prefs = notifPrefsRef.current;
       if (!prefs.meeting_reminder) return;
       try {
@@ -467,7 +462,6 @@ export default function Sidebar({ dark = false }) {
         const meetings = res.data || [];
         const now = new Date();
         const reminderMs = (prefs.meeting_reminder_minutes || 10) * 60 * 1000;
-        const twoHours = 2 * 60 * 60 * 1000;
         // Meetings whose reminder toast fires THIS tick — collected so the "יש לך משימה" toast
         // can be batched into one request instead of one /active-for-schools call per meeting.
         const firingMeetings = [];
@@ -491,30 +485,6 @@ export default function Sidebar({ dark = false }) {
             sessionStorage.setItem(key, "1");
             addMeetingReminder({ ...m, msUntil });
             firingMeetings.push(m);
-          }
-
-          // End-of-meeting status update reminder
-          if (m.end_time && m.status === "scheduled") {
-            const meetingAdvisors = (m.advisor_ids || []).length > 0
-              ? m.advisor_ids
-              : (m.school_advisor_ids || []);
-            const isAssigned = meetingAdvisors.includes(userId);
-            if (isAssigned) {
-              const endTime = new Date(`${m.meeting_date}T${m.end_time}:00`);
-              const msAfterEnd = now.getTime() - endTime.getTime();
-              const statusKey = `status-reminder-${m.id}-${m.meeting_date}-${m.end_time}`;
-              // When the org's auto-complete automation is on, defer this popup to 1h–3h after
-              // the meeting's end (instead of 0–2h) so the automation gets a chance to flip the
-              // meeting to "completed" first. If it's still "scheduled" after an hour, no linked
-              // call arrived and no offline work was logged — so it's right to ask the advisor.
-              const autoOn = autoCompleteRef.current;
-              const lowerBound = autoOn ? STATUS_POPUP_AUTO_DELAY_MS : 0;
-              const upperBound = autoOn ? STATUS_POPUP_AUTO_WINDOW_END_MS : twoHours;
-              if (msAfterEnd >= lowerBound && msAfterEnd <= upperBound && !sessionStorage.getItem(statusKey)) {
-                sessionStorage.setItem(statusKey, "1");
-                addStatusReminder({ ...m });
-              }
-            }
           }
         }
 
@@ -549,20 +519,37 @@ export default function Sidebar({ dark = false }) {
           }
         }
 
-        // Manual status reminders triggered by manager/owner
-        try {
+      } catch (e) {
+        console.error("[Reminders] error:", e);
+      }
+    }
+
+    // End-of-meeting popup ("עדכון סטטוס פגישה"): the server decides when it is due, per the org's
+    // "חלונית סוף פגישה" settings (meeting_end_prompts.py) — independent of the pre-meeting reminder
+    // preference. Recording "shown" makes other tabs / the next poll skip it meanwhile.
+    async function checkEndPrompts() {
+      if (wakeRefreshRef.current) await wakeRefreshRef.current;
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!sessionIsValid(session)) return;
+      try {
+        const res = await axios.get("/schools/meetings/end-prompts/due");
+        const { mode, dismiss, prompts = [] } = res.data || {};
+        for (const p of prompts) {
+          addStatusReminder({ ...p, prompt_mode: mode, prompt_dismiss: dismiss });
+          axios.post(`/schools/meetings/${p.id}/end-prompt`, { action: "shown" }).catch(() => {});
+        }
+        // A status reminder a manager/owner sent by hand opens the same popup — only after the
+        // org's mode is known, so an answer never overwrites the planned hours in "offline" mode.
+        if (mode) {
           const manualRes = await axios.get("/schools/meetings/pending-status-reminders");
-          const pending = manualRes.data || [];
-          for (const r of pending) {
-            addStatusReminder({ ...r });
+          for (const r of manualRes.data || []) {
+            addStatusReminder({ ...r, prompt_mode: mode, prompt_dismiss: "allow" });
             // Mark shown in background (non-blocking)
             axios.patch(`/schools/meetings/status-reminders/${r.reminder_id}/mark-shown`).catch(() => {});
           }
-        } catch {
-          // non-fatal
         }
-      } catch (e) {
-        console.error("[Reminders] error:", e);
+      } catch {
+        // non-fatal
       }
     }
 
@@ -649,10 +636,11 @@ export default function Sidebar({ dark = false }) {
     checkRoundMembership();
     const membershipTimer = setInterval(checkRoundMembership, 20000);
     checkMeetingReminders();
+    checkEndPrompts();
     checkUnknownCallPrompts();
     checkAmbiguousCallPrompts();
     checkOverdueMeetings();
-    const t = setInterval(() => { fetchCount(); checkMeetingReminders(); checkUnknownCallPrompts(); checkAmbiguousCallPrompts(); checkOverdueMeetings(); }, 60000);
+    const t = setInterval(() => { fetchCount(); checkMeetingReminders(); checkEndPrompts(); checkUnknownCallPrompts(); checkAmbiguousCallPrompts(); checkOverdueMeetings(); }, 60000);
     return () => { clearInterval(t); clearInterval(membershipTimer); };
   }, []);
 

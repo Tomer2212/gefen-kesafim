@@ -21,3 +21,22 @@ export default function NotePreview({ notif, className = "" }) {
     </span>
   );
 }
+
+// "personal_note_reminder" (⏰ on a personal note): the note's text is part of the title —
+// תזכורת לפתק: "…". `note_text` = the whole note (reminders sent before it carry only the
+// 100-character `note_preview`).
+export function noteReminderText(notif) {
+  const data = notif?.data || {};
+  return (data.note_text || data.note_preview || "").trim();
+}
+
+export function noteReminderTitle(notif) {
+  const text = noteReminderText(notif);
+  return text ? `תזכורת לפתק: "${text.replace(/\s+/g, " ")}"` : (notif?.data?.title || "תזכורת לפתק");
+}
+
+// Opens אזור אישי → ראשי with the note outlined (PersonalNotesPanel reads ?note=).
+export function noteReminderLink(notif) {
+  const id = notif?.data?.note_id;
+  return id ? `/profile?tab=home&note=${encodeURIComponent(id)}` : (notif?.data?.deeplink || "/profile?tab=home");
+}

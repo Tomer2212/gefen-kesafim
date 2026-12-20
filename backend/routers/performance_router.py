@@ -48,3 +48,35 @@ def get_offline_work(
             else:
                 logger.error("get_offline_work failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+
+
+@router.get("/office-work")
+def get_office_work(
+    advisor_id: str,
+    date_from: str,
+    date_to: str,
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    """"עבודה כללית" an advisor reported from אזור אישי → ראשי (`personal_calendar_events`,
+    kind office_work) — the "בפועל" column of ביצועים. Scoped by the caller's org, so another
+    org's advisor id just returns nothing."""
+    _require_manager(user)
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            rows = (
+                db.table("personal_calendar_events")
+                .select("id, event_date, start_time, end_time, title, details")
+                .eq("org_id", user["org_id"]).eq("user_id", advisor_id).eq("kind", "office_work")
+                .gte("event_date", date_from).lte("event_date", date_to)
+                .order("event_date").order("start_time").execute().data or []
+            )
+            return {"entries": rows}
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("get_office_work attempt 1 failed: %s — resetting and retrying", exc)
+                reset_admin_client()
+                time.sleep(0.3)
+            else:
+                logger.error("get_office_work failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")

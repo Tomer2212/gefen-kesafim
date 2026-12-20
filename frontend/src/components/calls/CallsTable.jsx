@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import { CallRow, DEFAULT_STATUS, STATUS_LABELS, callAdvisorLabel, callSchoolCards, computeEndTimeIso, counterpartLabels, formatPhone, linkAnswersPending } from "./CallRow";
+import { CallRow, DEFAULT_STATUS, STATUS_LABELS, callAdvisorLabel, callSchoolCards, computeEndTimeIso, counterpartLabels, formatPhone, linkAnswersPending, unlinkedCallPatch } from "./CallRow";
 import { useRowVirtualizer } from "../../hooks/useRowVirtualizer";
 import { VirtualRows } from "../common/VirtualRows";
 import { ColumnHeaderFilter, buildRowComparator, dateToNum, describeColumnFilter, passesAllColumnFilters } from "../table/columnFilters";
@@ -88,9 +88,11 @@ const TH_CLS = "py-3 px-2 text-xs font-semibold text-slate-500 whitespace-nowrap
 // cardNoun: what the card is called in row texts ("בית הספר" / "המחוז" / "הבעלות").
 // canLink: offer "שייך שיחה" in the row menu (defaults to canManage — see CallRow).
 // onLinked(callId, card): optional — lets the parent keep its own list in step after a link.
-// showMeetingColumn: "שיוך לפגישה" — the calls must carry linked_meeting (/calls/my-calls).
+// onUnlinked(callId, cardId, reopened): optional — same after "הסר שיוך שיחה" (personal area).
+// cardName / cardType: the card whose tab this is (with schoolId), for "הסר שיוך שיחה".
+// showMeetingColumn: "שיוך לפגישה" — the calls must carry linked_meeting (/calls/my-calls, /calls/calls?include_meetings).
 // view: optional useCallsTableView() result held by the parent; otherwise the table keeps its own.
-export function CallsTable({ calls, hideSchoolColumn, hideAdvisorColumn, showMeetingColumn, canManage = true, canLink = canManage, schoolId, cardNoun = "בית הספר", onLinked, view }) {
+export function CallsTable({ calls, hideSchoolColumn, hideAdvisorColumn, showMeetingColumn, canManage = true, canLink = canManage, schoolId, cardNoun = "בית הספר", cardName, cardType, onLinked, onUnlinked, view }) {
   const ownView = useCallsTableView();
   const { columnFilters, setColumnFilters, sortSpecs, setSortSpecs } = view || ownView;
   const [openFilterKey, setOpenFilterKey] = useState(null);
@@ -98,6 +100,8 @@ export function CallsTable({ calls, hideSchoolColumn, hideAdvisorColumn, showMee
   // Cards linked from a row ("שייך שיחה") since the list was loaded: merged into the call here,
   // so the filters see them at once and a row scrolled out (unmounted) still shows them.
   const [linkedById, setLinkedById] = useState({});
+  // Cards unlinked from a row ("הסר שיוך שיחה") since the list was loaded: {callId: [{cardId, reopened}]}.
+  const [unlinkedById, setUnlinkedById] = useState({});
   const numColumns = 14 - (hideSchoolColumn ? 1 : 0) - (hideAdvisorColumn ? 1 : 0) + (showMeetingColumn ? 1 : 0);
 
   const columns = CALL_COLUMNS.filter(c => !(c.advisorOnly && hideAdvisorColumn) && !(c.schoolOnly && hideSchoolColumn) && !(c.meetingOnly && !showMeetingColumn));
@@ -105,14 +109,15 @@ export function CallsTable({ calls, hideSchoolColumn, hideAdvisorColumn, showMee
   const baseRows = useMemo(
     () => calls.filter(c => !removedIds.has(c.call_id)).map(c => {
       const added = (linkedById[c.call_id] || []).filter(card => !(c.linked_schools || []).some(x => x.id === card.id));
-      const call = added.length ? {
+      let call = added.length ? {
         ...c,
         linked_schools: [...(c.linked_schools || []), ...added],
         pending_school_resolution: c.pending_school_resolution && !added.some(card => linkAnswersPending(c, card.id)),
       } : c;
+      for (const u of unlinkedById[c.call_id] || []) call = unlinkedCallPatch(call, u.cardId, u.reopened);
       return { call, filterValues: callFilterValues(call) };
     }),
-    [calls, removedIds, linkedById],
+    [calls, removedIds, linkedById, unlinkedById],
   );
   const rows = useMemo(() => applyView([...baseRows], { columnFilters, sortSpecs }), [baseRows, columnFilters, sortSpecs]);
 
@@ -140,8 +145,15 @@ export function CallsTable({ calls, hideSchoolColumn, hideAdvisorColumn, showMee
   const handleRowDelete = useCallback(id => setRemovedIds(prev => new Set(prev).add(id)), []);
   const handleLinked = useCallback((callId, card) => {
     setLinkedById(prev => ({ ...prev, [callId]: [...(prev[callId] || []), card] }));
+    // Linked again after an undo: shown again.
+    setUnlinkedById(prev => (prev[callId] ? { ...prev, [callId]: prev[callId].filter(u => u.cardId !== card.id) } : prev));
     onLinked?.(callId, card);
   }, [onLinked]);
+  const handleUnlinked = useCallback((callId, cardId, reopened) => {
+    setLinkedById(prev => ({ ...prev, [callId]: (prev[callId] || []).filter(c => c.id !== cardId) }));
+    setUnlinkedById(prev => ({ ...prev, [callId]: [...(prev[callId] || []), { cardId, reopened }] }));
+    onUnlinked?.(callId, cardId, reopened);
+  }, [onUnlinked]);
 
   const { scrollRef, virtualizer, items, padTop, padBottom } = useRowVirtualizer(rows, {
     estimateSize: 44,
@@ -208,7 +220,8 @@ export function CallsTable({ calls, hideSchoolColumn, hideAdvisorColumn, showMee
             >
               {row => (
                 <CallRow call={row.call} hideSchoolColumn={hideSchoolColumn} hideAdvisorColumn={hideAdvisorColumn} showMeetingColumn={showMeetingColumn}
-                  canManage={canManage} canLink={canLink} onLinked={handleLinked} schoolId={schoolId} cardNoun={cardNoun} onDelete={handleRowDelete} />
+                  canManage={canManage} canLink={canLink} onLinked={handleLinked} onUnlinked={handleUnlinked} schoolId={schoolId} cardNoun={cardNoun}
+                  cardName={cardName} cardType={cardType} onDelete={handleRowDelete} />
               )}
             </VirtualRows>
           </table>

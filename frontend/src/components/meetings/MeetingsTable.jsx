@@ -118,6 +118,7 @@ export function MeetingsTable({
   hideReminderColumn = false, entityMode = false,
   clientSurface,
   onDisplayedMeetingsChange,
+  initialExpandedIds,
 }) {
   // Excel-style per-column filter + stacked multi-column sort (see meetingColumnMenu.jsx).
   // Local state only — intentionally not persisted, resets on remount / tab change.
@@ -148,7 +149,8 @@ export function MeetingsTable({
   const [movedYearToast, setMovedYearToast] = useState(null);
   const [reminderToast, setReminderToast] = useState(false);
   const [permissionDeniedMsg, setPermissionDeniedMsg] = useState(null);
-  const [expandedIds, setExpandedIds] = useState(() => new Set());
+  // initialExpandedIds = rows that open already expanded (the calendar's one-meeting popup).
+  const [expandedIds, setExpandedIds] = useState(() => new Set(initialExpandedIds || []));
 
   function toggleExpand(meetingId) {
     setExpandedIds(prev => {

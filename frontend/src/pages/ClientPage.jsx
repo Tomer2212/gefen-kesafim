@@ -627,7 +627,7 @@ export default function ClientPage() {
                   </div>
                 ) : (
                   <CallsTable calls={calls} hideSchoolColumn canManage={canRemoveCall} schoolId={clientId}
-                    cardNoun={`ה${labels.singular}`} />
+                    cardNoun={`ה${labels.singular}`} cardName={client.label} cardType={client.client_type} />
                 )
               )}
             </>

@@ -62,3 +62,23 @@ export function findClosureDrafts(userId, schoolId, academicYear) {
   return findDraftsWithPrefix(`${CLOSURE_PREFIX}${userId}:${schoolId}:${academicYear}:`)
     .map(d => ({ ...d, noteId: d.id.startsWith("new@") ? null : d.id }));
 }
+
+// "✉ שלח מייל" of a meeting note: the email being written (recipients, subject, body) — same
+// crash-recovery idea, one per user + note; the server draft is the real one.
+export function noteEmailBackupKey(userId, noteId) {
+  return `noteEmailDraft:${userId}:${noteId}`;
+}
+
+export function writeNoteEmailBackup(key, value) {
+  try { localStorage.setItem(key, JSON.stringify({ ...value, at: Date.now() })); } catch { /* storage unavailable */ }
+}
+
+export function readNoteEmailBackup(key) {
+  try {
+    const d = JSON.parse(localStorage.getItem(key));
+    if (!d || Date.now() - (d.at || 0) > MAX_AGE_MS) return null;
+    return d;
+  } catch {
+    return null;
+  }
+}

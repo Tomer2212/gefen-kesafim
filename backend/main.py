@@ -21,6 +21,7 @@ from routers.chatbot_router import router as chatbot_router
 from routers.clients_router import router as clients_router
 from routers.contact_router import router as contact_router
 from routers.directory_router import router as directory_router
+from routers.note_emails_router import router as note_emails_router
 from routers.meeting_booking_router import router as meeting_booking_router
 from routers.meeting_summary_router import router as meeting_summary_router
 from routers.meeting_upload_router import router as meeting_upload_router
@@ -28,6 +29,7 @@ from routers.check_file_requests_router import router as check_file_requests_rou
 from routers.org_settings_router import router as org_settings_router
 from routers.performance_router import router as performance_router
 from routers.person_tasks_router import router as person_tasks_router
+from routers.personal_router import router as personal_router
 from routers.round_setup_router import router as round_setup_router
 from routers.rounds_router import router as rounds_router
 from routers.schools_router import router as schools_router
@@ -188,10 +190,12 @@ app.include_router(check_file_requests_router)
 app.include_router(org_settings_router, prefix="/org-settings")
 app.include_router(performance_router, prefix="/performance")
 app.include_router(person_tasks_router, prefix="/person-tasks")
+app.include_router(personal_router, prefix="/personal")
 app.include_router(round_setup_router, prefix="/rounds")
 app.include_router(rounds_router, prefix="/rounds")
 # A school whose details no longer answer its round's filter leaves the round (round_membership.py).
 school_activity.change_listeners.append(round_membership.on_school_changed)
+app.include_router(note_emails_router, prefix="/schools")
 app.include_router(schools_router, prefix="/schools")
 app.include_router(advisor_finder_router, prefix="/schools")
 app.include_router(sessions_router, prefix="/sessions")
@@ -217,4 +221,10 @@ def daily_cleanup(request: Request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     _cleanup_old_storage_files()
     _cleanup_old_run_states()
+    try:
+        import note_emails
+        from supabase_client import get_admin_client
+        note_emails.cleanup_stale_drafts(get_admin_client())
+    except Exception as exc:
+        _log.warning("daily cleanup: note email drafts failed (non-fatal): %s", exc)
     return {"status": "ok"}

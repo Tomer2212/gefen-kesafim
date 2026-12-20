@@ -1639,7 +1639,10 @@ function UserPermissionsModal({ user, permDefaults, overrides, loading, saving, 
 
                     return (
                       <div key={perm} className={`py-3 flex items-center justify-between gap-4 rounded-lg px-2 -mx-2 transition-colors ${isCustom ? "bg-blue-100" : ""}`}>
-                        <p className="text-sm font-medium text-black">{data.label}</p>
+                        <div>
+                          <p className="text-sm font-medium text-black">{data.label}</p>
+                          {PERM_NOTES[perm] && <p className="text-xs text-slate-500 mt-0.5">{PERM_NOTES[perm]}</p>}
+                        </div>
                         <div
                           role="group"
                           aria-label={data.label}
@@ -1692,7 +1695,7 @@ function UserPermissionsModal({ user, permDefaults, overrides, loading, saving, 
 const PERM_GROUPS = [
   {
     label: "בתי ספר",
-    perms: ["can_view_school_card", "can_add_school", "can_delete_schools", "can_edit_school_directly", "can_request_school_update", "can_approve_update_requests", "can_delete_own_meetings"],
+    perms: ["can_view_school_card", "can_add_school", "can_delete_schools", "can_edit_school_directly", "can_request_school_update", "can_approve_update_requests", "can_delete_own_meetings", "can_delete_school_files"],
     advisorNA: new Set(["can_approve_update_requests"]),
   },
   {
@@ -1732,6 +1735,10 @@ const PERM_GROUPS = [
 ];
 const ADVISOR_NA_PERMS = new Set(PERM_GROUPS.flatMap(g => [...(g.advisorNA || [])]));
 const MANAGER_NA_PERMS = new Set(PERM_GROUPS.flatMap(g => [...(g.managerNA || [])]));
+// A short explanation under a permission's name (role defaults screen + per-user window).
+const PERM_NOTES = {
+  can_delete_school_files: "יועץ — רק קבצים שהוא העלה בעצמו. מנהל — כל קובץ שהעלו מנהל או יועץ, גם אם משתמש אחר העלה אותו, אך לא קובץ שהבעלים העלה.",
+};
 // Only the owner may grant these (role default or per-user) — the backend refuses anyone else.
 const OWNER_GRANT_PERMS = new Set(["can_view_org_settings", "can_edit_org_settings"]);
 
@@ -6393,7 +6400,10 @@ export default function AdminPage() {
                               if (!data) return null;
                               return (
                                 <tr key={perm} className="border-b border-slate-100 hover:bg-slate-50/50">
-                                  <td className="px-5 py-3 text-slate-700">{data.label}</td>
+                                  <td className="px-5 py-3 text-slate-700">
+                                    {data.label}
+                                    {PERM_NOTES[perm] && <p className="text-xs text-slate-500 mt-0.5">{PERM_NOTES[perm]}</p>}
+                                  </td>
                                   {myRole === "owner" && (
                                     <td className="px-5 py-3 text-center">
                                       {group.managerNA?.has(perm)

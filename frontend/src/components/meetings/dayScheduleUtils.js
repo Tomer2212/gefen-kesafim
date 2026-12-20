@@ -131,7 +131,7 @@ export async function fetchRangeBusyByDate(advisorId, startDateStr, endDateStrEx
     for (const b of (res.data?.busy || [])) {
       const dateKey = b.start.slice(0, 10);
       if (!byDate[dateKey]) byDate[dateKey] = [];
-      byDate[dateKey].push({ id: b.id, startHM: b.start.slice(11, 16), endHM: b.end.slice(11, 16), subject: b.subject });
+      byDate[dateKey].push({ id: b.id, startHM: b.start.slice(11, 16), endHM: b.end.slice(11, 16), subject: b.subject, meetingStatus: b.meeting_status });
     }
     setCached(cacheKey, byDate);
     return byDate;
