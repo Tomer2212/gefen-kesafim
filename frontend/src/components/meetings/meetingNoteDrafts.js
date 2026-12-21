@@ -82,3 +82,22 @@ export function readNoteEmailBackup(key) {
     return null;
   }
 }
+
+// Crash backups of NEW card emails of one school (key = noteEmailBackupKey(user, `school:{id}:new:{stamp}`)),
+// newest first: [{ key, stamp, ...value }].
+export function findNewSchoolEmailBackups(userId, schoolId) {
+  const prefix = noteEmailBackupKey(userId, `school:${schoolId}:new:`);
+  const out = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(prefix)) continue;
+      const d = readNoteEmailBackup(key);
+      if (d) out.push({ ...d, key, stamp: key.slice(prefix.length) });
+      else removeDraft(key);
+    }
+  } catch {
+    return [];
+  }
+  return out.sort((a, b) => b.at - a.at);
+}

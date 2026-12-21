@@ -61,6 +61,7 @@ import { ACCOUNTS_REQUEST_PREFIX, accountLabel, accountsDraftEqual, accountsDraf
 import { GefenAccountsEditor } from "../components/GefenAccountsEditor";
 import { GefenAccountsRemovalModal } from "../components/GefenAccountsRemovalModal";
 import { DuplicateContactPhonesModal } from "../components/DuplicateContactPhonesModal";
+import { ContactChangeMeetingsModal, previewContactChange, applyContactChangeDecisions } from "../components/meetings/ContactChangeMeetingsModal";
 import { duplicatePhonesToConfirm, duplicatePhonesKey } from "../components/contactPhoneDuplicates";
 import { SLOT_LABELS, slotsForSchool } from "../components/meetings/meetingCoordinatorSlots";
 import { GEFEN_FILES_SLOT_LABELS, gefenFilesSlotsForSchool, resolveGefenFilesResponsibleForSlot } from "../components/meetings/gefenFilesResponsibleSlots";
@@ -78,6 +79,7 @@ import { UnknownReportCodeModal, unknownCodesOf, unknownCodesContactPrefill } fr
 import SchoolProfileFieldTiles from "../components/SchoolProfileFieldTiles";
 import { FOUNDED_YEAR_ERROR, FOUNDED_YEAR_LABEL, PROFILE_FIELD_KEYS, PROFILE_SELECT_FIELDS, foundedYearForApi, isValidFoundedYear, profileFieldLabel } from "../constants/schoolProfileFields";
 import { GRADE_LEVEL_OPTIONS } from "../constants/gradeLevels";
+import SchoolEmailButton from "../components/meetings/SchoolEmailButton";
 
 const DIVISION_LABEL = {
   tikkon: "חטיבה עליונה",
@@ -3030,6 +3032,9 @@ export default function SchoolPage() {
   const separateAskedForRef = useRef(null);
   // One phone number on several contacts — asked once per set of repeats ("שמור בכל זאת").
   const [phoneDupPrompt, setPhoneDupPrompt] = useState(null);
+  // Asked before saving: future meetings that still invite a contact whose email this save
+  // takes off the card ({items, opts} — opts are the saveEdit options to resume with).
+  const [contactChangeMeetings, setContactChangeMeetings] = useState(null);
   const phoneDupConfirmedRef = useRef(null);
   const [removalBusy, setRemovalBusy] = useState(false);
   useEffect(() => {
@@ -4152,6 +4157,14 @@ export default function SchoolPage() {
       setRemovalPrompt({ mode: managingAdvisors ? "confirm" : "request", removed });
       return false;
     }
+    // A contact's email leaves the card while they're still invited to a future meeting → ask first.
+    if (!opts.contactDecisions) {
+      const affected = await previewContactChange(schoolId, editForm);
+      if (affected.length) {
+        setContactChangeMeetings({ items: affected, opts });
+        return false;
+      }
+    }
     setSaving(true);
     try {
       // Accounts first: a refused change stops the save before anything else is written.
@@ -4220,6 +4233,8 @@ export default function SchoolPage() {
         : parseInt(editForm.student_count, 10);
       await axios.put(`/schools/${schoolId}`, { ...editForm, ...chativaSync, ...legacyCoordinatorSync, student_count: studentCountValue, founded_year: foundedYearForApi(editForm.founded_year),
         advisor_pending_types: pendingToSave.length ? pendingToSave : null }, SCHOOL_CARD_SURFACE);
+      const decisionsError = await applyContactChangeDecisions(schoolId, opts.contactDecisions);
+      if (opts.contactDecisions?.length && !decisionsError) loadMeetings({ silent: true });
       if (managingAdvisors && (meetingDraftsDirty || opts.markSeparate)) {
         for (const [year, d] of Object.entries(drafts)) {
           const changed = year === academicYear
@@ -4295,7 +4310,7 @@ export default function SchoolPage() {
       }));
       setIsEditing(false);
       setOriginalForm(null);
-      setSaveError("");
+      setSaveError(decisionsError);
       return true;
     } catch (err) {
       const detail = err?.response?.data?.detail;
@@ -4465,6 +4480,14 @@ export default function SchoolPage() {
   const focusBtn = (key, title) => (
     <FocusToggleButton focused={focusedSection === key} title={title} data-section-focus-key={key}
       onClick={() => changeFocusedSection(focusedSection === key ? null : key)} />
+  );
+  // "אנשי קשר" header: ✉ (email to the contacts — only with the org's Microsoft connection) to the
+  // right of the expand button.
+  const contactsHeaderActions = (
+    <div className="flex items-center gap-1">
+      {showCalendarColumn && <SchoolEmailButton schoolId={schoolId} schoolName={school?.name} surface="school_card" />}
+      {focusBtn("contacts", "אנשי קשר")}
+    </div>
   );
   const focusBackBar = focusedSection && (
     <div data-section-focus-bar="">
@@ -4680,6 +4703,18 @@ export default function SchoolPage() {
           confirming={submittingDeleteRequest}
           onConfirm={submitDeleteRequest}
           onCancel={() => setShowDeleteRequestConfirm(false)}
+        />
+      )}
+
+      {contactChangeMeetings && (
+        <ContactChangeMeetingsModal
+          items={contactChangeMeetings.items}
+          onCancel={() => setContactChangeMeetings(null)}
+          onConfirm={decisions => {
+            const { opts } = contactChangeMeetings;
+            setContactChangeMeetings(null);
+            saveEdit({ ...opts, contactDecisions: decisions });
+          }}
         />
       )}
 
@@ -5202,7 +5237,7 @@ export default function SchoolPage() {
                   <div className={`${sectionCardCls} ${sectionHidden("contacts")} ${sectionFocusCls("contacts")}`}>
                   <div className={sectionHeaderCls}>
                     {sectionTitle(Phone, "אנשי קשר", ACCENT_INDIGO)}
-                    {focusBtn("contacts", "אנשי קשר")}
+                    {contactsHeaderActions}
                   </div>
                   <div className={sectionBodyCls}>
                     {(() => {
@@ -5746,7 +5781,7 @@ export default function SchoolPage() {
                   <div className={rowCls(["contacts", "advisors"])}>
                   {/* אנשי קשר card */}
                   <div className={`${sectionCardCls} ${sectionHidden("contacts")} ${sectionFocusCls("contacts")}`}>
-                    <div className={sectionHeaderCls}>{sectionTitle(Phone, "אנשי קשר", ACCENT_INDIGO)}{focusBtn("contacts", "אנשי קשר")}</div>
+                    <div className={sectionHeaderCls}>{sectionTitle(Phone, "אנשי קשר", ACCENT_INDIGO)}{contactsHeaderActions}</div>
                     <div className={sectionBodyCls}>
                     {(() => {
                       const activeSlots = slotsForSchool(school, yearAdminData.service_type);

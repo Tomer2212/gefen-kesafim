@@ -2888,3 +2888,53 @@ def test_personal_note_reminder_flow(org_b_client, admin_db):
         assert r.json()["note"]["remind_at"] is None
     finally:
         org_b_client.delete(f"/personal/notes/{note_id}")
+
+
+# ── contact-change decisions (a contact's email left the card while still invited) ──
+
+def test_contact_change_decisions_cross_org_rejected(org_b_client, admin_db):
+    before = admin_db.table("meetings").select("participants").eq("id", ORG_A_MEETING_ID).execute().data
+    resp = org_b_client.post(f"/schools/{ORG_A_MEETING_SCHOOL_ID}/meetings/contact-change-decisions",
+                             json={"decisions": [{"meeting_id": ORG_A_MEETING_ID, "email": "x@example.com", "action": "remove"}]})
+    assert resp.status_code in (403, 404), resp.text
+    # Another org's meeting under the caller's own school id is never touched either.
+    resp = org_b_client.post(f"/schools/{ORG_B_SCHOOL_ID}/meetings/contact-change-decisions",
+                             json={"decisions": [{"meeting_id": ORG_A_MEETING_ID, "email": "x@example.com", "action": "remove"}]})
+    assert resp.status_code in (403, 404, 409), resp.text
+    after = admin_db.table("meetings").select("participants").eq("id", ORG_A_MEETING_ID).execute().data
+    assert before == after
+
+
+def test_contact_change_decisions_same_org_works(org_b_client, admin_db):
+    gone = f"gone-{uuid.uuid4().hex[:8]}@example.com"
+    meeting = admin_db.table("meetings").insert({
+        "school_id": ORG_B_SCHOOL_ID, "status": "scheduled", "meeting_date": "2027-06-01",
+        "start_time": "09:00", "end_time": "10:00", "advisor_ids": [ORG_B_OWNER_ID], "reminder_enabled": True,
+        "participants": [{"key": "extra_9", "name": "עזב", "email": gone}],
+    }).execute().data[0]
+    try:
+        r = org_b_client.post(f"/schools/{ORG_B_SCHOOL_ID}/meetings/contact-change-decisions",
+                              json={"decisions": [{"meeting_id": meeting["id"], "email": gone, "action": "remove"}]})
+        assert r.status_code == 200, r.text
+        saved = admin_db.table("meetings").select("participants, reminder_enabled").eq("id", meeting["id"]).execute().data[0]
+        assert saved["participants"] == [] and saved["reminder_enabled"] is False
+    finally:
+        admin_db.table("meeting_activity").delete().eq("meeting_id", meeting["id"]).execute()
+        admin_db.table("meetings").delete().eq("id", meeting["id"]).execute()
+
+
+def test_contact_change_preview_cross_org_rejected(org_b_client):
+    resp = org_b_client.post(f"/schools/{ORG_A_MEETING_SCHOOL_ID}/meetings/contact-change-preview",
+                             json={"changes": {"principal_email": "x@example.com"}})
+    assert resp.status_code in (403, 404), resp.text
+
+
+def test_contact_change_preview_same_org_works(org_b_client, admin_db):
+    before = admin_db.table("schools").select("principal_email").eq("id", ORG_B_SCHOOL_ID).execute().data[0]
+    resp = org_b_client.post(f"/schools/{ORG_B_SCHOOL_ID}/meetings/contact-change-preview",
+                             json={"changes": {"principal_email": f"new-{uuid.uuid4().hex[:8]}@example.com"}})
+    assert resp.status_code == 200, resp.text
+    assert isinstance(resp.json()["items"], list)
+    # A preview never writes the card.
+    after = admin_db.table("schools").select("principal_email").eq("id", ORG_B_SCHOOL_ID).execute().data[0]
+    assert before == after

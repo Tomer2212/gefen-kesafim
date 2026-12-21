@@ -17,6 +17,7 @@ import OverdueMeetingsPanel from "../components/meetings/OverdueMeetingsPanel";
 import AdvisorPendingPanel from "../components/AdvisorPendingPanel";
 import NotePreview, { noteReminderLink, noteReminderText, noteReminderTitle } from "../components/NotePreview";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
+import { ContactChangeMeetingsModal, previewContactChange, applyContactChangeDecisions } from "../components/meetings/ContactChangeMeetingsModal";
 import { CheckFileRequestsList } from "../components/checkFileRequests/CheckFileRequestsLog";
 import { ambiguousCallOptions } from "../components/calls/ambiguousCallOptions";
 
@@ -551,7 +552,7 @@ function MeetingFilesArrivedDetail({ meetingId, schoolId, academicYear }) {
 // Single notification row
 // ---------------------------------------------------------------------------
 
-function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDeleteApproved, role }) {
+function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDeleteApproved, onContactChangeMeetings, onContactChangeWarning, role }) {
   const navigate = useNavigate();
   const { openTask } = useTasks();
   const { addCallAttribReminder } = useMeetingReminders();
@@ -680,8 +681,22 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
     }
   }
 
-  async function handleReview(status, approvedFields = null) {
+  async function handleReview(status, approvedFields = null, contactDecisions = null) {
     if (submitting || reviewed) return;
+    const schoolId = notif.school_id || data.school_id;
+    // Approving takes a contact's email off the card while they're still invited to a future
+    // meeting → ask first; "ביטול שינויים" leaves the request pending.
+    if (status === "approved" && !isProfileRequest && !data.is_delete_request && !contactDecisions && schoolId) {
+      setSubmitting(true);
+      const all = data.proposed_changes || {};
+      const changes = approvedFields === null ? all : Object.fromEntries(Object.entries(all).filter(([k]) => approvedFields.includes(k)));
+      const affected = await previewContactChange(schoolId, changes);
+      setSubmitting(false);
+      if (affected.length) {
+        onContactChangeMeetings?.(affected, decisions => handleReview(status, approvedFields, decisions));
+        return;
+      }
+    }
     setSubmitting(true);
     try {
       const body = { status, reviewer_note: reviewNote || null };
@@ -695,6 +710,10 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
       onRead(notif.id);
       if (status === "approved" && data.is_delete_request && data.school_name) {
         onDeleteApproved?.(data.school_name, res.data?.school_status);
+      }
+      if (status === "approved" && contactDecisions?.length) {
+        const decisionsError = await applyContactChangeDecisions(schoolId, contactDecisions);
+        if (decisionsError) onContactChangeWarning?.(decisionsError);
       }
       setTimeout(() => {
         onToggle(notif.id);
@@ -1002,6 +1021,9 @@ export default function NotificationsPage() {
   const [showSettings, setShowSettings] = useState(false);
   const [markingAll, setMarkingAll] = useState(false);
   const [removedInfo, setRemovedInfo] = useState(null);
+  // Asked before approving a contact change: {items, resume(decisions)}.
+  const [contactChangeMeetings, setContactChangeMeetings] = useState(null);
+  const [contactChangeWarning, setContactChangeWarning] = useState("");
   // "טרם נקראו" filter — remembered per browser.
   const [unreadOnly, setUnreadOnly] = useState(() => {
     try { return localStorage.getItem(UNREAD_ONLY_KEY) === "1"; } catch { return false; }
@@ -1293,6 +1315,8 @@ export default function NotificationsPage() {
                       onToggle={handleToggle}
                       onRead={handleRead}
                       onReload={load}
+                      onContactChangeMeetings={(items, resume) => setContactChangeMeetings({ items, resume })}
+                      onContactChangeWarning={setContactChangeWarning}
                       onDeleteApproved={(schoolName, status) => setRemovedInfo({ schoolName, ...(status === "directory" ? { directoryCount: 1 } : { recycleCount: 1 }) })}
                       role={role}
                     />
@@ -1310,6 +1334,26 @@ export default function NotificationsPage() {
         </div>
       </div>
       {removedInfo && <SchoolRemovedModal {...removedInfo} onClose={() => setRemovedInfo(null)} />}
+      {contactChangeMeetings && (
+        <ContactChangeMeetingsModal
+          items={contactChangeMeetings.items}
+          confirmLabel="אשר את הבקשה"
+          onCancel={() => setContactChangeMeetings(null)}
+          onConfirm={decisions => {
+            const { resume } = contactChangeMeetings;
+            setContactChangeMeetings(null);
+            resume(decisions);
+          }}
+        />
+      )}
+      {contactChangeWarning && (
+        <div role="alert" dir="rtl"
+          className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-white border border-red-200 shadow-lg rounded-xl px-4 py-3 flex items-center gap-3 text-sm text-red-700">
+          <span>{contactChangeWarning}</span>
+          <button type="button" onClick={() => setContactChangeWarning("")} aria-label="סגור הודעה"
+            className="text-slate-400 hover:text-slate-600">✕</button>
+        </div>
+      )}
     </div>
   );
 }

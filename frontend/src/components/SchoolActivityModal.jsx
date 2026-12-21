@@ -6,6 +6,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { AUTHOR_COLORS, formatUpdateDate } from "./SchoolNotesModal";
 import { fieldLabel, formatFieldValue } from "./schoolFieldLabels";
 import { PROFILE_FIELD_KEYS } from "../constants/schoolProfileFields";
+import { SentNoteEmailDialog } from "./meetings/NoteEmailComposer";
 
 // "תיעוד פעולות" — who changed which field of the school card's "פרטי בית הספר" tab, from what to
 // what, when and from which screen (GET /schools/{id}/activity). Direct changes and update
@@ -42,6 +43,7 @@ const ESCORT_FIELDS = new Set(["client_status", "service_type", "order_amount_ge
 
 function categoryOf(field) {
   if (field === "file") return "files";
+  if (field === "email") return "emails";
   if (INSTITUTION_FIELDS.has(field)) return "institution";
   if (ESCORT_FIELDS.has(field)) return "escort";
   if (field === "restrict_access_to") return "access";
@@ -58,6 +60,7 @@ const CATEGORIES = [
   { key: "advisors", label: "יועצים מלווים" },
   { key: "access", label: "הרשאות גישה" },
   { key: "files", label: "קבצים" },
+  { key: "emails", label: "מיילים" },
 ];
 
 function personName(profiles, id) {
@@ -164,6 +167,7 @@ export function SchoolActivityModal({ schoolId, schoolName, academicYear, onClos
   const [yearFilter, setYearFilter] = useState(academicYear || "");
   const [fieldFilter, setFieldFilter] = useState(null);
   const [expandedCreated, setExpandedCreated] = useState(false);
+  const [sentView, setSentView] = useState(null); // email id shown in SentNoteEmailDialog
 
   useEffect(() => {
     let cancelled = false;
@@ -210,7 +214,7 @@ export function SchoolActivityModal({ schoolId, schoolName, academicYear, onClos
   }).filter(Boolean);
 
   // "עודכן לאחרונה" = the school's details — adding/removing a file in "קבצים" isn't one.
-  const lastChange = events.find(e => !["created", "file_uploaded", "file_deleted"].includes(e.kind));
+  const lastChange = events.find(e => !["created", "file_uploaded", "file_deleted", "email_sent"].includes(e.kind));
   const created = events.find(e => e.kind === "created");
 
   function pickField(field) {
@@ -300,6 +304,33 @@ export function SchoolActivityModal({ schoolId, schoolName, academicYear, onClos
               )}
               {file.description && <span style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>תיאור: {file.description}</span>}
             </div>
+          )}
+        </article>
+      );
+    }
+
+    // An email sent to the card's contacts — from its "אנשי קשר" or from a meeting note (note_emails.py).
+    if (ev.kind === "email_sent") {
+      const m = ev.changes?.email?.to || {};
+      const who = rs => (rs || []).map(r => r.name ? `${r.name}${r.label ? ` (${r.label})` : ""}` : r.email).join(", ");
+      return (
+        <article key={ev.id} className={`rounded-xl border p-3 text-xs ${ev.bounced ? "border-amber-200 bg-amber-50/60" : "border-slate-200 bg-white"}`}>
+          <header className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-600">
+            {actorBadge}
+            <span className="text-slate-700">שלח/ה מייל{m.sender_email ? <> מ-<span dir="ltr">{m.sender_email}</span></> : ""}</span>
+            {m.origin === "note" && <span className="text-slate-500">· מתוך הערת פגישה</span>}
+            <span className="text-slate-400">· {formatUpdateDate(ev.created_at)}</span>
+            {source && <span className="text-slate-500">· {source}</span>}
+          </header>
+          <div className="mt-1.5 text-slate-600 flex flex-col gap-0.5">
+            <span>נושא: <strong className="text-slate-800">{m.subject || "—"}</strong></span>
+            <span>אל: {who(m.to) || "—"}</span>
+            {m.cc?.length > 0 && <span>עותק: {who(m.cc)}</span>}
+            {m.attachments?.length > 0 && <span>📎 {m.attachments.join(", ")}</span>}
+            {ev.bounced && <span role="alert" className="text-amber-800 font-semibold">⚠ המייל לא נמסר לאחד הנמענים או יותר — כדאי לבדוק את הכתובות</span>}
+          </div>
+          {m.email_id && (
+            <button type="button" onClick={() => setSentView(m.email_id)} className="mt-1.5 text-blue-700 hover:underline">הצג את המייל</button>
           )}
         </article>
       );
@@ -426,6 +457,7 @@ export function SchoolActivityModal({ schoolId, schoolName, academicYear, onClos
           לחיצה על שם שדה מציגה את כל ההיסטוריה שלו. שינויים שבוצעו לפני הפעלת התיעוד אינם מוצגים, למעט בקשות עדכון.
         </p>
       </div>
+      {sentView && <SentNoteEmailDialog schoolId={schoolId} emailId={sentView} onClose={() => setSentView(null)} />}
     </div>,
     document.body
   );

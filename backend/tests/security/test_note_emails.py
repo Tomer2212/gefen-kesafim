@@ -123,6 +123,7 @@ def sandbox_note(admin_db):
         admin_db.table("meeting_note_emails").delete().eq("meeting_id", meeting["id"]).execute()
         admin_db.table("notifications").delete().eq("type", note_emails.NOTIFICATION_TYPE).eq("ref_id", meeting["id"]).execute()
         admin_db.table("meeting_activity").delete().eq("meeting_id", meeting["id"]).execute()
+        admin_db.table("school_activity").delete().eq("school_id", ORG_B_SCHOOL_ID).eq("action", "email_sent").execute()
         admin_db.table("meeting_notes").delete().eq("id", note["id"]).execute()
         admin_db.table("meetings").delete().eq("id", meeting["id"]).execute()
 
@@ -250,3 +251,122 @@ def test_bounce_checks(sandbox_note, monkeypatch, admin_db):
     # Never twice.
     note_emails.run_bounce_checks(admin_db, now)
     assert len(admin_db.table("notifications").select("id").eq("type", note_emails.NOTIFICATION_TYPE).eq("ref_id", meeting["id"]).execute().data) == 1
+
+
+# ---------------------------------------------------------------------------
+# The card's "אנשי קשר" (context 'school')
+# ---------------------------------------------------------------------------
+
+BASE_A_CARD = f"/schools/{ORG_A_MEETING_SCHOOL_ID}"
+
+
+def test_school_email_endpoints_cross_org_rejected(org_b_client):
+    fake = FAKE_NOTE
+    calls = [
+        ("get", f"{BASE_A_CARD}/school-email/options", {}),
+        ("get", f"{BASE_A_CARD}/school-email/drafts/{fake}", {}),
+        ("post", f"{BASE_A_CARD}/school-email/drafts", {"json": {"subject": "x"}}),
+        ("put", f"{BASE_A_CARD}/school-email/drafts/{fake}", {"json": {"subject": "x"}}),
+        ("delete", f"{BASE_A_CARD}/school-email/drafts/{fake}", {}),
+        ("post", f"{BASE_A_CARD}/school-email/attachments", {"files": {"file": ("a.pdf", b"%PDF-1.4", "application/pdf")}}),
+        ("delete", f"{BASE_A_CARD}/school-email/attachments", {"params": {"draft_id": fake, "key": "x"}}),
+        ("post", f"{BASE_A_CARD}/school-email/send", {"json": {"to": [{"email": "a@b.co"}], "subject": "x", "body_html": "<p>x</p>"}}),
+        ("get", f"{BASE_A_CARD}/emails/{fake}", {}),
+    ]
+    for method, url, kw in calls:
+        r = getattr(org_b_client, method)(url, **kw)
+        assert r.status_code in (403, 404), (method, url, r.status_code, r.text)
+
+
+@pytest.fixture
+def card_cleanup(admin_db):
+    yield
+    rows = (admin_db.table("meeting_note_emails").select("id, attachments").eq("school_id", ORG_B_SCHOOL_ID)
+            .eq("context", "school").execute().data or [])
+    for r in rows:
+        note_emails.remove_attachment_files(admin_db, r.get("attachments"))
+    if rows:
+        admin_db.table("meeting_note_emails").delete().in_("id", [r["id"] for r in rows]).execute()
+    admin_db.table("school_activity").delete().eq("school_id", ORG_B_SCHOOL_ID).eq("action", "email_sent").execute()
+
+
+def test_school_email_flow_same_org(org_b_client, org_b_manager_client, fake_mailbox, card_cleanup, admin_db):
+    base = f"/schools/{ORG_B_SCHOOL_ID}"
+    opts = org_b_client.get(f"{base}/school-email/options")
+    assert opts.status_code == 200, opts.text
+    assert opts.json()["drafts"] == []
+
+    # Two drafts; the list shows both, only to their author.
+    d1 = org_b_client.post(f"{base}/school-email/drafts", json={"subject": "ראשונה", "to": [{"email": "a@example.com"}]}).json()["draft"]
+    up = org_b_client.post(f"{base}/school-email/attachments", files={"file": ("x.pdf", b"%PDF-1.4", "application/pdf")})
+    assert up.status_code == 200, up.text
+    d2_id = up.json()["draft_id"]  # a file attached before saving creates the draft
+    assert d2_id != d1["id"]
+    r = org_b_client.put(f"{base}/school-email/drafts/{d2_id}", json={"subject": "שנייה"})
+    assert r.status_code == 200 and r.json()["draft"]["attachments"][0]["filename"] == "x.pdf"
+    drafts = org_b_client.get(f"{base}/school-email/options").json()["drafts"]
+    assert {d["subject"] for d in drafts} == {"ראשונה", "שנייה"}
+    assert org_b_manager_client.get(f"{base}/school-email/options").json()["drafts"] == []
+    assert org_b_manager_client.get(f"{base}/school-email/drafts/{d1['id']}").status_code == 404
+    assert org_b_manager_client.delete(f"{base}/school-email/drafts/{d1['id']}").status_code == 404
+
+    # Send the second (with its file); logged in תיעוד פעולות.
+    r = org_b_client.post(f"{base}/school-email/send", headers={"X-Client-Surface": "school_card"}, json={
+        "draft_id": d2_id, "to": [{"email": "school@example.com", "name": "רינה", "label": "מזכירה", "kind": "contact"}],
+        "subject": "שנייה", "body_html": "<p>שלום</p>"})
+    assert r.status_code == 200, r.text
+    assert fake_mailbox[0][1]["attachments"][0]["filename"] == "x.pdf"
+    assert org_b_client.get(f"{base}/school-email/drafts/{d2_id}").status_code == 404  # no longer a draft
+    acts = (admin_db.table("school_activity").select("source, changes").eq("school_id", ORG_B_SCHOOL_ID)
+            .eq("action", "email_sent").execute().data)
+    assert len(acts) == 1 and acts[0]["source"] == "school_card"
+    logged = acts[0]["changes"]["email"]["to"]
+    assert logged["origin"] == "card" and logged["subject"] == "שנייה" and logged["attachments"] == ["x.pdf"]
+    activity = org_b_client.get(f"{base}/activity").json()
+    ev = [e for e in activity["events"] if e["kind"] == "email_sent"]
+    assert ev and ev[0]["bounced"] is False
+    view = org_b_manager_client.get(f"{base}/emails/{r.json()['id']}")
+    assert view.status_code == 200 and view.json()["subject"] == "שנייה"
+
+    # Sent without a draft (a new email straight away).
+    r = org_b_client.post(f"{base}/school-email/send", json={"to": [{"email": "b@example.com"}], "subject": "ישיר", "body_html": "<p>x</p>"})
+    assert r.status_code == 200, r.text
+    org_b_client.delete(f"{base}/school-email/drafts/{d1['id']}")
+
+
+def test_note_email_is_logged_in_school_activity(org_b_client, sandbox_note, fake_mailbox, card_cleanup, admin_db):
+    meeting, note = sandbox_note
+    r = org_b_client.post(f"/schools/{ORG_B_SCHOOL_ID}/meetings/{meeting['id']}/note-email/send", json={
+        "note_id": note["id"], "to": [{"email": "school@example.com"}], "subject": "מהערה", "body_html": "<p>x</p>"})
+    assert r.status_code == 200, r.text
+    acts = (admin_db.table("school_activity").select("changes").eq("school_id", ORG_B_SCHOOL_ID)
+            .eq("action", "email_sent").execute().data)
+    assert any(a["changes"]["email"]["to"]["origin"] == "note" and a["changes"]["email"]["to"]["meeting_id"] == meeting["id"] for a in acts)
+
+
+def test_bounce_without_meeting_links_to_card(monkeypatch, card_cleanup, admin_db):
+    import graph_client
+    row = admin_db.table("meeting_note_emails").insert({
+        "org_id": "b716cf8c-7b35-44f8-98ff-e0a1cc584d72", "school_id": ORG_B_SCHOOL_ID, "context": "school",
+        "author_id": ORG_B_OWNER_ID, "status": "sent", "subject": "חזרה מכרטיס",
+        "sent_at": (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(), "bounce_check_status": "pending",
+    }).execute().data[0]
+    monkeypatch.setattr(graph_client, "find_bounce_for_subject", lambda *a: True)
+    try:
+        note_emails.run_bounce_checks(admin_db)
+        n = admin_db.table("notifications").select("id, data, ref_id").eq("type", note_emails.NOTIFICATION_TYPE).eq("ref_id", ORG_B_SCHOOL_ID).execute().data
+        assert n and n[0]["data"]["deeplink"] == f"/school/{ORG_B_SCHOOL_ID}?tab=info"
+    finally:
+        admin_db.table("notifications").delete().eq("type", note_emails.NOTIFICATION_TYPE).eq("ref_id", ORG_B_SCHOOL_ID).execute()
+        admin_db.table("meeting_note_emails").delete().eq("id", row["id"]).execute()
+
+
+def test_cleanup_removes_only_empty_old_drafts(card_cleanup, admin_db):
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    base = {"org_id": "b716cf8c-7b35-44f8-98ff-e0a1cc584d72", "school_id": ORG_B_SCHOOL_ID, "context": "school",
+            "author_id": ORG_B_OWNER_ID, "status": "draft", "updated_at": old}
+    empty = admin_db.table("meeting_note_emails").insert({**base, "body_html": "<p></p>"}).execute().data[0]["id"]
+    written = admin_db.table("meeting_note_emails").insert({**base, "subject": "חשוב"}).execute().data[0]["id"]
+    note_emails.cleanup_stale_drafts(admin_db)
+    left = {r["id"] for r in admin_db.table("meeting_note_emails").select("id").in_("id", [empty, written]).execute().data}
+    assert left == {written}

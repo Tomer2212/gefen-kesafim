@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 import httpx
@@ -74,6 +74,7 @@ import booking_requests
 import call_conversations
 import meeting_plan
 import client_entities
+import contact_change_meetings
 import meeting_activity
 import meeting_end_prompts
 import meeting_overlaps
@@ -12715,6 +12716,95 @@ def resolve_booking_request(school_id: str, meeting_id: str, body: BookingReques
     return {"ok": True}
 
 
+class ContactChangeDecisionIn(BaseModel):
+    meeting_id: str
+    email: str
+    action: Literal["remove", "replace"]
+
+
+class ContactChangeDecisionsIn(BaseModel):
+    decisions: list[ContactChangeDecisionIn]
+
+
+class ContactChangePreviewIn(BaseModel):
+    changes: dict
+
+
+def _contact_change_school(db, user: dict, school_id: str) -> dict:
+    """The card's contact fields, for whoever may edit the card directly (the approver of an
+    update request is a manager). 404 for another org's school."""
+    rows = (
+        db.table("schools").select(f"id, client_type, {contact_change_meetings.SELECT}")
+        .eq("id", school_id).eq("org_id", user["org_id"]).execute().data
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
+    school = rows[0]
+    if user["role"] not in ("owner", "manager") and not _can_complete_directory_copy(db, user, school_id):
+        if not _check_permission(db, user, "can_edit_school_directly"):
+            raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+        if not client_entities.is_entity(school):
+            assigned = (
+                db.table("advisor_schools").select("school_id")
+                .eq("advisor_id", user["id"]).eq("school_id", school_id).execute().data
+            )
+            if not assigned:
+                raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
+    return school
+
+
+@router.post("/{school_id}/meetings/contact-change-preview")
+def preview_contact_change_meetings(school_id: str, body: ContactChangePreviewIn,
+                                    user: Annotated[dict, Depends(get_current_user)]):
+    """Asked BEFORE a contact save (school card, client card, approving an update request):
+    which open future meetings still invite an email these changes take off the card. Writes
+    nothing, so "ביטול שינויים" in ContactChangeMeetingsModal simply doesn't save."""
+    db = get_admin_client()
+    school = _contact_change_school(db, user, school_id)
+    return {"items": contact_change_meetings.preview(db, school_id, school, body.changes)}
+
+
+@router.post("/{school_id}/meetings/contact-change-decisions")
+def apply_contact_change_decisions(school_id: str, body: ContactChangeDecisionsIn,
+                                   user: Annotated[dict, Depends(get_current_user)]):
+    """The answers of ContactChangeMeetingsModal, sent right after the contact save: each
+    future meeting that still invites a removed email is kept (nothing sent here), has it
+    removed, or has it replaced by the role's CURRENT contact (read from the card here, never
+    from the client). Only an email that is no longer on the card, on an open future meeting
+    of this school, can be touched."""
+    if not body.decisions:
+        return {"ok": True, "updated": 0}
+    db = get_admin_client()
+    school = _contact_change_school(db, user, school_id)
+    on_card = contact_change_meetings.card_emails(school)
+    meeting_ids = list({d.meeting_id for d in body.decisions})
+    meetings = {m["id"]: m for m in contact_change_meetings.open_future_meetings(db, school_id, meeting_ids)}
+    # Every decision is checked before any meeting is written, so a refused one never leaves
+    # the earlier meetings of the same answer already changed.
+    patches = []
+    for d in body.decisions:
+        meeting = meetings.get(d.meeting_id)
+        if not meeting:
+            raise HTTPException(status_code=409, detail={
+                "code": "meeting_changed", "message": "אחת הפגישות כבר אינה פגישה עתידית פעילה — רעננו את הדף."})
+        if d.email.strip().lower() in on_card:
+            raise HTTPException(status_code=409, detail={
+                "code": "email_on_card", "message": f"המייל {d.email} עדיין מופיע בכרטיס — אין צורך לשנות את הפגישה."})
+        try:
+            patch = contact_change_meetings.apply_decision(meeting, d.email, d.action, school)
+        except ValueError:
+            raise HTTPException(status_code=409, detail={
+                "code": "no_replacement", "message": "אין איש קשר חדש עם מייל בתפקיד הזה — בחרו להשאיר או להסיר."})
+        if patch is None:
+            continue
+        meeting.update(patch)
+        patches.append((meeting["id"], patch))
+    for meeting_id, patch in patches:
+        _apply_meeting_patch(db, user["org_id"], school_id, meeting_id, patch,
+                             actor_id=user["id"], actor_type="user", source="contact_change")
+    return {"ok": True, "updated": len(patches)}
+
+
 @router.patch("/{school_id}/meetings/{meeting_id}")
 def patch_meeting(school_id: str, meeting_id: str, body: MeetingStatusPatchIn, user: Annotated[dict, Depends(get_current_user)],
                   x_client_surface: Annotated[str | None, Header()] = None):
@@ -13564,6 +13654,20 @@ def get_school_activity(school_id: str, user: Annotated[dict, Depends(get_curren
     events = []
     for e in _merge_school_activity(direct):
         events.append({**e, "kind": "change" if e["action"] == "updated" else e["action"]})
+
+    # Sent emails (note_emails.py): did one bounce since? — non-fatal.
+    email_ids = [((e.get("changes") or {}).get("email") or {}).get("to", {}).get("email_id")
+                 for e in events if e["kind"] == "email_sent"]
+    email_ids = [i for i in email_ids if i]
+    if email_ids:
+        try:
+            bounced = {r["id"] for r in (get_admin_client().table("meeting_note_emails").select("id")
+                       .in_("id", email_ids).eq("bounce_check_status", "bounced").execute().data or [])}
+            for e in events:
+                if e["kind"] == "email_sent":
+                    e["bounced"] = (((e.get("changes") or {}).get("email") or {}).get("to") or {}).get("email_id") in bounced
+        except Exception as exc:
+            logger.warning("school activity: email bounce enrichment failed (non-fatal): %s", exc)
 
     for req in requests:
         proposed = req.get("proposed_changes") or {}

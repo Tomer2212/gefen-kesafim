@@ -7,6 +7,7 @@ import Sidebar from "../components/Sidebar";
 import { AcademicYearSelector } from "../components/AcademicYearSelector";
 import { MultiSelectChips } from "../components/MultiSelectChips";
 import { SchoolActivityModal } from "../components/SchoolActivityModal";
+import SchoolEmailButton from "../components/meetings/SchoolEmailButton";
 import { MeetingsTable } from "../components/meetings/MeetingsTable";
 import { MeetingSummaryModal } from "../components/meetings/MeetingSummaryModal";
 import MeetingsExportButtons from "../components/meetings/MeetingsExportButtons";
@@ -19,6 +20,7 @@ import { useMeetingNotes } from "../context/MeetingNotesContext";
 import { DEFAULT_ACADEMIC_YEAR } from "../constants/academicYears";
 import { ENTITY_TYPE_LABELS } from "../constants/clientEntities";
 import { DuplicateContactPhonesModal } from "../components/DuplicateContactPhonesModal";
+import { ContactChangeMeetingsModal, previewContactChange, applyContactChangeDecisions } from "../components/meetings/ContactChangeMeetingsModal";
 import { duplicatePhonesToConfirm, duplicatePhonesKey } from "../components/contactPhoneDuplicates";
 
 // District / ownership client card ("/client/:clientId") — a lighter card than the school's:
@@ -66,15 +68,19 @@ function normalizeTime(t) {
   return `${hh}:${mm}`;
 }
 
-function ContactsSection({ client, onSaved, canEditDirectly, canRequestUpdate }) {
+function ContactsSection({ client, onSaved, onMeetingsChanged, canEditDirectly, canRequestUpdate, canEmail }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // The contacts were saved but the meeting participants weren't updated.
+  const [savedWarning, setSavedWarning] = useState("");
   // One phone number on several contacts — asked once per set of repeats ("שמור בכל זאת").
   const [phoneDupPrompt, setPhoneDupPrompt] = useState(null);
   const phoneDupConfirmedRef = useRef(null);
+  // Asked before saving: future meetings still inviting a contact whose email this save takes off the card.
+  const [contactChangeMeetings, setContactChangeMeetings] = useState(null);
   const contacts = client.extra_contacts || [];
   const canEdit = canEditDirectly || canRequestUpdate;
 
@@ -84,6 +90,7 @@ function ContactsSection({ client, onSaved, canEditDirectly, canRequestUpdate })
       : [{ ...EMPTY_CONTACT }]);
     setError("");
     setNotice("");
+    setSavedWarning("");
     setEditing(true);
   }
 
@@ -91,7 +98,7 @@ function ContactsSection({ client, onSaved, canEditDirectly, canRequestUpdate })
     setDraft(prev => prev.map((c, j) => (j === i ? { ...c, [field]: value } : c)));
   }
 
-  async function save() {
+  async function save(contactDecisions = null) {
     const cleaned = draft
       .map(c => ({ ...c, role: c.role.trim(), name: c.name.trim(), phone: c.phone.trim(), email: c.email.trim() }))
       .filter(c => c.name || c.phone || c.email);
@@ -104,12 +111,23 @@ function ContactsSection({ client, onSaved, canEditDirectly, canRequestUpdate })
       setPhoneDupPrompt(phoneDupes);
       return;
     }
+    // A contact's email leaves the card while they're still invited to a future meeting → ask first.
+    if (canEditDirectly && !contactDecisions) {
+      const affected = await previewContactChange(client.id, { extra_contacts: cleaned });
+      if (affected.length) {
+        setContactChangeMeetings(affected);
+        return;
+      }
+    }
     setSaving(true);
     setError("");
     try {
       if (canEditDirectly) {
         const res = await axios.put(`/clients/${client.id}/contacts`, { extra_contacts: cleaned });
         onSaved(res.data);
+        const decisionsError = await applyContactChangeDecisions(client.id, contactDecisions);
+        setSavedWarning(decisionsError);
+        if (!decisionsError && contactDecisions?.length) onMeetingsChanged?.();
       } else {
         await axios.post(`/schools/${client.id}/update-requests`, { proposed_changes: { extra_contacts: cleaned } });
         setNotice("הבקשה נשלחה לאישור מנהל");
@@ -129,13 +147,17 @@ function ContactsSection({ client, onSaved, canEditDirectly, canRequestUpdate })
           <Phone className="w-4 h-4 text-slate-400" aria-hidden="true" />
           אנשי קשר
         </h2>
-        {!editing && canEdit && (
-          <button type="button" onClick={startEdit} className="btn-ghost text-sm px-3 py-1.5">
-            {canEditDirectly ? "עריכה" : "בקשת עדכון"}
-          </button>
-        )}
+        <div className="flex items-center gap-1">
+          {canEmail && <SchoolEmailButton schoolId={client.id} schoolName={client.label} surface="client_card" />}
+          {!editing && canEdit && (
+            <button type="button" onClick={startEdit} className="btn-ghost text-sm px-3 py-1.5">
+              {canEditDirectly ? "עריכה" : "בקשת עדכון"}
+            </button>
+          )}
+        </div>
       </div>
       {notice && <p role="status" className="px-5 pt-3 text-sm text-green-700">{notice}</p>}
+      {savedWarning && <p role="alert" className="px-5 pt-3 text-sm text-red-600">{savedWarning}</p>}
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead>
@@ -212,7 +234,7 @@ function ContactsSection({ client, onSaved, canEditDirectly, canRequestUpdate })
           <div className="mr-auto flex items-center gap-2">
             {error && <span role="alert" className="text-sm text-red-600">{error}</span>}
             <button type="button" onClick={() => setEditing(false)} className="text-sm text-slate-500 hover:text-slate-700 px-3 py-1.5">ביטול</button>
-            <button type="button" onClick={save} disabled={saving} className="btn-blue text-sm px-4 py-1.5">
+            <button type="button" onClick={() => save()} disabled={saving} className="btn-blue text-sm px-4 py-1.5">
               {saving ? "שומר..." : canEditDirectly ? "שמירה" : "שלח בקשה"}
             </button>
           </div>
@@ -226,6 +248,16 @@ function ContactsSection({ client, onSaved, canEditDirectly, canRequestUpdate })
             phoneDupConfirmedRef.current = duplicatePhonesKey(phoneDupPrompt);
             setPhoneDupPrompt(null);
             save();
+          }}
+        />
+      )}
+      {contactChangeMeetings && (
+        <ContactChangeMeetingsModal
+          items={contactChangeMeetings}
+          onCancel={() => setContactChangeMeetings(null)}
+          onConfirm={decisions => {
+            setContactChangeMeetings(null);
+            save(decisions);
           }}
         />
       )}
@@ -522,8 +554,9 @@ export default function ClientPage() {
                 <div className="flex flex-col gap-5">
                   <ClientMarkSection client={client} onChanged={c => setClient(prev => ({ ...prev, ...c }))}
                     canMark={!!client.can_mark_client} canRequestUpdate={!!client.can_request_update} />
-                  <ContactsSection client={client} onSaved={c => setClient(prev => ({ ...prev, ...c }))}
-                    canEditDirectly={!!client.can_edit_directly} canRequestUpdate={!!client.can_request_update} />
+                  <ContactsSection client={client} onSaved={c => setClient(prev => ({ ...prev, ...c }))} onMeetingsChanged={() => loadMeetings({ silent: true })}
+                    canEditDirectly={!!client.can_edit_directly} canRequestUpdate={!!client.can_request_update}
+                    canEmail={showCalendarColumn} />
                 </div>
               )}
 

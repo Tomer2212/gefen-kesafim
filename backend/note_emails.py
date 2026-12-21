@@ -222,10 +222,13 @@ def _notify_bounce(db, row: dict) -> None:
     try:
         school = (db.table("schools").select("name, authority, symbol").eq("id", row["school_id"]).execute().data or [{}])[0]
         note_q = f"&note={row['note_id']}" if row.get("note_id") else ""
+        # An email from the card's contacts has no meeting: the link opens the card.
+        deeplink = (f"/school/{row['school_id']}?tab=meetings&meeting={row['meeting_id']}{note_q}"
+                    if row.get("meeting_id") else f"/school/{row['school_id']}?tab=info")
         db.table("notifications").insert({
             "recipient_id": row["author_id"],
             "type": NOTIFICATION_TYPE,
-            "ref_id": row["meeting_id"],
+            "ref_id": row.get("meeting_id") or row["school_id"],
             "school_id": row["school_id"],
             "data": {
                 "title": f'המייל "{row.get("subject") or ""}" לא נמסר לאחד הנמענים או יותר',
@@ -234,7 +237,7 @@ def _notify_bounce(db, row: dict) -> None:
                 "school_symbol": school.get("symbol"),
                 "meeting_id": row["meeting_id"],
                 "note_id": row.get("note_id"),
-                "deeplink": f"/school/{row['school_id']}?tab=meetings&meeting={row['meeting_id']}{note_q}",
+                "deeplink": deeplink,
             },
         }).execute()
     except Exception as exc:
@@ -252,14 +255,19 @@ def remove_attachment_files(db, attachments: list[dict] | None) -> None:
 
 
 def cleanup_stale_drafts(db, now: datetime | None = None) -> int:
-    """Daily (/maintenance/daily-cleanup): drafts untouched for DRAFT_MAX_AGE_DAYS go, with their files."""
+    """Daily (/maintenance/daily-cleanup): drafts untouched for DRAFT_MAX_AGE_DAYS that have nothing
+    written in them (no recipient, subject or text — e.g. left behind by a file attached and then
+    thrown away) go, with their files. A draft someone actually wrote is never removed by itself:
+    a card may keep several, and they stay in "טיוטות שמורות" until sent or deleted."""
     cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=DRAFT_MAX_AGE_DAYS)).isoformat()
     rows = (
-        db.table(TABLE).select("id, attachments").eq("status", "draft").lt("updated_at", cutoff)
-        .limit(500).execute().data or []
+        db.table(TABLE).select("id, attachments, to_recipients, cc_recipients, subject, body_html")
+        .eq("status", "draft").lt("updated_at", cutoff).limit(500).execute().data or []
     )
-    for r in rows:
+    empty = [r for r in rows if not r.get("to_recipients") and not r.get("cc_recipients")
+             and not (r.get("subject") or "").strip() and not re.sub(r"<[^>]*>|&nbsp;|\s", "", r.get("body_html") or "")]
+    for r in empty:
         remove_attachment_files(db, r.get("attachments"))
-    if rows:
-        db.table(TABLE).delete().in_("id", [r["id"] for r in rows]).eq("status", "draft").execute()
-    return len(rows)
+    if empty:
+        db.table(TABLE).delete().in_("id", [r["id"] for r in empty]).eq("status", "draft").execute()
+    return len(empty)

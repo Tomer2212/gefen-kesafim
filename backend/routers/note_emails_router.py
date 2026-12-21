@@ -12,12 +12,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 from pydantic import BaseModel
 
 import graph_client
 import meeting_activity
 import note_emails
+import school_activity
 import school_directory
 from auth import get_current_user
 from booking_logic import get_org_mailbox_capability
@@ -236,57 +237,21 @@ def _clean_payload(body: NoteEmailIn, *, for_send: bool) -> dict:
     return {"to_recipients": to, "cc_recipients": cc, "subject": subject or None, "body_html": body_html}
 
 
-@router.put("/{school_id}/meetings/{meeting_id}/note-email/draft")
-def save_note_email_draft(school_id: str, meeting_id: str, body: NoteEmailIn, user: Annotated[dict, Depends(get_current_user)]):
-    fields = _clean_payload(body, for_send=False)
-    db = get_admin_client()
-    _load_context(db, user, school_id, meeting_id)
-    _load_own_note(db, user, school_id, meeting_id, body.note_id)
-    draft = _get_or_create_draft(db, user, school_id, meeting_id, body.note_id)
-    row = (db.table(TABLE).update({**fields, "error": None, "updated_at": _now_iso()})
-           .eq("id", draft["id"]).eq("status", "draft").execute().data or [])
-    if not row:
-        raise HTTPException(status_code=409, detail="המייל כבר נשלח")
-    return {"draft": _public_draft(row[0])}
+# ---------------------------------------------------------------------------
+# Shared by both contexts (a meeting note / the school card's contacts)
+# ---------------------------------------------------------------------------
 
-
-@router.delete("/{school_id}/meetings/{meeting_id}/note-email/draft")
-def delete_note_email_draft(school_id: str, meeting_id: str, note_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    db = get_admin_client()
-    _load_context(db, user, school_id, meeting_id)
-    _load_own_note(db, user, school_id, meeting_id, note_id)
-    draft = _draft_of(db, note_id, user["id"])
-    if draft:
-        db.table(TABLE).delete().eq("id", draft["id"]).eq("status", "draft").execute()
-        note_emails.remove_attachment_files(db, draft.get("attachments"))
-    return {"ok": True}
-
-
-@router.post("/{school_id}/meetings/{meeting_id}/note-email/attachments")
-async def add_note_email_attachment(
-    school_id: str, meeting_id: str, user: Annotated[dict, Depends(get_current_user)],
-    note_id: str = Form(...), file: UploadFile = File(...),
-):
-    filename = (file.filename or "").strip() or "file"
-    ext = note_emails.extension_of(filename)
-    if ext not in note_emails.ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="סוג קובץ זה אינו מותר לצירוף")
-    content = await file.read(note_emails.MAX_ATTACHMENTS_BYTES + 1)
-    if not content:
-        raise HTTPException(status_code=400, detail="הקובץ ריק")
-    db = get_admin_client()
-    _load_context(db, user, school_id, meeting_id)
-    _load_own_note(db, user, school_id, meeting_id, note_id)
-    draft = _get_or_create_draft(db, user, school_id, meeting_id, note_id)
+def _attach(db, user: dict, draft: dict, filename: str, content: bytes, content_type: str | None) -> dict:
     attachments = list(draft.get("attachments") or [])
     if len(attachments) >= note_emails.MAX_ATTACHMENTS:
         raise HTTPException(status_code=400, detail=f"ניתן לצרף עד {note_emails.MAX_ATTACHMENTS} קבצים")
     total = sum(int(a.get("size") or 0) for a in attachments) + len(content)
     if total > note_emails.MAX_ATTACHMENTS_BYTES:
         raise HTTPException(status_code=400, detail="הקבצים גדולים מדי לשליחה במייל (עד 2.8MB בסך הכול)")
+    ext = note_emails.extension_of(filename)
     key = f"note-emails/{user['org_id']}/{draft['id']}/{uuid.uuid4().hex}{ext}"
-    db.storage.from_(note_emails.BUCKET).upload(key, content, {"content-type": file.content_type or "application/octet-stream"})
-    item = {"key": key, "filename": filename[:200], "size": len(content), "content_type": file.content_type}
+    db.storage.from_(note_emails.BUCKET).upload(key, content, {"content-type": content_type or "application/octet-stream"})
+    item = {"key": key, "filename": filename[:200], "size": len(content), "content_type": content_type}
     row = (db.table(TABLE).update({"attachments": attachments + [item], "updated_at": _now_iso()})
            .eq("id", draft["id"]).eq("status", "draft").execute().data or [])
     if not row:
@@ -295,38 +260,34 @@ async def add_note_email_attachment(
     return {"attachment": {k: item[k] for k in ("key", "filename", "size")}, "draft_id": draft["id"]}
 
 
-@router.delete("/{school_id}/meetings/{meeting_id}/note-email/attachments")
-def remove_note_email_attachment(school_id: str, meeting_id: str, note_id: str, key: str, user: Annotated[dict, Depends(get_current_user)]):
-    db = get_admin_client()
-    _load_context(db, user, school_id, meeting_id)
-    _load_own_note(db, user, school_id, meeting_id, note_id)
-    draft = _draft_of(db, note_id, user["id"])
+async def _read_upload(file: UploadFile) -> tuple[str, bytes]:
+    filename = (file.filename or "").strip() or "file"
+    if note_emails.extension_of(filename) not in note_emails.ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="סוג קובץ זה אינו מותר לצירוף")
+    content = await file.read(note_emails.MAX_ATTACHMENTS_BYTES + 1)
+    if not content:
+        raise HTTPException(status_code=400, detail="הקובץ ריק")
+    return filename, content
+
+
+def _detach(db, draft: dict | None, key: str) -> None:
     if not draft:
-        return {"ok": True}
+        return
     attachments = draft.get("attachments") or []
     removed = [a for a in attachments if a.get("key") == key]
     if removed:
         db.table(TABLE).update({"attachments": [a for a in attachments if a.get("key") != key], "updated_at": _now_iso()}) \
             .eq("id", draft["id"]).eq("status", "draft").execute()
         note_emails.remove_attachment_files(db, removed)
-    return {"ok": True}
 
 
-@router.post("/{school_id}/meetings/{meeting_id}/note-email/send")
-def send_note_email(school_id: str, meeting_id: str, body: NoteEmailIn, user: Annotated[dict, Depends(get_current_user)]):
-    """Sends from the author's own mailbox (Graph) — never Resend. The open draft (with its
-    attachments) is claimed draft→sending so a double click never sends twice; a failed send
-    goes back to being the draft, with the reason, so nothing typed is lost."""
+def _claim_and_send(db, user: dict, draft: dict, fields: dict, *, school_id: str, origin: str,
+                    meeting_id: str | None, surface: str | None) -> dict:
+    """Sends from the caller's own mailbox (Graph) — never Resend. Always through the one draft
+    row, claimed draft→sending, so two sends at the same instant can't both go out; a failed
+    send goes back to being that draft, with the reason, so nothing typed is lost. A sent email
+    is logged in the card's "תיעוד פעולות" (school_activity `email_sent`) whatever its origin."""
     from routers.tasks_router import _outlook_daily_count_ok_and_increment
-    fields = _clean_payload(body, for_send=True)
-    db = get_admin_client()
-    _load_context(db, user, school_id, meeting_id)
-    _load_own_note(db, user, school_id, meeting_id, body.note_id)
-    _require_mailbox(user["org_id"])
-
-    # Always through the one draft row (unique per note + author), so two sends at the same
-    # instant can't both go out: only one of them claims it.
-    draft = _get_or_create_draft(db, user, school_id, meeting_id, body.note_id)
     claimed = (db.table(TABLE).update({**fields, "status": "sending", "error": None, "updated_at": _now_iso()})
                .eq("id", draft["id"]).eq("status", "draft").execute().data or [])
     if not claimed:
@@ -339,7 +300,7 @@ def send_note_email(school_id: str, meeting_id: str, body: NoteEmailIn, user: An
                 .eq("id", row["id"]).eq("status", "sending").execute()
         except Exception as exc:
             logger.warning("note email %s: back to draft failed: %s", row["id"], exc)
-        raise HTTPException(status_code=422, detail={"code": code, "message": message})
+        raise HTTPException(status_code=422, detail={"code": code, "message": message, "draft_id": row["id"]})
 
     sender_email = graph_client._resolve_advisor_email(db, user["org_id"], user["id"])
     try:
@@ -374,16 +335,103 @@ def send_note_email(school_id: str, meeting_id: str, body: NoteEmailIn, user: An
     except Exception as exc:
         # Sent already — never report a failure (a retry would email the school twice).
         logger.error("note email %s sent but its row update failed: %s", row["id"], exc)
+    attachment_names = [a.get("filename") for a in (row.get("attachments") or [])]
+    school_activity.log_school_activity(
+        db, school_id=school_id, org_id=user["org_id"], actor_id=user["id"], source=surface,
+        action="email_sent", changes={"email": {"from": None, "to": {
+            "email_id": row["id"], "subject": fields["subject"], "sender_email": sender_email,
+            "to": fields["to_recipients"], "cc": fields["cc_recipients"], "attachments": attachment_names,
+            "origin": origin, "meeting_id": meeting_id,
+        }}},
+    )
+    return {"ok": True, "id": row["id"], "sent_at": sent_at, "sender_email": sender_email,
+            "attachments": attachment_names, "fields": fields}
+
+
+def _sent_view(db, r: dict) -> dict:
+    author = (db.table("profiles").select("full_name").eq("id", r["author_id"]).execute().data or [{}])[0]
+    return {
+        "id": r["id"], "subject": r.get("subject"), "body_html": r.get("body_html"), "sent_at": r.get("sent_at"),
+        "sender_email": r.get("sender_email"), "sender_name": author.get("full_name"),
+        "to": r.get("to_recipients") or [], "cc": r.get("cc_recipients") or [],
+        "attachments": [a.get("filename") for a in (r.get("attachments") or [])],
+        "bounced": r.get("bounce_check_status") == "bounced",
+        "context": r.get("context"), "meeting_id": r.get("meeting_id"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Meeting-note emails
+# ---------------------------------------------------------------------------
+
+@router.put("/{school_id}/meetings/{meeting_id}/note-email/draft")
+def save_note_email_draft(school_id: str, meeting_id: str, body: NoteEmailIn, user: Annotated[dict, Depends(get_current_user)]):
+    fields = _clean_payload(body, for_send=False)
+    db = get_admin_client()
+    _load_context(db, user, school_id, meeting_id)
+    _load_own_note(db, user, school_id, meeting_id, body.note_id)
+    draft = _get_or_create_draft(db, user, school_id, meeting_id, body.note_id)
+    row = (db.table(TABLE).update({**fields, "error": None, "updated_at": _now_iso()})
+           .eq("id", draft["id"]).eq("status", "draft").execute().data or [])
+    if not row:
+        raise HTTPException(status_code=409, detail="המייל כבר נשלח")
+    return {"draft": _public_draft(row[0])}
+
+
+@router.delete("/{school_id}/meetings/{meeting_id}/note-email/draft")
+def delete_note_email_draft(school_id: str, meeting_id: str, note_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    db = get_admin_client()
+    _load_context(db, user, school_id, meeting_id)
+    _load_own_note(db, user, school_id, meeting_id, note_id)
+    draft = _draft_of(db, note_id, user["id"])
+    if draft:
+        db.table(TABLE).delete().eq("id", draft["id"]).eq("status", "draft").execute()
+        note_emails.remove_attachment_files(db, draft.get("attachments"))
+    return {"ok": True}
+
+
+@router.post("/{school_id}/meetings/{meeting_id}/note-email/attachments")
+async def add_note_email_attachment(
+    school_id: str, meeting_id: str, user: Annotated[dict, Depends(get_current_user)],
+    note_id: str = Form(...), file: UploadFile = File(...),
+):
+    filename, content = await _read_upload(file)
+    db = get_admin_client()
+    _load_context(db, user, school_id, meeting_id)
+    _load_own_note(db, user, school_id, meeting_id, note_id)
+    draft = _get_or_create_draft(db, user, school_id, meeting_id, note_id)
+    return _attach(db, user, draft, filename, content, file.content_type)
+
+
+@router.delete("/{school_id}/meetings/{meeting_id}/note-email/attachments")
+def remove_note_email_attachment(school_id: str, meeting_id: str, note_id: str, key: str, user: Annotated[dict, Depends(get_current_user)]):
+    db = get_admin_client()
+    _load_context(db, user, school_id, meeting_id)
+    _load_own_note(db, user, school_id, meeting_id, note_id)
+    _detach(db, _draft_of(db, note_id, user["id"]), key)
+    return {"ok": True}
+
+
+@router.post("/{school_id}/meetings/{meeting_id}/note-email/send")
+def send_note_email(school_id: str, meeting_id: str, body: NoteEmailIn, user: Annotated[dict, Depends(get_current_user)],
+                    x_client_surface: Annotated[str | None, Header()] = None):
+    fields = _clean_payload(body, for_send=True)
+    db = get_admin_client()
+    _load_context(db, user, school_id, meeting_id)
+    _load_own_note(db, user, school_id, meeting_id, body.note_id)
+    _require_mailbox(user["org_id"])
+    draft = _get_or_create_draft(db, user, school_id, meeting_id, body.note_id)
+    result = _claim_and_send(db, user, draft, fields, school_id=school_id, origin="note", meeting_id=meeting_id,
+                             surface=school_activity.client_surface(x_client_surface))
     meeting_activity.log_meeting_activity(
         db, meeting_id=meeting_id, school_id=school_id, org_id=user["org_id"],
         actor_id=user["id"], actor_type="user", source=None, action="note_emailed",
         meta={
-            "note_id": body.note_id, "subject": fields["subject"], "sender_email": sender_email,
-            "to": fields["to_recipients"], "cc": fields["cc_recipients"],
-            "attachments": [a.get("filename") for a in (row.get("attachments") or [])],
+            "note_id": body.note_id, "subject": fields["subject"], "sender_email": result["sender_email"],
+            "to": fields["to_recipients"], "cc": fields["cc_recipients"], "attachments": result["attachments"],
         },
     )
-    return {"ok": True, "id": row["id"], "sent_at": sent_at, "sender_email": sender_email}
+    return {k: result[k] for k in ("ok", "id", "sent_at", "sender_email")}
 
 
 @router.get("/{school_id}/meetings/{meeting_id}/note-emails/{email_id}")
@@ -395,12 +443,177 @@ def get_sent_note_email(school_id: str, meeting_id: str, email_id: str, user: An
             .eq("school_id", school_id).eq("status", "sent").execute().data or [])
     if not rows:
         raise HTTPException(status_code=404, detail="המייל לא נמצא")
-    r = rows[0]
-    author = (db.table("profiles").select("full_name").eq("id", r["author_id"]).execute().data or [{}])[0]
+    return _sent_view(db, rows[0])
+
+
+# ---------------------------------------------------------------------------
+# The school card's "אנשי קשר" (school / district / ownership): an empty email, several drafts
+# per user + card (context 'school'; meeting_id / note_id NULL).
+# ---------------------------------------------------------------------------
+
+def _load_card(db, user: dict, school_id: str) -> dict:
+    _require_school_access_for_meeting_activity(db, user, school_id)
+    school = (db.table("schools").select("*").eq("id", school_id).eq("org_id", user["org_id"]).execute().data or [None])[0]
+    if not school:
+        raise HTTPException(status_code=404, detail="בית ספר לא נמצא")
+    return school
+
+
+def _school_draft(db, user: dict, school_id: str, draft_id: str) -> dict:
+    """The caller's own card draft (404 for anyone else's, or one already sent)."""
+    rows = (db.table(TABLE).select("*").eq("id", draft_id).eq("school_id", school_id).eq("context", "school")
+            .eq("author_id", user["id"]).eq("status", "draft").execute().data or [])
+    if not rows:
+        raise HTTPException(status_code=404, detail="הטיוטה לא נמצאה — ייתכן שכבר נשלחה או נמחקה")
+    return rows[0]
+
+
+def _new_school_draft(db, user: dict, school_id: str, fields: dict | None = None) -> dict:
+    return db.table(TABLE).insert({
+        **(fields or {}), "org_id": user["org_id"], "school_id": school_id, "context": "school",
+        "author_id": user["id"], "status": "draft",
+    }).execute().data[0]
+
+
+def _draft_summary(row: dict) -> dict:
     return {
-        "id": r["id"], "subject": r.get("subject"), "body_html": r.get("body_html"), "sent_at": r.get("sent_at"),
-        "sender_email": r.get("sender_email"), "sender_name": author.get("full_name"),
-        "to": r.get("to_recipients") or [], "cc": r.get("cc_recipients") or [],
-        "attachments": [a.get("filename") for a in (r.get("attachments") or [])],
-        "bounced": r.get("bounce_check_status") == "bounced",
+        "id": row["id"], "subject": row.get("subject"), "to": row.get("to_recipients") or [],
+        "updated_at": row.get("updated_at"), "attachments_count": len(row.get("attachments") or []),
     }
+
+
+class SchoolEmailIn(BaseModel):
+    to: list[RecipientIn] = []
+    cc: list[RecipientIn] = []
+    subject: str | None = None
+    body_html: str | None = None
+    draft_id: str | None = None
+
+
+def _clean_school_payload(body: SchoolEmailIn, *, for_send: bool) -> dict:
+    return _clean_payload(NoteEmailIn(note_id="", to=body.to, cc=body.cc, subject=body.subject, body_html=body.body_html),
+                          for_send=for_send)
+
+
+@router.get("/{school_id}/school-email/options")
+def get_school_email_options(school_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            school = _load_card(db, user, school_id)
+            available = bool(get_org_mailbox_capability(user["org_id"]).get("connected"))
+            sender_email = graph_client._resolve_advisor_email(db, user["org_id"], user["id"])
+            contacts = _school_contacts(school, {})
+            users = _org_users(db, user["org_id"])
+            drafts = (db.table(TABLE).select("id, subject, to_recipients, updated_at, attachments")
+                      .eq("school_id", school_id).eq("context", "school").eq("author_id", user["id"])
+                      .eq("status", "draft").order("updated_at", desc=True).execute().data or [])
+            break
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("get_school_email_options attempt 1 failed: %s — resetting and retrying", exc)
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("get_school_email_options failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    return {
+        "available": available,
+        "sender": {"name": user.get("full_name") or "", "email": sender_email},
+        "contacts": contacts,
+        "users": users,
+        "official_name": school_directory.official_name(db, user["org_id"], school),
+        "drafts": [_draft_summary(d) for d in drafts],
+        "limits": {
+            "max_recipients": note_emails.MAX_RECIPIENTS,
+            "max_attachments_bytes": note_emails.MAX_ATTACHMENTS_BYTES,
+            "max_attachments": note_emails.MAX_ATTACHMENTS,
+            "extensions": sorted(note_emails.ALLOWED_EXTENSIONS),
+        },
+    }
+
+
+@router.get("/{school_id}/school-email/drafts/{draft_id}")
+def get_school_email_draft(school_id: str, draft_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    db = get_admin_client()
+    _load_card(db, user, school_id)
+    return {"draft": _public_draft(_school_draft(db, user, school_id, draft_id))}
+
+
+@router.post("/{school_id}/school-email/drafts")
+def create_school_email_draft(school_id: str, body: SchoolEmailIn, user: Annotated[dict, Depends(get_current_user)]):
+    fields = _clean_school_payload(body, for_send=False)
+    db = get_admin_client()
+    _load_card(db, user, school_id)
+    return {"draft": _public_draft(_new_school_draft(db, user, school_id, fields))}
+
+
+@router.put("/{school_id}/school-email/drafts/{draft_id}")
+def update_school_email_draft(school_id: str, draft_id: str, body: SchoolEmailIn, user: Annotated[dict, Depends(get_current_user)]):
+    fields = _clean_school_payload(body, for_send=False)
+    db = get_admin_client()
+    _load_card(db, user, school_id)
+    draft = _school_draft(db, user, school_id, draft_id)
+    row = (db.table(TABLE).update({**fields, "error": None, "updated_at": _now_iso()})
+           .eq("id", draft["id"]).eq("status", "draft").execute().data or [])
+    if not row:
+        raise HTTPException(status_code=409, detail="המייל כבר נשלח")
+    return {"draft": _public_draft(row[0])}
+
+
+@router.delete("/{school_id}/school-email/drafts/{draft_id}")
+def delete_school_email_draft(school_id: str, draft_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    db = get_admin_client()
+    _load_card(db, user, school_id)
+    draft = _school_draft(db, user, school_id, draft_id)
+    db.table(TABLE).delete().eq("id", draft["id"]).eq("status", "draft").execute()
+    note_emails.remove_attachment_files(db, draft.get("attachments"))
+    return {"ok": True}
+
+
+@router.post("/{school_id}/school-email/attachments")
+async def add_school_email_attachment(
+    school_id: str, user: Annotated[dict, Depends(get_current_user)],
+    draft_id: str | None = Form(None), file: UploadFile = File(...),
+):
+    """With no draft yet (a file attached before anything was saved) a draft is created."""
+    filename, content = await _read_upload(file)
+    db = get_admin_client()
+    _load_card(db, user, school_id)
+    draft = _school_draft(db, user, school_id, draft_id) if draft_id else _new_school_draft(db, user, school_id)
+    return _attach(db, user, draft, filename, content, file.content_type)
+
+
+@router.delete("/{school_id}/school-email/attachments")
+def remove_school_email_attachment(school_id: str, draft_id: str, key: str, user: Annotated[dict, Depends(get_current_user)]):
+    db = get_admin_client()
+    _load_card(db, user, school_id)
+    _detach(db, _school_draft(db, user, school_id, draft_id), key)
+    return {"ok": True}
+
+
+@router.post("/{school_id}/school-email/send")
+def send_school_email(school_id: str, body: SchoolEmailIn, user: Annotated[dict, Depends(get_current_user)],
+                      x_client_surface: Annotated[str | None, Header()] = None):
+    fields = _clean_school_payload(body, for_send=True)
+    db = get_admin_client()
+    _load_card(db, user, school_id)
+    _require_mailbox(user["org_id"])
+    draft = _school_draft(db, user, school_id, body.draft_id) if body.draft_id else _new_school_draft(db, user, school_id)
+    result = _claim_and_send(db, user, draft, fields, school_id=school_id, origin="card", meeting_id=None,
+                             surface=school_activity.client_surface(x_client_surface))
+    return {k: result[k] for k in ("ok", "id", "sent_at", "sender_email")}
+
+
+@router.get("/{school_id}/emails/{email_id}")
+def get_sent_school_email(school_id: str, email_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """Any sent email of the card (from its contacts or a meeting note) — "הצג את המייל" in תיעוד פעולות."""
+    db = get_admin_client()
+    _load_card(db, user, school_id)
+    rows = (db.table(TABLE).select("*").eq("id", email_id).eq("school_id", school_id)
+            .eq("org_id", user["org_id"]).eq("status", "sent").execute().data or [])
+    if not rows:
+        raise HTTPException(status_code=404, detail="המייל לא נמצא")
+    return _sent_view(db, rows[0])

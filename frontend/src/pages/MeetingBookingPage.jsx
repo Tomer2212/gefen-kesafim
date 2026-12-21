@@ -4,6 +4,7 @@ import axios from "axios";
 import logoImg from "../assets/logo.png";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { TimeInput, normalizeTimeValue } from "../components/meetings/TimeInput";
+import BookingCalendar, { SelectionSummary, mergeBookingDays } from "../components/booking/BookingCalendar";
 
 const HEBREW_MONTHS = ["ינואר", "פברואר", "מרץ", "אפריל", "מאי", "יוני", "יולי", "אוגוסט", "ספטמבר", "אוקטובר", "נובמבר", "דצמבר"];
 const HEBREW_WEEKDAYS = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
@@ -32,6 +33,17 @@ function slotsLoadError(err) {
   return { message: "אירעה שגיאה בטעינת המשבצות הפנויות.", retryable: true };
 }
 
+// A failed booking. Only the server's own text answer is shown as is: a dropped connection
+// means we don't know whether the meeting was booked, and a non-text detail must never reach
+// the screen (React can't render an object).
+function bookingFailedMessage(err) {
+  if (!err?.response) {
+    return "לא הצלחנו לוודא שהפגישה נקבעה בגלל בעיה בחיבור לאינטרנט. בדקו את החיבור ורעננו את הדף כדי לראות אם הפגישה נקבעה.";
+  }
+  const detail = err.response.data?.detail;
+  return typeof detail === "string" && detail ? detail : "אופס.. הזמן הזה כבר נתפס. נא לבחור מועד אחר.";
+}
+
 function SlotsLoadError({ message, canRetry, disabled, onRetry }) {
   return (
     <div role="alert" className="flex flex-col items-center gap-2">
@@ -46,17 +58,56 @@ function SlotsLoadError({ message, canRetry, disabled, onRetry }) {
   );
 }
 
-function SlotButton({ selected, disabled, onClick, children }) {
+// A slot picker: title on top, the calendar scrolls in the middle, and the footer (selection +
+// buttons) stays fixed at the bottom so "אישור" is always in sight.
+function PickerShell({ dialogRef, onKeyDown, titleId, title, footer, children }) {
   return (
-    <button type="button" disabled={disabled} onClick={onClick}
-      aria-pressed={selected}
-      className={`text-xs px-3 py-1.5 rounded-lg border transition-colors disabled:opacity-50 ${
-        selected
-          ? "border-sky-400 bg-sky-200 text-sky-900 font-semibold ring-2 ring-sky-300"
-          : "border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100"
-      }`}>
-      {children}
-    </button>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2 sm:p-4" dir="rtl">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId}
+        onKeyDown={onKeyDown}
+        className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[95vh] flex flex-col overflow-hidden">
+        <div className="shrink-0 px-4 sm:px-6 pt-5 pb-3 border-b border-slate-100 text-center">
+          <h2 id={titleId} className="text-base font-bold text-slate-800">{title}</h2>
+          <p className="text-xs text-slate-500 mt-1">בחרו יום ושעה בלוח, ואז לחצו "אישור" למטה.</p>
+        </div>
+        <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-6 py-4 flex flex-col gap-3">
+          {children}
+        </div>
+        <div className="shrink-0 max-h-[55vh] overflow-y-auto border-t border-slate-200 bg-slate-50 px-4 sm:px-6 py-3 flex flex-col gap-2 shadow-[0_-4px_12px_rgba(15,23,42,0.06)]">
+          {footer}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PickerActions({ selected, booking, bookError, onClose, onConfirm, moreOptions }) {
+  return (
+    <>
+    {bookError && (
+      <p role="alert" className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{bookError}</p>
+    )}
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+      <SelectionSummary selected={selected} />
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" onClick={onConfirm} disabled={!selected || booking}
+          className="px-7 py-2.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+          {booking ? "קובע..." : "אישור"}
+        </button>
+        {moreOptions && (
+          <button type="button" onClick={moreOptions.onToggle} disabled={booking}
+            aria-expanded={moreOptions.open}
+            className="px-5 py-2.5 rounded-full border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-sm font-semibold transition-colors disabled:opacity-50">
+            אפשרויות נוספות
+          </button>
+        )}
+        <button type="button" onClick={onClose} disabled={booking}
+          className="px-5 py-2.5 rounded-full bg-slate-200 hover:bg-slate-300 text-slate-700 text-sm font-semibold transition-colors disabled:opacity-50">
+          סגירה
+        </button>
+      </div>
+    </div>
+    </>
   );
 }
 
@@ -68,6 +119,9 @@ function SlotPickerModal({ token, month, onClose, onBooked }) {
   const [canRetry, setCanRetry] = useState(false);
   const [booking, setBooking] = useState(false);
   const [selected, setSelected] = useState(null); // { date, slot }
+  // A failed booking is shown in the fixed footer, by the buttons: the user may have scrolled
+  // far down the calendar, where a message at the top of the body would go unseen.
+  const [bookError, setBookError] = useState("");
   const [confirmed, setConfirmed] = useState(null); // booked details, once confirmed
 
   function loadDays() {
@@ -96,6 +150,7 @@ function SlotPickerModal({ token, month, onClose, onBooked }) {
     if (booking || !selected) return;
     setBooking(true);
     setError("");
+    setBookError("");
     try {
       await axios.post(`/public/meeting-booking/${token}/book`, {
         month, meeting_date: selected.date, start_time: selected.slot.start_time, end_time: selected.slot.end_time,
@@ -107,10 +162,15 @@ function SlotPickerModal({ token, month, onClose, onBooked }) {
       // earliest available slot (if any) shows up right away instead of a stale/dead listing.
       // Called before setError, since loadDays clears the error on start.
       loadDays();
-      setError(err?.response?.data?.detail || "אופס.. הזמן הזה כבר נתפס. נא לבחור מועד אחר.");
+      setBookError(bookingFailedMessage(err));
     } finally {
       setBooking(false);
     }
+  }
+
+  function pick(choice) {
+    setSelected(choice);
+    setBookError("");
   }
 
   if (confirmed) {
@@ -135,50 +195,22 @@ function SlotPickerModal({ token, month, onClose, onBooked }) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" dir="rtl">
-      <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="slot-picker-title"
-        onKeyDown={handleKeyDown}
-        className="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-md max-h-[80vh] overflow-y-auto flex flex-col gap-3">
-        <h2 id="slot-picker-title" className="text-base font-bold text-slate-800 text-center">
-          בחירת מועד — {monthLabel(month)}
-        </h2>
+    <PickerShell dialogRef={ref} onKeyDown={handleKeyDown} titleId="slot-picker-title"
+      title={`בחירת מועד — ${monthLabel(month)}`}
+      footer={
+        <PickerActions selected={selected} booking={booking} bookError={bookError} onClose={onClose} onConfirm={confirmSelection} />
+      }>
+      {loading && <p role="status" aria-label="טוען משבצות פנויות" className="text-sm text-slate-500 text-center py-4">טוען משבצות פנויות...</p>}
+      {error && <SlotsLoadError message={error} canRetry={canRetry} disabled={loading || booking} onRetry={() => loadDays()} />}
 
-        {loading && <p role="status" aria-label="טוען משבצות פנויות" className="text-sm text-slate-500 text-center py-4">טוען משבצות פנויות...</p>}
-        {error && <SlotsLoadError message={error} canRetry={canRetry} disabled={loading || booking} onRetry={() => loadDays()} />}
+      {!loading && days.length === 0 && !error && (
+        <p className="text-sm text-slate-500 text-center py-4">לא נמצאו משבצות פנויות בחודש זה.</p>
+      )}
 
-        {!loading && days.length === 0 && !error && (
-          <p className="text-sm text-slate-500 text-center py-4">לא נמצאו משבצות פנויות בחודש זה.</p>
-        )}
-
-        {!loading && days.map(d => (
-          <div key={d.date} className="border-t border-slate-100 pt-2 first:border-t-0 first:pt-0">
-            <p className="text-sm font-semibold text-slate-700 mb-1.5">
-              {HEBREW_WEEKDAYS[new Date(d.date + "T00:00:00").getDay()]}, {formatDateDDMMYYYY(d.date)}
-            </p>
-            <div className="flex flex-wrap gap-1.5">
-              {d.slots.map(slot => (
-                <SlotButton key={slot.start_time} disabled={booking}
-                  selected={selected?.date === d.date && selected?.slot.start_time === slot.start_time}
-                  onClick={() => setSelected({ date: d.date, slot })}>
-                  {slot.start_time}
-                </SlotButton>
-              ))}
-            </div>
-          </div>
-        ))}
-
-        <div className="flex items-center gap-2 justify-center mt-2">
-          <button type="button" onClick={onClose} disabled={booking}
-            className="px-6 py-2.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold transition-colors disabled:opacity-50">
-            סגירה
-          </button>
-          <button type="button" onClick={confirmSelection} disabled={!selected || booking}
-            className="px-6 py-2.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
-            {booking ? "קובע..." : "אישור"}
-          </button>
-        </div>
-      </div>
-    </div>
+      {!loading && days.length > 0 && (
+        <BookingCalendar days={mergeBookingDays(days, null)} selected={selected} onSelect={pick} disabled={booking} />
+      )}
+    </PickerShell>
   );
 }
 
@@ -190,6 +222,9 @@ function RangeSlotPickerModal({ token, range, onClose, onBooked }) {
   const [canRetry, setCanRetry] = useState(false);
   const [booking, setBooking] = useState(false);
   const [selected, setSelected] = useState(null); // { date, slot }
+  // A failed booking is shown in the fixed footer, by the buttons: the user may have scrolled
+  // far down the calendar, where a message at the top of the body would go unseen.
+  const [bookError, setBookError] = useState("");
   const [confirmed, setConfirmed] = useState(null);
   const [moreOptionsOpen, setMoreOptionsOpen] = useState(false);
   const [timeFrom, setTimeFrom] = useState("");
@@ -231,6 +266,7 @@ function RangeSlotPickerModal({ token, range, onClose, onBooked }) {
     }
     setTimeRangeError("");
     setSelected(null);
+    setBookError("");
     setActiveTimeRange({ from, to });
     loadDays({ from, to });
   }
@@ -244,6 +280,7 @@ function RangeSlotPickerModal({ token, range, onClose, onBooked }) {
     if (booking || !selected) return;
     setBooking(true);
     setError("");
+    setBookError("");
     try {
       await axios.post(`/public/meeting-booking/${token}/book`, {
         range_key: range.key, meeting_date: selected.date, start_time: selected.slot.start_time, end_time: selected.slot.end_time,
@@ -255,10 +292,15 @@ function RangeSlotPickerModal({ token, range, onClose, onBooked }) {
       // Preserves an active "אפשרויות נוספות" narrowed search, if one was applied.
       // Called before setError, since loadDays clears the error on start.
       loadDays(activeTimeRange);
-      setError(err?.response?.data?.detail || "אופס.. הזמן הזה כבר נתפס. נא לבחור מועד אחר.");
+      setBookError(bookingFailedMessage(err));
     } finally {
       setBooking(false);
     }
+  }
+
+  function pick(choice) {
+    setSelected(choice);
+    setBookError("");
   }
 
   if (confirmed) {
@@ -285,122 +327,72 @@ function RangeSlotPickerModal({ token, range, onClose, onBooked }) {
     );
   }
 
+  // "יומן יעיל" + hours applied: the requested times join their dates in the same grid.
+  const showsRequested = !loading && usesSlotPolicy && requestedDays && activeTimeRange;
+  const calendarDays = mergeBookingDays(days, showsRequested ? requestedDays : null);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" dir="rtl">
-      <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="range-slot-picker-title"
-        onKeyDown={handleKeyDown}
-        className="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-md max-h-[80vh] overflow-y-auto flex flex-col gap-3">
-        <h2 id="range-slot-picker-title" className="text-base font-bold text-slate-800 text-center">
-          בחירת מועד — {range.label}
-        </h2>
-
-        {loading && <p role="status" aria-label="טוען משבצות פנויות" className="text-sm text-slate-500 text-center py-4">טוען משבצות פנויות...</p>}
-        {error && <SlotsLoadError message={error} canRetry={canRetry} disabled={loading || booking} onRetry={() => loadDays(activeTimeRange)} />}
-
-        {!loading && days.length === 0 && !error && (
-          <p className="text-sm text-slate-500 text-center py-4">לא נמצאו משבצות פנויות בטווח זה.</p>
-        )}
-
-        {!loading && usesSlotPolicy && requestedDays && days.length > 0 && (
-          <p className="text-xs font-semibold text-slate-500">המועדים המוצעים:</p>
-        )}
-        {!loading && days.map(d => (
-          <div key={d.date} className="border-t border-slate-100 pt-2 first:border-t-0 first:pt-0">
-            <p className="text-sm font-semibold text-slate-700 mb-1.5">
-              {HEBREW_WEEKDAYS[new Date(d.date + "T00:00:00").getDay()]}, {formatDateDDMMYYYY(d.date)}
-            </p>
-            <div className="flex flex-wrap gap-1.5">
-              {d.slots.map(slot => (
-                <SlotButton key={slot.start_time} disabled={booking}
-                  selected={selected?.date === d.date && selected?.slot.start_time === slot.start_time}
-                  onClick={() => setSelected({ date: d.date, slot })}>
-                  {slot.start_time}
-                </SlotButton>
-              ))}
-            </div>
-          </div>
-        ))}
-
-        {!loading && usesSlotPolicy && requestedDays && activeTimeRange && (
-          <div className="border-t-2 border-slate-200 pt-3 mt-1 flex flex-col gap-2">
-            <p className="text-xs font-semibold text-slate-500">
-              לפי השעות שביקשתם (<bdi>{activeTimeRange.from}–{activeTimeRange.to}</bdi>):
-            </p>
-            {requestedDays.length === 0 ? (
-              <p role="status" className="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                לא נמצא מועד בטווח הזה — נסו טווח שעות רחב יותר, בחרו אחד מהמועדים המוצעים, או צרו קשר.
+    <PickerShell dialogRef={ref} onKeyDown={handleKeyDown} titleId="range-slot-picker-title"
+      title={`בחירת מועד — ${range.label}`}
+      footer={
+        <>
+          {range.allow_time_range_search && moreOptionsOpen && (
+            <div className="flex flex-col gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5">
+              <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
+              <p className="text-sm text-slate-900 pb-2">
+                יכולים להיפגש רק בטווח שעות מסוים? הגדירו אותו כאן וחפשו שוב.
               </p>
-            ) : requestedDays.map(d => (
-              <div key={d.date}>
-                <p className="text-sm font-semibold text-slate-700 mb-1.5">
-                  {HEBREW_WEEKDAYS[new Date(d.date + "T00:00:00").getDay()]}, {formatDateDDMMYYYY(d.date)}
-                </p>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {d.slots.map(slot => (
-                    <span key={slot.start_time} className="flex items-center gap-1.5">
-                      <SlotButton disabled={booking}
-                        selected={selected?.date === d.date && selected?.slot.start_time === slot.start_time}
-                        onClick={() => setSelected({ date: d.date, slot })}>
-                        {slot.start_time}
-                      </SlotButton>
-                      {slot.near && <span className="text-[11px] text-amber-700">הכי קרוב לבקשה שלכם</span>}
-                    </span>
-                  ))}
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="rangepicker-time-from" className="text-xs font-medium text-slate-500">משעה</label>
+                  <div className="border border-slate-300 rounded-lg px-2 py-1 w-20 bg-white">
+                    <TimeInput id="rangepicker-time-from" value={timeFrom} onChange={setTimeFrom} ariaLabel="משעה" />
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {range.allow_time_range_search && moreOptionsOpen && (
-          <div className="border-t border-slate-100 pt-3 mt-1 flex flex-col gap-2">
-            <p className="text-xs text-slate-500">
-              יכולים להיפגש רק בטווח שעות מסוים? הגדירו אותו כאן וחפשו שוב.
-            </p>
-            <p className="text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded-lg px-2.5 py-1.5">
-              ככל שתבחרו טווח שעות רחב יותר, כך גדל הסיכוי למצוא מועד מתאים.
-            </p>
-            <div className="flex items-end gap-2">
-              <div className="flex flex-col gap-1">
-                <label htmlFor="rangepicker-time-from" className="text-xs font-medium text-slate-500">משעה</label>
-                <div className="border border-slate-300 rounded-lg px-2 py-1 w-20">
-                  <TimeInput id="rangepicker-time-from" value={timeFrom} onChange={setTimeFrom} ariaLabel="משעה" />
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="rangepicker-time-to" className="text-xs font-medium text-slate-500">עד שעה</label>
+                  <div className="border border-slate-300 rounded-lg px-2 py-1 w-20 bg-white">
+                    <TimeInput id="rangepicker-time-to" value={timeTo} onChange={setTimeTo} ariaLabel="עד שעה" />
+                  </div>
                 </div>
+                <button type="button" onClick={handleResearch} disabled={loading}
+                  className="px-4 py-2 rounded-full bg-slate-700 hover:bg-slate-800 text-white text-sm font-semibold transition-colors disabled:opacity-50">
+                  חיפוש מחדש
+                </button>
               </div>
-              <div className="flex flex-col gap-1">
-                <label htmlFor="rangepicker-time-to" className="text-xs font-medium text-slate-500">עד שעה</label>
-                <div className="border border-slate-300 rounded-lg px-2 py-1 w-20">
-                  <TimeInput id="rangepicker-time-to" value={timeTo} onChange={setTimeTo} ariaLabel="עד שעה" />
-                </div>
               </div>
-              <button type="button" onClick={handleResearch} disabled={loading}
-                className="px-4 py-2 rounded-full bg-slate-700 hover:bg-slate-800 text-white text-sm font-semibold transition-colors disabled:opacity-50">
-                חיפוש מחדש
-              </button>
+              {timeRangeError && <p role="alert" className="text-xs text-red-600">{timeRangeError}</p>}
             </div>
-            {timeRangeError && <p role="alert" className="text-xs text-red-600">{timeRangeError}</p>}
-          </div>
-        )}
-
-        <div className="flex items-center gap-2 justify-center mt-2">
-          <button type="button" onClick={onClose} disabled={booking}
-            className="px-6 py-2.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold transition-colors disabled:opacity-50">
-            סגירה
-          </button>
-          {range.allow_time_range_search && (
-            <button type="button" onClick={() => setMoreOptionsOpen(o => !o)} disabled={booking}
-              aria-expanded={moreOptionsOpen}
-              className="px-6 py-2.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold transition-colors disabled:opacity-50">
-              אפשרויות נוספות
-            </button>
           )}
-          <button type="button" onClick={confirmSelection} disabled={!selected || booking}
-            className="px-6 py-2.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
-            {booking ? "קובע..." : "אישור"}
-          </button>
-        </div>
-      </div>
-    </div>
+
+          {showsRequested && (requestedDays.length === 0 ? (
+            <p role="status" className="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+              לא נמצא מועד בטווח הזה — נסו טווח שעות רחב יותר, בחרו אחד מהמועדים המוצעים, או צרו קשר.
+            </p>
+          ) : (
+            <p role="status" className="text-xs font-semibold text-slate-600">
+              הלוח כולל גם את השעות לפי הטווח שביקשתם (<bdi>{activeTimeRange.from}–{activeTimeRange.to}</bdi>).
+            </p>
+          ))}
+
+          <PickerActions selected={selected} booking={booking} bookError={bookError} onClose={onClose} onConfirm={confirmSelection}
+            moreOptions={range.allow_time_range_search ? {
+              open: moreOptionsOpen,
+              onToggle: () => setMoreOptionsOpen(o => !o),
+            } : null} />
+        </>
+      }>
+      {loading && <p role="status" aria-label="טוען משבצות פנויות" className="text-sm text-slate-500 text-center py-4">טוען משבצות פנויות...</p>}
+      {error && <SlotsLoadError message={error} canRetry={canRetry} disabled={loading || booking} onRetry={() => loadDays(activeTimeRange)} />}
+
+      {!loading && days.length === 0 && !error && (
+        <p className="text-sm text-slate-500 text-center py-4">לא נמצאו משבצות פנויות בטווח זה.</p>
+      )}
+
+      {!loading && calendarDays.length > 0 && (
+        <BookingCalendar days={calendarDays} selected={selected} onSelect={pick} disabled={booking} />
+      )}
+    </PickerShell>
   );
 }
 

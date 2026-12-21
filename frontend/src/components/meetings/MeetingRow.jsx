@@ -394,6 +394,24 @@ function MeetingRowImpl({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [meetingAdvisorKey]);
 
+  // Same for the participants: the card's "איש קשר שעודכן" window (ContactChangeMeetingsModal)
+  // or another screen may change them. A PUT always sends the row's participants, so a stale
+  // list here would put the removed contact back on the next save of any other field. Only
+  // pulled through while the row has no unsaved participant change of its own.
+  const participantsSyncKey = JSON.stringify([meeting.participants || [], meeting.primary_contact_key || null]);
+  const prevParticipantsRef = useRef(participantsSyncKey);
+  useEffect(() => {
+    const prevKey = prevParticipantsRef.current;
+    prevParticipantsRef.current = participantsSyncKey;
+    if (saveFailedRef.current) return;
+    setDraft(d => {
+      if (JSON.stringify([d.participants || [], d.primary_contact_key || null]) !== prevKey) return d;
+      return { ...d, participants: meeting.participants || [], primary_contact_key: meeting.primary_contact_key || null };
+    });
+    lastSentRef.current = { ...lastSentRef.current, participants: meeting.participants };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [participantsSyncKey]);
+
   // Fetch the advisor's Outlook busy ranges for this specific meeting date — used both
   // to warn/block saving on a real overlap, and to power the schedule hover tooltips.
   // Fetches the FULL list, including this meeting's own synced event — the day-schedule

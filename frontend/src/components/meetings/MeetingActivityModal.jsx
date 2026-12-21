@@ -89,6 +89,7 @@ function actionLabel(ev, profiles, tasks) {
       if (ev.source === "overdue_alert") return "עדכון סטטוס מהתראת פגישות שלא עודכנו";
       if (ev.source === "user_transfer") return "העברת פגישות בין יועצים";
       if (ev.source === "import_remap") return "מיפוי ערכי ייבוא";
+      if (ev.source === "contact_change") return "עדכון משתתפים אחרי שינוי איש קשר בכרטיס";
       return surface ? `עדכון — ${surface}` : "עדכון";
     case "moved_year":        return "העברה לשנת לימודים אחרת";
     case "reassigned_school": return "שיוך לבית ספר אחר";

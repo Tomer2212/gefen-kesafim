@@ -5,12 +5,14 @@ import { useFocusTrap } from "../../hooks/useFocusTrap";
 import RecipientChipsInput, { chipText, isValidEmail } from "./RecipientChipsInput";
 import { plainTextToHtml, RichNoteView } from "./RichNoteView";
 import { EditorBoundary, formatTime } from "./noteDialogs";
-import { noteEmailBackupKey, readNoteEmailBackup, removeDraft, writeNoteEmailBackup } from "./meetingNoteDrafts";
+import { findNewSchoolEmailBackups, noteEmailBackupKey, readNoteEmailBackup, removeDraft, writeNoteEmailBackup } from "./meetingNoteDrafts";
 
-// "✉ שלח מייל" of a meeting note — a Gmail-like "new email" window, docked at the bottom of the
-// screen and mounted app-wide (App.jsx), so it stays open (or minimized) while moving between
-// pages. Sent ONLY from the author's own mailbox through the org's Microsoft connection
-// (routers/note_emails_router.py) — the window shows that address as "מאת".
+// A Gmail-like "new email" window, docked at the bottom of the screen and mounted app-wide
+// (App.jsx), so it stays open (or minimized) while moving between pages. Sent ONLY from the
+// caller's own mailbox through the org's Microsoft connection (routers/note_emails_router.py) —
+// the window shows that address as "מאת". Two contexts:
+// - "note": "✉ שלח מייל" of a meeting note — starts from the note's text, one draft per note;
+// - "school": ✉ of a card's "אנשי קשר" — starts empty, any number of drafts (`draftId`).
 
 const RichNoteEditor = lazy(() => import("./RichNoteEditor").then(m => ({ default: m.RichNoteEditor })));
 
@@ -74,8 +76,22 @@ export default function NoteEmailComposerHost() {
 
 function NoteEmailComposer({ win, slot }) {
   const { id, schoolId, meetingId, noteId, schoolName, minimized } = win;
-  const { closeNoteEmail, setEmailMinimized, bumpNoteEmails } = useNoteEmail();
-  const base = `/schools/${schoolId}/meetings/${meetingId}/note-email`;
+  const isSchool = win.context === "school";
+  const { emailWindows, closeNoteEmail, setEmailMinimized, setEmailDraftId, bumpNoteEmails } = useNoteEmail();
+  const noteBase = `/schools/${schoolId}/meetings/${meetingId}/note-email`;
+  const schoolBase = `/schools/${schoolId}/school-email`;
+  const surfaceHeaders = win.surface ? { headers: { "X-Client-Surface": win.surface } } : undefined;
+  const [draftId, setDraftIdState] = useState(win.draftId || null); // "school" only
+  const draftIdRef = useRef(win.draftId || null);
+  function setDraftId(value) {
+    if (value === draftIdRef.current) return;
+    draftIdRef.current = value;
+    setDraftIdState(value);
+    setEmailDraftId(id, value);
+  }
+  // A card email's crash backup: per saved draft, or — while still new — per window (`stamp`),
+  // so two "מייל חדש" windows never take each other's text.
+  const schoolBackupName = d => `school:${schoolId}:${d || `new:${win.stamp}`}`;
 
   const [options, setOptions] = useState(null);
   const [loadError, setLoadError] = useState("");
@@ -108,25 +124,76 @@ function NoteEmailComposer({ win, slot }) {
   const backupTimerRef = useRef(null);
   const fileInputRef = useRef(null);
   const stateRef = useRef({});
+  const windowsRef = useRef([]);
+  windowsRef.current = (emailWindows || []).filter(w => w.id !== id);
   stateRef.current = { to, cc, subject, html };
 
-  const backupKey = userId ? noteEmailBackupKey(userId, noteId) : null;
+  const backupKey = !userId ? null
+    : isSchool ? noteEmailBackupKey(userId, schoolBackupName(draftId)) : noteEmailBackupKey(userId, noteId);
+  // Read when the delayed backup is written: a new email may have become a saved draft meanwhile
+  // (a file attached), and its text must then go under the draft's key, never the "new" one.
+  const backupKeyRef = useRef(null);
+  backupKeyRef.current = backupKey;
+
+  // The server calls of each context, so the rest of the window doesn't care which one it is.
+  const api = isSchool ? {
+    load: async () => {
+      const [{ data }, draftRes] = await Promise.all([
+        axios.get(`${schoolBase}/options`),
+        draftIdRef.current ? axios.get(`${schoolBase}/drafts/${draftIdRef.current}`) : Promise.resolve(null),
+      ]);
+      return { ...data, draft: draftRes?.data?.draft || null };
+    },
+    saveDraft: async body => {
+      if (draftIdRef.current) return axios.put(`${schoolBase}/drafts/${draftIdRef.current}`, body);
+      const res = await axios.post(`${schoolBase}/drafts`, body);
+      setDraftId(res.data.draft.id);
+      return res;
+    },
+    deleteDraft: () => (draftIdRef.current ? axios.delete(`${schoolBase}/drafts/${draftIdRef.current}`) : Promise.resolve()),
+    upload: async form => {
+      if (draftIdRef.current) form.append("draft_id", draftIdRef.current);
+      const res = await axios.post(`${schoolBase}/attachments`, form);
+      setDraftId(res.data.draft_id);
+      return res;
+    },
+    removeAttachment: key => axios.delete(`${schoolBase}/attachments`, { params: { draft_id: draftIdRef.current, key } }),
+    send: body => axios.post(`${schoolBase}/send`, { ...body, draft_id: draftIdRef.current }, surfaceHeaders),
+  } : {
+    load: async () => (await axios.get(`${noteBase}/options`, { params: { note_id: noteId } })).data,
+    saveDraft: body => axios.put(`${noteBase}/draft`, { note_id: noteId, ...body }),
+    deleteDraft: () => axios.delete(`${noteBase}/draft`, { params: { note_id: noteId } }),
+    upload: form => { form.append("note_id", noteId); return axios.post(`${noteBase}/attachments`, form); },
+    removeAttachment: key => axios.delete(`${noteBase}/attachments`, { params: { note_id: noteId, key } }),
+    send: body => axios.post(`${noteBase}/send`, { note_id: noteId, ...body }, surfaceHeaders),
+  };
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([
-      axios.get(`${base}/options`, { params: { note_id: noteId } }),
-      axios.get("/schools/users/me"),
-    ]).then(([{ data }, { data: me }]) => {
+    Promise.all([api.load(), axios.get("/schools/users/me")]).then(([data, { data: me }]) => {
       if (cancelled) return;
       setOptions(data);
       setUserId(me?.id || null);
-      const backup = me?.id ? readNoteEmailBackup(noteEmailBackupKey(me.id, noteId)) : null;
+      const key = !me?.id ? null
+        : isSchool ? noteEmailBackupKey(me.id, schoolBackupName(draftIdRef.current)) : noteEmailBackupKey(me.id, noteId);
+      let backup = key ? readNoteEmailBackup(key) : null;
+      // A new card email: take over a new email left unsaved by a closed tab / crash — never one
+      // that another open window is still writing.
+      if (isSchool && !draftIdRef.current && me?.id && !backup) {
+        const busyStamps = new Set(windowsRef.current.map(w => w.stamp));
+        const orphan = findNewSchoolEmailBackups(me.id, schoolId).find(b => !busyStamps.has(b.stamp));
+        if (orphan) {
+          removeDraft(orphan.key);
+          backup = orphan;
+          writeNoteEmailBackup(key, orphan);
+        }
+      }
       const d = data.draft;
-      const noteHtml = win.noteHtml || data.note_html || plainTextToHtml(data.note_text || "");
+      const startHtml = isSchool ? "" : (win.noteHtml || data.note_html || plainTextToHtml(data.note_text || ""));
+      const startSubject = isSchool ? "" : data.default_subject;
       let start = d
-        ? { to: d.to, cc: d.cc, subject: d.subject ?? data.default_subject, html: d.body_html ?? noteHtml }
-        : { to: [], cc: [], subject: data.default_subject, html: noteHtml };
+        ? { to: d.to, cc: d.cc, subject: d.subject ?? startSubject, html: d.body_html ?? startHtml }
+        : { to: [], cc: [], subject: startSubject, html: startHtml };
       let isDirty = false;
       const backupNewer = backup && (!d || backup.at > Date.parse(d.updated_at || 0));
       if (backupNewer) {
@@ -141,8 +208,8 @@ function NoteEmailComposer({ win, slot }) {
       setAttachments(d?.attachments || []);
       setHasServerDraft(!!d);
       setDirty(isDirty);
-      if (backupNewer) setNotice({ text: "שוחזרו שינויים שלא נשמרו מהפעם הקודמת.", canRestart: true });
-      else if (d) setNotice({ text: `נפתחה טיוטה שנשמרה ב-${new Date(d.updated_at).toLocaleDateString("he-IL", { day: "2-digit", month: "2-digit" })} ${formatTime(new Date(d.updated_at))}.`, canRestart: true });
+      if (backupNewer) setNotice({ text: "שוחזרו שינויים שלא נשמרו מהפעם הקודמת.", canRestart: !isSchool });
+      else if (d) setNotice({ text: `נפתחה טיוטה שנשמרה ב-${new Date(d.updated_at).toLocaleDateString("he-IL", { day: "2-digit", month: "2-digit" })} ${formatTime(new Date(d.updated_at))}.`, canRestart: !isSchool });
       if (d?.error) setError(d.error);
     }).catch(err => {
       if (!cancelled) setLoadError(apiMessage(err, "טעינת חלון המייל נכשלה"));
@@ -152,6 +219,13 @@ function NoteEmailComposer({ win, slot }) {
   }, [schoolId, meetingId, noteId]);
 
   useEffect(() => () => clearTimeout(backupTimerRef.current), []);
+
+  // Once a new card email is a saved draft (saved, or a file attached), its "new" backup goes —
+  // otherwise a later "מייל חדש" would offer this email's text as unsaved.
+  useEffect(() => {
+    if (isSchool && draftId && userId) removeDraft(noteEmailBackupKey(userId, schoolBackupName(null)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftId, userId]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -165,7 +239,7 @@ function NoteEmailComposer({ win, slot }) {
     setError("");
     clearTimeout(backupTimerRef.current);
     backupTimerRef.current = setTimeout(() => {
-      if (backupKey) writeNoteEmailBackup(backupKey, { ...stateRef.current, ...patch });
+      if (backupKeyRef.current) writeNoteEmailBackup(backupKeyRef.current, { ...stateRef.current, ...patch });
     }, BACKUP_DELAY);
   }
 
@@ -186,7 +260,7 @@ function NoteEmailComposer({ win, slot }) {
   const busy = sending || savingDraft || !!sent;
 
   function payload() {
-    return { note_id: noteId, to, cc, subject, body_html: html };
+    return { to, cc, subject, body_html: html };
   }
 
   async function saveDraft() {
@@ -194,9 +268,10 @@ function NoteEmailComposer({ win, slot }) {
     setSavingDraft(true);
     setError("");
     try {
-      await axios.put(`${base}/draft`, payload());
+      const oldKey = backupKey;
+      await api.saveDraft(payload());
       clearTimeout(backupTimerRef.current);
-      if (backupKey) removeDraft(backupKey);
+      if (oldKey) removeDraft(oldKey);
       createdHereRef.current = false;
       addedKeysRef.current = [];
       setHasServerDraft(true);
@@ -218,7 +293,7 @@ function NoteEmailComposer({ win, slot }) {
     setSending(true);
     setError("");
     try {
-      const { data } = await axios.post(`${base}/send`, payload());
+      const { data } = await api.send(payload());
       clearTimeout(backupTimerRef.current);
       if (backupKey) removeDraft(backupKey);
       setDirty(false);
@@ -229,6 +304,8 @@ function NoteEmailComposer({ win, slot }) {
       setError(apiMessage(err, "שליחת המייל נכשלה — התוכן לא נמחק, נסו שוב"));
       // A refused send (422) went back to being the server draft, with what was typed.
       if (err?.response?.status === 422) {
+        const returnedDraft = err.response.data?.detail?.draft_id;
+        if (isSchool && returnedDraft) setDraftId(returnedDraft);
         createdHereRef.current = false;
         addedKeysRef.current = [];
         setHasServerDraft(true);
@@ -267,10 +344,10 @@ function NoteEmailComposer({ win, slot }) {
       setUploading(n => n + 1);
       try {
         const form = new FormData();
-        form.append("note_id", noteId);
         form.append("file", file);
-        const { data } = await axios.post(`${base}/attachments`, form);
-        if (!hasServerDraft) createdHereRef.current = true;
+        const hadDraft = isSchool ? !!draftIdRef.current : hasServerDraft;
+        const { data } = await api.upload(form);
+        if (!hadDraft) createdHereRef.current = true;
         setHasServerDraft(true);
         addedKeysRef.current.push(data.attachment.key);
         setAttachments(prev => [...prev, data.attachment]);
@@ -287,7 +364,7 @@ function NoteEmailComposer({ win, slot }) {
 
   async function removeAttachment(a) {
     try {
-      await axios.delete(`${base}/attachments`, { params: { note_id: noteId, key: a.key } });
+      await api.removeAttachment(a.key);
       setAttachments(prev => prev.filter(x => x.key !== a.key));
       changed();
     } catch (err) {
@@ -305,10 +382,10 @@ function NoteEmailComposer({ win, slot }) {
     clearTimeout(backupTimerRef.current);
     if (backupKey) removeDraft(backupKey);
     if (createdHereRef.current) {
-      try { await axios.delete(`${base}/draft`, { params: { note_id: noteId } }); bumpNoteEmails(); } catch { /* the daily cleanup removes it */ }
+      try { await api.deleteDraft(); bumpNoteEmails(); } catch { /* the daily cleanup removes it */ }
     } else {
       for (const key of addedKeysRef.current) {
-        try { await axios.delete(`${base}/attachments`, { params: { note_id: noteId, key } }); } catch { /* stays on the draft */ }
+        try { await api.removeAttachment(key); } catch { /* stays on the draft */ }
       }
     }
     closeNoteEmail(id);
@@ -322,7 +399,7 @@ function NoteEmailComposer({ win, slot }) {
   async function deleteDraft() {
     setAsk(null);
     try {
-      await axios.delete(`${base}/draft`, { params: { note_id: noteId } });
+      await api.deleteDraft();
       clearTimeout(backupTimerRef.current);
       if (backupKey) removeDraft(backupKey);
       bumpNoteEmails();
@@ -542,6 +619,7 @@ function NoteEmailComposer({ win, slot }) {
           <div className="flex items-center gap-2 border-b border-slate-200 py-1.5">
             <label htmlFor={`note-email-subject-${id}`} className="text-xs text-slate-500 w-10 flex-shrink-0">נושא</label>
             <input id={`note-email-subject-${id}`} type="text" value={subject} disabled={busy} maxLength={250}
+              placeholder={isSchool ? "נושא המייל" : undefined}
               onChange={e => { setSubject(e.target.value); changed({ subject: e.target.value }); }}
               className="flex-1 min-w-0 text-sm outline-none py-1 bg-transparent" />
           </div>
@@ -679,7 +757,8 @@ export function SentNoteEmailDialog({ schoolId, meetingId, emailId, onClose }) {
   const [data, setData] = useState(null);
   const [err, setErr] = useState("");
   useEffect(() => {
-    axios.get(`/schools/${schoolId}/meetings/${meetingId}/note-emails/${emailId}`)
+    // No meeting: "הצג את המייל" from the card's תיעוד פעולות (any email of the card).
+    axios.get(meetingId ? `/schools/${schoolId}/meetings/${meetingId}/note-emails/${emailId}` : `/schools/${schoolId}/emails/${emailId}`)
       .then(({ data: d }) => setData(d)).catch(e => setErr(apiMessage(e, "טעינת המייל נכשלה")));
   }, [schoolId, meetingId, emailId]);
   const list = rs => (rs || []).map(r => `${chipText(r)}${r.kind === "contact" || r.kind === "user" ? ` <${r.email}>` : ""}`).join(", ");

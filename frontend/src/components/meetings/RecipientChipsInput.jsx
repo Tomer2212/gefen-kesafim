@@ -91,6 +91,14 @@ export default function RecipientChipsInput({ id, label, value, onChange, contac
   }
 
   function onKeyDown(e) {
+    // Ctrl+Enter (send) with an address still being typed: it becomes a chip first and the send
+    // waits for the next Ctrl+Enter — otherwise the email would go out without it.
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && text.trim()) {
+      e.preventDefault();
+      e.stopPropagation();
+      commitText();
+      return;
+    }
     if (e.key === "ArrowDown" && suggestions.length) {
       e.preventDefault();
       setOpen(true);
