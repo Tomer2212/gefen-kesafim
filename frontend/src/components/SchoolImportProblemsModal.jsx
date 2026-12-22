@@ -35,7 +35,60 @@ const FINANCE_SOFTWARE_OPTIONS = [
   { value: "other", label: "אחר" },
 ];
 const SKIP = "__skip__";
+const normToken = (t) => String(t || "").replace(/\s+/g, " ").trim().toLowerCase();
 const EMPTY = "__empty__"; // "leave this field empty" sentinel for select resolvers
+
+// An unclear advisor name may stand for several advisors ("יוסי ודנה"): its answer is SKIP or a
+// list of user ids (a single id string is read as a one-item list).
+const pickedIds = (v) => (Array.isArray(v) ? v : (v && v !== SKIP ? [v] : []));
+const isPickDone = (v) => v === SKIP || pickedIds(v).length > 0;
+
+function AdvisorMultiPick({ idPrefix, label, value, candidates, allUsers, firstPlaceholder, skipLabel, skippedText, onChange, onToggleInvite }) {
+  if (value === SKIP) {
+    return (
+      <p className="text-xs text-emerald-800">
+        {skippedText}{" "}
+        <button type="button" onClick={() => onChange([])} className="text-slate-400 hover:text-slate-700 underline">שנה</button>
+      </p>
+    );
+  }
+  const ids = pickedIds(value);
+  const left = candidates.filter(u => !ids.includes(u.id));
+  return (
+    <div className="space-y-1.5">
+      {ids.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {ids.map(id => (
+            <span key={id} className="inline-flex items-center gap-1 text-xs bg-white border border-emerald-200 rounded-lg px-2 py-1">
+              {userLabel(allUsers, id)}
+              <button type="button" aria-label={`הסר את ${userLabel(allUsers, id)}`} onClick={() => onChange(ids.filter(x => x !== id))}
+                className="text-slate-400 hover:text-red-600">×</button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <label htmlFor={idPrefix} className="sr-only">{label}</label>
+        <select id={idPrefix} value="" onChange={e => e.target.value && onChange([...ids, e.target.value])}
+          className="text-xs border border-amber-300 rounded-lg px-2 py-1.5 bg-white">
+          <option value="">{ids.length ? "+ הוסף עוד יועץ..." : firstPlaceholder}</option>
+          {left.map(u => <option key={u.id} value={u.id}>{u.full_name || u.email}</option>)}
+        </select>
+        {ids.length === 0 && (
+          <button type="button" onClick={() => onChange(SKIP)}
+            className="text-xs px-2.5 py-1.5 rounded-lg font-medium text-slate-500 hover:bg-slate-100">
+            {skipLabel}
+          </button>
+        )}
+        <button type="button" onClick={onToggleInvite}
+          className="text-xs px-2.5 py-1.5 rounded-lg font-medium text-blue-600 hover:bg-blue-50">
+          הזמן משתמש חדש
+        </button>
+      </div>
+      <p className="text-[11px] text-slate-500">אפשר לבחור יותר מיועץ אחד — למשל כשבתא נכתבו כמה יועצים יחד.</p>
+    </div>
+  );
+}
 
 function userLabel(list, id) {
   const u = list.find(x => x.id === id);
@@ -86,7 +139,10 @@ function InviteAdvisorForm({ onInvited, onCancel }) {
   );
 }
 
-export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoConfirmDuplicates, onCommit, onClose }) {
+// `slotsFor(row, serviceType, stage)` → {requiredSlots, coordinators}: re-derives the meeting
+// coordinator slots when the user picks a service type / accounts the file didn't give.
+// `onBack` (optional): "חזרה" to the column mapping (answers given here are not kept).
+export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slotsFor, autoConfirmDuplicates, onCommit, onClose, onBack }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [sessionUsers, setSessionUsers] = useState([]);
   const [excluded, setExcluded] = useState(new Set());
@@ -94,6 +150,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
   const [inviteOpenKey, setInviteOpenKey] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState(null);
+  const [crossColumn, setCrossColumn] = useState({}); // advisor group key -> also apply in the other advisor columns
 
   const allUsers = useMemo(() => [...(users || []), ...sessionUsers], [users, sessionUsers]);
   const reqFor = requiredTypesFor || (() => []);
@@ -103,14 +160,15 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
   // One draft {role, name} per missing coordination slot — a row can need more than one
   // (e.g. a six-year school with both גפן-תיכון and שוטף-חט"ב still unresolved).
   function coordinatorRoleOptions(row) {
-    return row.school?.stage === "sheshshnati" ? COORDINATOR_ROLE_OPTIONS_SHESHSHNATI : COORDINATOR_ROLE_OPTIONS;
+    return effStage(row) === "sheshshnati" ? COORDINATOR_ROLE_OPTIONS_SHESHSHNATI : COORDINATOR_ROLE_OPTIONS;
   }
   function defaultCoordDraft(row, slot) {
     // If the slot's raw cell held a plain name (not an email/phone) that we could not match
     // to a contact role, prefill it as the name so the user only picks a role.
     const rawCoord = String(row.coordinatorRawBySlot?.[slot] || "").trim();
     const namePrefill = rawCoord && !rawCoord.includes("@") && !/^[\d\s\-()+.]+$/.test(rawCoord) ? rawCoord : "";
-    return { role: "", name: namePrefill };
+    // A role set as "ערך קבוע" in the mapping window is kept — only the contact's name is missing.
+    return { role: (!rawCoord && row.fixedCoordinatorRoles?.[slot]) || "", name: namePrefill };
   }
   function defaultRes(row) {
     return {
@@ -142,8 +200,26 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
   function updateCoordDraft(row, slot, patch) {
     patchRes(row, { coordDrafts: { ...getRes(row).coordDrafts, [slot]: { ...getCoordDraft(row, slot), ...patch } } });
   }
+  // Service type / accounts in effect: a value resolved in this modal wins over the parsed one.
+  function effService(row) {
+    const f = getRes(row).fields;
+    return (f.service_type !== undefined ? f.service_type : row.yearAdmin.service_type) || null;
+  }
+  function effStage(row) {
+    const f = getRes(row).fields;
+    return (f.stage !== undefined ? f.stage : row.school?.stage) || null;
+  }
+  function slotInfo(row) {
+    const svc = effService(row);
+    const stage = effStage(row);
+    if (!slotsFor || (svc === (row.yearAdmin.service_type || null) && stage === (row.school?.stage || null))) {
+      return { requiredSlots: row.requiredSlots || [], coordinators: row.coordinators || {} };
+    }
+    return slotsFor(row, svc, stage);
+  }
   function missingCoordSlots(row) {
-    return (row.requiredSlots || []).filter(slot => !row.coordinators?.[slot]);
+    const info = slotInfo(row);
+    return info.requiredSlots.filter(slot => !info.coordinators?.[slot]);
   }
   const addAdvisor = (row, t, id) => {
     if (!id) return;
@@ -176,8 +252,8 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
   function finalIds(row, t) {
     const r = getRes(row);
     const picks = Object.entries(r.picks)
-      .filter(([k, v]) => k.startsWith(`${t}::`) && v && v !== SKIP)
-      .map(([, v]) => v);
+      .filter(([k]) => k.startsWith(`${t}::`))
+      .flatMap(([, v]) => pickedIds(v));
     return [...new Set([...(row.advisorBase[t] || []), ...picks, ...(r.adds[t] || [])])];
   }
 
@@ -185,16 +261,71 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
   // is currently in effect (a value resolved in this modal wins over the parsed one).
   function effRequiredTypes(row) {
     const f = getRes(row).fields;
-    const svc = f.service_type !== undefined ? f.service_type : row.yearAdmin.service_type;
     const status = f.client_status !== undefined ? f.client_status : row.yearAdmin.client_status;
-    return reqFor(svc || null, status || null) || [];
+    return reqFor(effService(row), status || null) || [];
   }
   const typeLabel = (t) => (t === "gefen" ? "גפן" : t === "current" ? "שוטף" : "מחוז");
+
+  // ── "החל על כל המקומות": the same unclear value in several rows is answered once ──
+  function patchMany(members, fn) {
+    setRes(prev => {
+      const next = { ...prev };
+      for (const m of members) {
+        const cur = next[m.row.rowIndex] || defaultRes(m.row);
+        next[m.row.rowIndex] = { ...cur, ...fn(cur, m) };
+      }
+      return next;
+    });
+  }
+  function buildGroups() {
+    const adv = new Map(), fld = new Map(), fin = new Map(), crd = new Map(), req = new Map();
+    const add = (map, key, base, member) => {
+      if (!map.has(key)) map.set(key, { key, ...base, members: [] });
+      map.get(key).members.push(member);
+    };
+    for (const row of problemRows) {
+      if (excluded.has(row.rowIndex)) continue;
+      for (const p of advisorProblemList(row)) {
+        add(adv, `${p.kind}|${p.type}|${normToken(p.token)}`,
+          { kind: p.kind, type: p.type, typeLabel: p.typeLabel, token: p.token, tokenKey: normToken(p.token), candidateIds: p.candidateIds },
+          { row, pickKey: p._key });
+      }
+      for (const fi of (row.fieldIssues || [])) {
+        if (fi.kind !== "select" || !(fi.raw || fi.missing)) continue;
+        // A value missing from the file (e.g. no service type) is grouped too — one answer for all.
+        add(fld, `${fi.field}|${fi.missing ? "__missing__" : normToken(fi.raw)}`,
+          { field: fi.field, label: fi.label, raw: fi.raw, missing: !!fi.missing, options: fi.options, allowEmpty: fi.allowEmpty }, { row });
+      }
+      // A required advisor type the file gave no advisor for (stable: from the file, not the answers).
+      for (const t of effRequiredTypes(row)) {
+        if ((row.advisorBase[t] || []).length === 0 && (row.advisorProblems[t] || []).length === 0) {
+          add(req, t, { type: t }, { row });
+        }
+      }
+      if (row.financeSoftwareIssue && row.financeSoftwareRaw) {
+        add(fin, normToken(row.financeSoftwareRaw), { raw: row.financeSoftwareRaw }, { row });
+      }
+      for (const slot of missingCoordSlots(row)) {
+        const raw = row.coordinatorRawBySlot?.[slot];
+        if (raw) add(crd, normToken(raw), { raw }, { row, slot });
+      }
+    }
+    const repeated = (map) => [...map.values()].filter(g => g.members.length >= 2);
+    return { allAdvisor: [...adv.values()], advisor: repeated(adv), field: repeated(fld), finance: repeated(fin), coordinator: repeated(crd), required: repeated(req) };
+  }
+  const groups = buildGroups();
+  // The same name in the other advisor columns (e.g. "יוסקלה" also under יועץ מלווה שוטף).
+  const otherColumnGroups = (g) => groups.allAdvisor.filter(o => o.kind === g.kind && o.tokenKey === g.tokenKey && o.type !== g.type);
+  function advisorGroupMembers(g) {
+    return crossColumn[g.key] ? [...g.members, ...otherColumnGroups(g).flatMap(o => o.members)] : g.members;
+  }
+  const commonValue = (values) => (values.length && values.every(v => v !== undefined && v !== "" && v === values[0]) ? values[0] : undefined);
 
   function rowUnresolved(row) {
     if (excluded.has(row.rowIndex)) return [];
     const r = getRes(row);
     const items = [];
+    if (row.fileDuplicateRows && row.fileDuplicateRows.filter(m => !excluded.has(m.rowIndex)).length > 1) items.push("file_duplicate");
     if ((!row.name || !row.symbol) && !(r.name.trim() && r.symbol.trim())) items.push("identity");
     if (row.duplicateSymbol && !r.confirmUpdateDuplicate) items.push("duplicate_symbol");
     for (const slot of missingCoordSlots(row)) {
@@ -206,7 +337,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
       if (r.fields[fi.field] === undefined) items.push(`field:${fi.field}`);
     }
     for (const p of advisorProblemList(row)) {
-      if (!r.picks[p._key]) items.push(p._key);
+      if (!isPickDone(r.picks[p._key])) items.push(p._key);
     }
     for (const t of effRequiredTypes(row)) {
       if (finalIds(row, t).length === 0 && !(r.pending || []).includes(t)) items.push(`req::${t}`);
@@ -228,6 +359,18 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
     setExcluded(prev => {
       const next = new Set(prev);
       unresolvedDuplicateRows.forEach(row => next.add(row.rowIndex));
+      return next;
+    });
+  }
+
+  // A symbol repeated in the file: keep this row, remove the others with the same symbol.
+  function keepOnlyThisRow(row) {
+    setExcluded(prev => {
+      const next = new Set(prev);
+      for (const m of row.fileDuplicateRows || []) {
+        if (m.rowIndex === row.rowIndex) next.delete(m.rowIndex);
+        else next.add(m.rowIndex);
+      }
       return next;
     });
   }
@@ -264,7 +407,8 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
           // Fill in any still-missing slots from this row's drafts, writing the manually-typed
           // name into the corresponding contact field too (a slot resolved automatically from
           // the file already has its name field populated — only manual drafts need this).
-          const coordinators = { ...(row.coordinators || {}) };
+          const info = slotInfo(row);
+          const coordinators = { ...(info.coordinators || {}) };
           for (const slot of missingCoordSlots(row)) {
             const d = r.coordDrafts[slot];
             if (d?.role && d.name?.trim()) {
@@ -279,6 +423,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
           if (pendingTypes.length) school.advisor_pending_types = pendingTypes;
           return {
             ...row,
+            requiredSlots: info.requiredSlots,
             final: {
               school,
               yearAdmin,
@@ -334,6 +479,207 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
             </div>
           )}
 
+          {(groups.advisor.length + groups.field.length + groups.finance.length + groups.coordinator.length + groups.required.length) > 0 && (
+            <div className="border border-blue-200 bg-blue-50/50 rounded-xl p-3 space-y-2.5">
+              <div>
+                <p className="text-sm font-semibold text-slate-800">ערכים שחוזרים בכמה שורות</p>
+                <p className="text-xs text-slate-600">תשובה כאן חלה על כל השורות שבהן הערך מופיע. אפשר עדיין לשנות שורה מסוימת בכרטיס שלה למטה.</p>
+              </div>
+
+              {groups.advisor.map((g, gi) => {
+                const members = advisorGroupMembers(g);
+                const pickKeyOf = (v) => (v === SKIP ? SKIP : JSON.stringify([...pickedIds(v)].sort()));
+                const memberValues = members.map(m => getRes(m.row).picks[m.pickKey]);
+                const same = memberValues.every(v => pickKeyOf(v) === pickKeyOf(memberValues[0]));
+                const value = same ? memberValues[0] : [];
+                const chosen = same && isPickDone(value);
+                const mixed = !same && memberValues.some(isPickDone);
+                const others = otherColumnGroups(g);
+                const othersCount = others.reduce((n, o) => n + o.members.length, 0);
+                const candidates = g.kind === "advisor_ambiguous" && g.candidateIds?.length ? allUsers.filter(u => g.candidateIds.includes(u.id)) : allUsers;
+                const inviteKey = `group:${g.key}`;
+                const apply = (value) => patchMany(members, (cur, m) => ({ picks: { ...cur.picks, [m.pickKey]: value } }));
+                return (
+                  <div key={g.key} className={`rounded-lg border p-2.5 space-y-1.5 ${chosen ? "bg-emerald-50 border-emerald-200" : "bg-white border-amber-100"}`}>
+                    <p className="text-xs text-slate-700">
+                      {g.kind === "advisor_ambiguous"
+                        ? <>בעמודה <b>יועץ מלווה {g.typeLabel}</b> השם <b>"{g.token}"</b> תואם לכמה משתמשים במערכת ({g.members.length} שורות). לאיזה משתמש התכוונת?</>
+                        : <>בעמודה <b>יועץ מלווה {g.typeLabel}</b> השם <b>"{g.token}"</b> לא תואם לאף משתמש במערכת ({g.members.length} שורות). לאיזה משתמש לשייך את השם הזה?</>}
+                    </p>
+                    {others.length > 0 && (
+                      <label className="flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+                        <input type="checkbox" checked={!!crossColumn[g.key]} className="accent-blue-600"
+                          onChange={e => setCrossColumn(prev => ({ ...prev, [g.key]: e.target.checked }))} />
+                        החל גם על השם הזה בעמודות {others.map(o => `יועץ מלווה ${o.typeLabel}`).join(", ")} ({othersCount} שורות)
+                      </label>
+                    )}
+                    {chosen && value !== SKIP && (
+                      <p className="text-xs text-emerald-800">יחול על כל {members.length} השורות:</p>
+                    )}
+                    {mixed && (
+                      <p className="text-[11px] text-amber-700">בחלק מהשורות כבר נבחרו יועצים אחרים — בחירה כאן תחליף אותם בכל השורות.</p>
+                    )}
+                    <AdvisorMultiPick
+                      idPrefix={`imp-grp-${gi}`} label={`שייך את "${g.token}" בכל השורות`}
+                      value={value} candidates={candidates} allUsers={allUsers}
+                      firstPlaceholder={`שייך בכל ${members.length} השורות ל...`}
+                      skipLabel="דלג על השיוך בכל השורות" skippedText={`דילוג על השיוך ב-${members.length} שורות`}
+                      onChange={apply}
+                      onToggleInvite={() => setInviteOpenKey(inviteOpenKey === inviteKey ? null : inviteKey)}
+                    />
+                    {inviteOpenKey === inviteKey && value !== SKIP && (
+                      <InviteAdvisorForm
+                        onInvited={(u) => { setSessionUsers(prev => [...prev, u]); apply([...pickedIds(value), u.id]); setInviteOpenKey(null); }}
+                        onCancel={() => setInviteOpenKey(null)}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+
+              {groups.field.map((g, gi) => {
+                const chosen = commonValue(g.members.map(m => getRes(m.row).fields[g.field]));
+                const allEmpty = g.members.every(m => getRes(m.row).fields[g.field] === "");
+                const done = chosen !== undefined || allEmpty;
+                const apply = (value) => patchMany(g.members, (cur) => ({ fields: { ...cur.fields, [g.field]: value } }));
+                const shown = allEmpty ? "ריק" : (g.options.find(o => o.value === chosen)?.label || chosen);
+                return (
+                  <div key={g.key} className={`rounded-lg border p-2.5 space-y-1.5 ${done ? "bg-emerald-50 border-emerald-200" : "bg-white border-amber-100"}`}>
+                    <p className="text-xs text-slate-700">
+                      {g.missing
+                        ? <>בעמודה <b>{g.label}</b> חסר ערך ב-{g.members.length} שורות. מה לבחור?</>
+                        : <>בעמודה <b>{g.label}</b> הערך <b>"{g.raw}"</b> לא זוהה ({g.members.length} שורות). למה הכוונה?</>}
+                    </p>
+                    {done ? (
+                      <p className="text-xs text-emerald-800">
+                        נבחר: {shown} ב-{g.members.length} שורות{" "}
+                        <button type="button" onClick={() => apply(undefined)} className="text-slate-400 hover:text-slate-700 underline">שנה</button>
+                      </p>
+                    ) : (
+                      <>
+                        <label htmlFor={`imp-grpf-${gi}`} className="sr-only">{g.label} בכל השורות</label>
+                        <select id={`imp-grpf-${gi}`} value="" onChange={e => { if (e.target.value !== "") apply(e.target.value === EMPTY ? "" : e.target.value); }}
+                          className="text-xs border border-amber-300 rounded-lg px-2 py-1.5 bg-white">
+                          <option value="">{`בחר — יחול על ${g.members.length} השורות...`}</option>
+                          {g.options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                          {g.allowEmpty && <option value={EMPTY}>השאר ריק</option>}
+                        </select>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+
+              {groups.required.map((g, gi) => {
+                const values = g.members.map(m => {
+                  const r = getRes(m.row);
+                  return (r.adds[g.type] || []).length === 0 && (r.pending || []).includes(g.type) ? SKIP : (r.adds[g.type] || []);
+                });
+                const keyOf = (v) => (v === SKIP ? SKIP : JSON.stringify([...pickedIds(v)].sort()));
+                const same = values.every(v => keyOf(v) === keyOf(values[0]));
+                const value = same ? values[0] : [];
+                const done = same && isPickDone(value);
+                const inviteKey = `req:${g.type}`;
+                const apply = (v) => patchMany(g.members, (cur) => (v === SKIP
+                  ? { adds: { ...cur.adds, [g.type]: [] }, pending: [...new Set([...(cur.pending || []), g.type])] }
+                  : { adds: { ...cur.adds, [g.type]: pickedIds(v) }, pending: (cur.pending || []).filter(x => x !== g.type) }));
+                return (
+                  <div key={g.key} className={`rounded-lg border p-2.5 space-y-1.5 ${done ? "bg-emerald-50 border-emerald-200" : "bg-white border-amber-100"}`}>
+                    <p className="text-xs text-slate-700">
+                      ב-{g.members.length} שורות חסר <b>יועץ מלווה {typeLabel(g.type)}</b>, שנדרש לפי סוג השירות. מי היועץ?
+                    </p>
+                    {!same && values.some(isPickDone) && (
+                      <p className="text-[11px] text-amber-700">בחלק מהשורות כבר נבחר משהו אחר — בחירה כאן תחליף אותו בכל השורות.</p>
+                    )}
+                    <AdvisorMultiPick
+                      idPrefix={`imp-grpreq-${gi}`} label={`יועץ מלווה ${typeLabel(g.type)} בכל השורות`}
+                      value={value} candidates={allUsers} allUsers={allUsers}
+                      firstPlaceholder={`בחר יועץ — יחול על ${g.members.length} השורות...`}
+                      skipLabel="טרם הוגדר — בכל השורות" skippedText={`סומן "טרם הוגדר" ב-${g.members.length} שורות`}
+                      onChange={apply}
+                      onToggleInvite={() => setInviteOpenKey(inviteOpenKey === inviteKey ? null : inviteKey)}
+                    />
+                    {value === SKIP && (
+                      <p className="text-[11px] text-orange-700">בתי הספר יישמרו בלי יועץ מלווה {typeLabel(g.type)}. עד שיוגדר יועץ הם לא יקבלו קישור לקביעת פגישה, והמנהלים יקבלו עליהם תזכורת יומית.</p>
+                    )}
+                    {inviteOpenKey === inviteKey && value !== SKIP && (
+                      <InviteAdvisorForm
+                        onInvited={(u) => { setSessionUsers(prev => [...prev, u]); apply([...pickedIds(value), u.id]); setInviteOpenKey(null); }}
+                        onCancel={() => setInviteOpenKey(null)}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+
+              {groups.finance.map((g, gi) => {
+                const values = g.members.map(m => getRes(m.row).financeSoftware);
+                const done = values.every(v => v !== undefined) && values.every(v => v === values[0]);
+                const apply = (value) => patchMany(g.members, () => ({ financeSoftware: value }));
+                return (
+                  <div key={g.key} className={`rounded-lg border p-2.5 space-y-1.5 ${done ? "bg-emerald-50 border-emerald-200" : "bg-white border-amber-100"}`}>
+                    <p className="text-xs text-slate-700">
+                      בעמודה <b>תוכנת כספים</b> הערך <b>"{g.raw}"</b> לא זוהה ({g.members.length} שורות). לאיזו תוכנה הכוונה?
+                    </p>
+                    {done ? (
+                      <p className="text-xs text-emerald-800">
+                        נבחר: {values[0] === "" ? "ללא תוכנת כספים" : FINANCE_SOFTWARE_OPTIONS.find(o => o.value === values[0])?.label} ב-{g.members.length} שורות{" "}
+                        <button type="button" onClick={() => apply(undefined)} className="text-slate-400 hover:text-slate-700 underline">שנה</button>
+                      </p>
+                    ) : (
+                      <>
+                        <label htmlFor={`imp-grpfin-${gi}`} className="sr-only">תוכנת כספים בכל השורות</label>
+                        <select id={`imp-grpfin-${gi}`} value="" onChange={e => { if (e.target.value) apply(e.target.value === EMPTY ? "" : e.target.value); }}
+                          className="text-xs border border-amber-300 rounded-lg px-2 py-1.5 bg-white">
+                          <option value="">{`בחר — יחול על ${g.members.length} השורות...`}</option>
+                          {FINANCE_SOFTWARE_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                          <option value={EMPTY}>ללא תוכנת כספים (השאר ריק)</option>
+                        </select>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+
+              {groups.coordinator.map((g, gi) => {
+                const roles = g.members.map(m => getRes(m.row).coordDrafts[m.slot]?.role || "");
+                const chosenRole = commonValue(roles);
+                const sixYearOnly = g.members.every(m => effStage(m.row) === "sheshshnati");
+                const options = sixYearOnly ? COORDINATOR_ROLE_OPTIONS_SHESHSHNATI : COORDINATOR_ROLE_OPTIONS;
+                const apply = (role) => patchMany(g.members, (cur, m) => {
+                  const draft = cur.coordDrafts[m.slot] || defaultCoordDraft(m.row, m.slot);
+                  const knownName = role ? (m.row.contactView?.[COORDINATOR_NAME_FIELD[role]] || "") : "";
+                  return { coordDrafts: { ...cur.coordDrafts, [m.slot]: { ...draft, role, name: knownName || draft.name } } };
+                });
+                return (
+                  <div key={g.key} className={`rounded-lg border p-2.5 space-y-1.5 ${chosenRole ? "bg-emerald-50 border-emerald-200" : "bg-white border-amber-100"}`}>
+                    <p className="text-xs text-slate-700">
+                      בעמודות <b>מתאם פגישות</b> הערך <b>"{g.raw}"</b> לא זוהה כאיש קשר ({g.members.length} שורות). מה התפקיד שלו?
+                    </p>
+                    {chosenRole ? (
+                      <p className="text-xs text-emerald-800">
+                        נבחר: {options.find(o => o.value === chosenRole)?.label || chosenRole} ב-{g.members.length} שורות{" "}
+                        <button type="button" onClick={() => apply("")} className="text-slate-400 hover:text-slate-700 underline">שנה</button>
+                      </p>
+                    ) : (
+                      <>
+                        <label htmlFor={`imp-grpc-${gi}`} className="sr-only">תפקיד בכל השורות</label>
+                        <select id={`imp-grpc-${gi}`} value="" onChange={e => e.target.value && apply(e.target.value)}
+                          className="text-xs border border-amber-300 rounded-lg px-2 py-1.5 bg-white">
+                          <option value="">{`בחר תפקיד — יחול על ${g.members.length} השורות...`}</option>
+                          {options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                        </select>
+                      </>
+                    )}
+                    {chosenRole && g.members.some(m => !(getRes(m.row).coordDrafts[m.slot]?.name || "").trim()) && (
+                      <p className="text-[11px] text-amber-700">בחלק מהשורות חסר שם לאיש הקשר — יש להשלים אותו בכרטיס השורה למטה.</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {problemRows.map(row => {
             const isExcluded = excluded.has(row.rowIndex);
             const isRowClear = isExcluded || rowUnresolved(row).length === 0;
@@ -360,6 +706,31 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
 
                 {!isExcluded && (
                   <div className="space-y-2">
+                    {row.fileDuplicateRows && (() => {
+                      const others = row.fileDuplicateRows.filter(m => m.rowIndex !== row.rowIndex);
+                      const onlyThis = others.every(m => excluded.has(m.rowIndex));
+                      return onlyThis ? (
+                        <div className="flex items-center gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                          <span aria-hidden="true" className="text-emerald-600 text-xs font-bold">✓</span>
+                          <span className="text-xs text-emerald-800">
+                            מבין השורות עם סמל {row.symbol}, רק השורה הזו תיובא. {others.length === 1 ? "שורה" : "שורות"} {others.map(m => m.excelRow).join(", ")} {others.length === 1 ? "הוסרה" : "הוסרו"} מהייבוא.
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="bg-white rounded-lg border border-amber-100 p-2.5 space-y-1.5">
+                          <p className="text-xs text-slate-700">
+                            <b>סמל מוסד {row.symbol} מופיע בקובץ יותר מפעם אחת</b> — גם {others.length === 1 ? "בשורה" : "בשורות"}{" "}
+                            {others.map(m => `${m.excelRow}${m.name ? ` (${m.name})` : ""}`).join(", ")}. איזו שורה לייבא?
+                          </p>
+                          <p className="text-[11px] text-slate-500">לכל סמל מוסד נשמר כרטיס אחד בלבד. השורות האחרות עם הסמל הזה יוסרו מהייבוא (אפשר להחזיר אותן ב"בטל הסרה").</p>
+                          <button type="button" onClick={() => keepOnlyThisRow(row)}
+                            className="text-xs px-2.5 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700">
+                            ייבא את השורה הזו (שורה {row.excelRow})
+                          </button>
+                        </div>
+                      );
+                    })()}
+
                     {row.duplicateSymbol && (
                       r.confirmUpdateDuplicate ? (
                         <div className="flex items-center gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
@@ -373,7 +744,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
                             {row.duplicateSymbol.status === "pending_deletion" ? " (בסל מחזור)" : row.duplicateSymbol.status === "directory" ? " (פתחו אותו בעבר ממאגר בתי הספר — בכרטיס שלו אפשר להוסיף אותו לרשימת הלקוחות)" : ""}
                           </p>
                           <p className="text-[11px] text-slate-500">
-                            "עדכן" יחליף את השדות שהופיעו בקובץ בבית הספר הקיים (גם אם הם כבר מלאים) — לא ייווצר רישום כפול.
+                            "עדכן" יחליף בבית הספר הקיים את השדות שמלאים בקובץ (גם אם הם כבר מלאים בכרטיס). תא ריק בקובץ לא ימחק ערך שכבר שמור. לא ייווצר רישום כפול.
                           </p>
                           <button type="button" onClick={() => patchRes(row, { confirmUpdateDuplicate: true })}
                             className="text-xs px-2.5 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700">
@@ -386,6 +757,9 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
                     {needIdentity && (
                       <div className="bg-white rounded-lg border border-amber-100 p-2.5 space-y-1.5">
                         <p className="text-xs text-slate-700"><b>חסר שם בית ספר או סמל מוסד</b></p>
+                        {row.fillFromDirectory && row.symbol && row.directoryMatch === "not_in_directory" && (
+                          <p className="text-[11px] text-slate-500">סמל המוסד {row.symbol} לא נמצא במאגר בתי הספר, ולכן אי אפשר להשלים ממנו את הפרטים. יש להזין שם, לתקן את הסמל או להסיר את השורה.</p>
+                        )}
                         <div className="grid grid-cols-2 gap-2">
                           <div>
                             <label htmlFor={`imp-name-${row.rowIndex}`} className="text-[11px] text-slate-500 block mb-0.5">שם מוסד</label>
@@ -453,7 +827,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
                       return (
                         <div key={fi.field} className={`rounded-lg border p-2.5 space-y-1.5 ${done ? "bg-emerald-50 border-emerald-200" : "bg-white border-amber-100"}`}>
                           <p className="text-xs text-slate-700">
-                            <b>{fi.label} — לא זוהה</b>
+                            <b>{fi.label} — {fi.missing ? "חסר בקובץ" : "לא זוהה"}</b>
                             {fi.raw ? <span className="text-slate-400"> — בקובץ: "{fi.raw}"</span> : null}
                           </p>
 
@@ -533,7 +907,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
 
                     {advisorProblemList(row).map(p => {
                       const picked = r.picks[p._key];
-                      const done = !!picked;
+                      const done = isPickDone(picked);
                       const candidates = p.kind === "advisor_ambiguous" && p.candidateIds?.length
                         ? allUsers.filter(u => p.candidateIds.includes(u.id))
                         : allUsers;
@@ -545,31 +919,16 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
                               ? <>"{p.token}" תואם למספר משתמשים — יש לבחור</>
                               : <>"{p.token}" לא זוהה כמשתמש במערכת</>}
                           </p>
-                          {done ? (
-                            <p className="text-xs text-emerald-800">
-                              {picked === SKIP ? "דילוג על שיוך זה" : `נבחר: ${userLabel(allUsers, picked)}`}{" "}
-                              <button type="button" onClick={() => setPick(row, p._key, "")} className="text-slate-400 hover:text-slate-700 underline">שנה</button>
-                            </p>
-                          ) : (
-                            <div className="flex flex-wrap items-center gap-2">
-                              <select aria-label={`בחר יועץ עבור ${p.typeLabel}`} value="" onChange={e => e.target.value && setPick(row, p._key, e.target.value)}
-                                className="text-xs border border-amber-300 rounded-lg px-2 py-1.5 bg-white">
-                                <option value="">בחר משתמש...</option>
-                                {candidates.map(u => <option key={u.id} value={u.id}>{u.full_name || u.email}</option>)}
-                              </select>
-                              <button type="button" onClick={() => setPick(row, p._key, SKIP)}
-                                className="text-xs px-2.5 py-1.5 rounded-lg font-medium text-slate-500 hover:bg-slate-100">
-                                דלג על שיוך זה
-                              </button>
-                              <button type="button" onClick={() => setInviteOpenKey(inviteOpenKey === `${row.rowIndex}:${p._key}` ? null : `${row.rowIndex}:${p._key}`)}
-                                className="text-xs px-2.5 py-1.5 rounded-lg font-medium text-blue-600 hover:bg-blue-50">
-                                הזמן משתמש חדש
-                              </button>
-                            </div>
-                          )}
-                          {inviteOpenKey === `${row.rowIndex}:${p._key}` && !done && (
+                          <AdvisorMultiPick
+                            idPrefix={`imp-adv-${row.rowIndex}-${p._key}`} label={`בחר יועץ עבור ${p.typeLabel}`}
+                            value={picked} candidates={candidates} allUsers={allUsers}
+                            firstPlaceholder="בחר משתמש..." skipLabel="דלג על שיוך זה" skippedText="דילוג על שיוך זה"
+                            onChange={v => setPick(row, p._key, v)}
+                            onToggleInvite={() => setInviteOpenKey(inviteOpenKey === `${row.rowIndex}:${p._key}` ? null : `${row.rowIndex}:${p._key}`)}
+                          />
+                          {inviteOpenKey === `${row.rowIndex}:${p._key}` && picked !== SKIP && (
                             <InviteAdvisorForm
-                              onInvited={(u) => { setSessionUsers(prev => [...prev, u]); setPick(row, p._key, u.id); setInviteOpenKey(null); }}
+                              onInvited={(u) => { setSessionUsers(prev => [...prev, u]); setPick(row, p._key, [...pickedIds(picked), u.id]); setInviteOpenKey(null); }}
                               onCancel={() => setInviteOpenKey(null)}
                             />
                           )}
@@ -625,7 +984,13 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, autoC
         </div>
 
         <div className="flex items-center justify-between gap-2 px-6 py-4 border-t border-slate-100 flex-wrap">
-          <button type="button" onClick={onClose} className="text-sm px-4 py-2 rounded-xl font-medium text-slate-500 hover:bg-slate-50">ביטול</button>
+          <div className="flex items-center gap-1">
+            {onBack && (
+              <button type="button" onClick={onBack} title="חזרה למיפוי העמודות (התשובות שנבחרו כאן לא יישמרו)"
+                className="text-sm px-4 py-2 rounded-xl font-medium text-slate-500 hover:bg-slate-50">→ חזרה למיפוי העמודות</button>
+            )}
+            <button type="button" onClick={onClose} className="text-sm px-4 py-2 rounded-xl font-medium text-slate-500 hover:bg-slate-50">ביטול</button>
+          </div>
           <div className="flex flex-col items-end gap-1">
             {!allClear && <span className="text-xs text-slate-500">יש לטפל בכל הבעיות או להסיר את השורות הבעייתיות כדי להמשיך</span>}
             <button type="button" onClick={handleSubmit} disabled={submitting || !allClear || includedCount === 0}

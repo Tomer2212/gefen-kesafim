@@ -8,7 +8,8 @@ import { SchoolResultsList, isDirectoryEnabled } from "./meetings/SchoolPickerCe
 // mode (?onboard=1 — fill the mandatory fields, then "שמור והוסף לרשימת הלקוחות"); a school
 // that is already a client just opens its card. "הוסף בית ספר ידנית" = the blank card as before.
 // An org without the directory goes straight to the manual add.
-export default function AddSchoolChooserModal({ schools, onManualAdd, onClose }) {
+// `onBack` (ניהול → בתי ספר): a "חזרה" arrow back to the add-method window.
+export default function AddSchoolChooserModal({ schools, onManualAdd, onClose, onBack }) {
   const navigate = useNavigate();
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [enabled, setEnabled] = useState(null);
@@ -34,7 +35,17 @@ export default function AddSchoolChooserModal({ schools, onManualAdd, onClose })
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="add-school-chooser-title"
         onKeyDown={handleKeyDown} dir="rtl"
         className="glass-card rounded-2xl p-6 w-full max-w-md flex flex-col gap-3">
-        <h2 id="add-school-chooser-title" className="font-bold text-slate-900">הוספת בית ספר</h2>
+        <div className="flex items-center gap-2">
+          {onBack && (
+            <button type="button" onClick={onBack} aria-label="חזרה לבחירת אופן ההוספה" title="חזרה"
+              className="text-slate-400 hover:text-slate-600">
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M9 6l6 6-6 6" />
+              </svg>
+            </button>
+          )}
+          <h2 id="add-school-chooser-title" className="font-bold text-slate-900">הוספת בית ספר</h2>
+        </div>
         <p className="text-xs text-slate-500">
           חפשו את בית הספר במאגר בתי הספר. הכרטיס שלו ייפתח עם הפרטים שכבר קיימים, ונותר רק להשלים את שדות החובה.
         </p>

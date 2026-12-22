@@ -189,3 +189,11 @@ def test_merge_item_prefers_org_district():
     assert sd._merge_item(entry, copy)["district"] == "צפון"
     assert sd._merge_item(entry, {**copy, "district": ""})["district"] == "חיפה"
     assert sd._merge_item(entry, None)["district"] == "חיפה"
+
+
+def test_fill_values_never_copies_a_placeholder_phone():
+    import school_directory as sd
+    entry = {"name": "בית ספר", "symbol": "123456", "city": "", "phone": "08-6666666", "phone_valid": False}
+    values = sd.fill_values(entry)
+    assert values == {"name": "בית ספר", "symbol": "123456"}  # empty values and the placeholder phone dropped
+    assert sd.fill_values({**entry, "phone_valid": True})["school_phone"] == "08-6666666"

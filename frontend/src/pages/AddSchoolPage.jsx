@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { useBlocker, useNavigate } from "react-router-dom";
+import { useBlocker, useLocation, useNavigate } from "react-router-dom";
 import axios from "axios";
 import { Building2, Phone, Handshake, UsersRound } from "lucide-react";
 import Sidebar from "../components/Sidebar";
+import DirectorySymbolHint from "../components/DirectorySymbolHint";
 import { MultiSelectChips } from "../components/MultiSelectChips";
 import { AdvisorSearch } from "../components/AdvisorSearch";
 import HourMinuteInput from "../components/HourMinuteInput";
@@ -325,6 +326,10 @@ function NavigationBlockerModal({ onStay, onLeave }) {
 
 export default function AddSchoolPage() {
   const navigate = useNavigate();
+  const location = useLocation();
+  // Opened from ניהול → בתי ספר's add-school window: "חזרה" / "ביטול" go back there and reopen it.
+  const backTo = location.state?.backTo || null;
+  const goBack = () => (backTo ? navigate(backTo, { state: { openAddSchoolMethod: true } }) : navigate("/"));
 
   // Auth / permission
   const [checking, setChecking]         = useState(true);
@@ -598,9 +603,9 @@ export default function AddSchoolPage() {
 
           {/* Header */}
           <div className="mb-8 flex items-center gap-3">
-            <button onClick={() => navigate("/")}
+            <button onClick={goBack}
               className="text-slate-400 hover:text-slate-700 transition-colors text-sm"
-              aria-label="חזרה לרשימת בתי ספר">← חזרה</button>
+              aria-label={backTo ? "חזרה לבחירת אופן ההוספה" : "חזרה לרשימת בתי ספר"}>← חזרה</button>
             <h1 className="text-2xl font-bold text-slate-900">הוספת בית ספר חדש</h1>
           </div>
 
@@ -661,13 +666,14 @@ export default function AddSchoolPage() {
                 {triedSave && schoolForm.symbol && !symbolError && existingSymbols.includes(schoolForm.symbol) && (
                   <span className="text-xs text-red-500 block mt-0.5" role="alert">סמל זה כבר קיים בארגון</span>
                 )}
+                {!schoolConflict && <DirectorySymbolHint symbol={schoolForm.symbol} />}
                 {schoolConflict && (
                   <div role="alert" className="text-xs text-red-600 mt-1 flex items-center gap-2 flex-wrap">
                     <span>
                       בית ספר עם סמל זה כבר קיים — <b>{schoolConflict.existing_school_name}</b>
                       {schoolConflict.existing_school_status === "pending_deletion" ? " (בסל מחזור)" : schoolConflict.existing_school_status === "directory" ? " (פתחו אותו בעבר ממאגר בתי הספר — בכרטיס שלו אפשר להוסיף אותו לרשימת הלקוחות)" : ""}
                     </span>
-                    <button type="button" onClick={() => navigate(`/school/${schoolConflict.existing_school_id}`)}
+                    <button type="button" onClick={() => navigate(`/school/${schoolConflict.existing_school_id}${schoolConflict.existing_school_status === "directory" ? "?onboard=1" : ""}`)}
                       className="underline font-medium hover:text-red-700">
                       מעבר לכרטיס בית הספר
                     </button>
@@ -1278,7 +1284,7 @@ export default function AddSchoolPage() {
               <button onClick={() => saveSchool()} disabled={savingSchool} className="btn-blue text-sm px-5 py-2">
                 {savingSchool ? "שומר..." : "שמור"}
               </button>
-              <button onClick={() => navigate("/")} className="btn-ghost text-sm px-5 py-2">ביטול</button>
+              <button onClick={goBack} className="btn-ghost text-sm px-5 py-2">ביטול</button>
               {saveError && <span role="alert" className="text-sm text-red-500">{saveError}</span>}
             </div>
           </div>

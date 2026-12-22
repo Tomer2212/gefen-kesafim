@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import axios from "axios";
 import { StickyNote } from "lucide-react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { DeleteConfirmDialog } from "./meetings/noteDialogs";
 
 export const AUTHOR_COLORS = [
   { bg: "#FEF9C3", text: "#854d0e" }, // צהוב לייט
@@ -59,6 +61,7 @@ export function NotesThread({ groups, currentUser, onCreate, onEdit, onDelete, c
   const [editDraft, setEditDraft] = useState(null); // { segmentId, groupId, text }
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [pendingDelete, setPendingDelete] = useState(null); // { groupId, seg } awaiting "מחיקת הערה" confirmation
 
   const authorColorMap = buildAuthorColorMap(groups);
   const cell = compact ? "px-2 py-2" : "px-3 py-3";
@@ -211,7 +214,7 @@ export function NotesThread({ groups, currentUser, onCreate, onEdit, onDelete, c
                       )}
                       {canDeleteSegment(currentUser, seg) && !isEditing && (
                         <button type="button" aria-label="מחק הערה זו" className="text-slate-400 hover:text-red-600 text-xs flex-shrink-0"
-                          onClick={e => { e.stopPropagation(); handleDelete(group.group_id, seg.id); }}>
+                          onClick={e => { e.stopPropagation(); setPendingDelete({ groupId: group.group_id, seg }); }}>
                           ✕
                         </button>
                       )}
@@ -224,6 +227,23 @@ export function NotesThread({ groups, currentUser, onCreate, onEdit, onDelete, c
         </tbody>
       </table>
       </div>
+      {/* Portaled: a backdrop-filter ancestor (the notes modal's glass-card) would trap a fixed
+          dialog inside its box. The wrapper stops Esc from bubbling (React bubbles through portals)
+          to the notes modal's own trap, which would close the whole modal. */}
+      {pendingDelete && createPortal(
+        <div onKeyDown={e => e.stopPropagation()}>
+          <DeleteConfirmDialog
+            title="מחיקת הערה"
+            authorName={pendingDelete.seg.author_id !== currentUser?.id ? pendingDelete.seg.author_name : null}
+            onCancel={() => setPendingDelete(null)}
+            onConfirm={() => {
+              const { groupId, seg } = pendingDelete;
+              setPendingDelete(null);
+              handleDelete(groupId, seg.id);
+            }} />
+        </div>,
+        document.body
+      )}
     </div>
   );
 }

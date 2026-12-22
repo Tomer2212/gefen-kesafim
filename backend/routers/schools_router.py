@@ -319,8 +319,12 @@ class SchoolIn(BaseModel):
     founded_year: int | None = None
     # יועץ מלווה "טרם הוגדר" — advisor types deliberately left without an advisor (advisor_pending.py).
     advisor_pending_types: list[str] | None = None
-    # Not a column — handled by create_school only (excluded from every schools write).
+    # Not columns — handled by create_school only (excluded from every schools write, _NON_COLUMN_FIELDS).
     onboarding: OnboardingIn | None = None
+    # Excel import: the org's directory copy of this symbol becomes the client (instead of a 409).
+    use_directory_copy: bool | None = None
+    # Excel import "השלם את שאר הפרטים מהמאגר": a field the row leaves empty takes the directory's value.
+    fill_from_directory: bool | None = None
 
     @field_validator("education_type", "legal_status", "teaching_language", mode="before")
     @classmethod
@@ -1459,6 +1463,9 @@ def list_schools(
     return schools
 
 
+_NON_COLUMN_FIELDS = {"onboarding", "use_directory_copy", "fill_from_directory"}
+
+
 def _find_existing_school_by_symbol(db, org_id: str, symbol: str | None) -> dict | None:
     """Looks up an existing school in the org by exact symbol match, regardless of status
     (active or soft-deleted/pending_deletion) — there is no DB-level uniqueness constraint on
@@ -1528,6 +1535,9 @@ def create_school(
         _require_onboarding_complete({}, body.onboarding.service_type, body.onboarding.client_status,
                                      onboarding_advisors, check_slots=False, pending=body.advisor_pending_types)
     existing = _find_existing_school_by_symbol(db, user["org_id"], body.symbol)
+    if existing and existing["status"] == "directory" and body.use_directory_copy:
+        # Excel import: the card the org already has for this symbol becomes the client — never a second card.
+        return _activate_directory_copy(db, user, existing["id"], body, x_client_surface)
     if existing:
         raise HTTPException(status_code=409, detail={
             "code": "duplicate_symbol",
@@ -1536,7 +1546,16 @@ def create_school(
             "existing_school_name": existing["name"],
             "existing_school_status": existing["status"],
         })
-    payload = body.model_dump(exclude_none=True, exclude={"onboarding"})
+    payload = body.model_dump(exclude_none=True, exclude=_NON_COLUMN_FIELDS)
+    stage = body.stage
+    if body.fill_from_directory and body.symbol:
+        entry = school_directory.entries_by_symbol(db, [body.symbol]).get(body.symbol.strip())
+        if entry:
+            # The row's own values win; the directory fills only what it leaves empty.
+            payload = {**school_directory.fill_values(entry), **{k: v for k, v in payload.items() if v not in ("", [])}}
+            stage = stage or school_directory.SINGLE_LEVEL_STAGE.get(payload.get("ministry_stage") or "")
+    if not str(payload.get("name") or "").strip():
+        raise HTTPException(status_code=400, detail="חסר שם בית ספר")
     payload["org_id"] = user["org_id"]
     row = db.table("schools").insert(payload).execute()
     new_school = row.data[0]
@@ -1561,15 +1580,119 @@ def create_school(
                           DEFAULT_ACADEMIC_YEAR, school_activity.client_surface(x_client_surface))
     # A caller that sends only the legacy `stage` (Excel import, meeting-import quick add) gets
     # the accounts that stage implies; the school-card surfaces then PUT their own list.
-    if gefen_accounts.STAGE_ACCOUNTS.get(body.stage or ""):
+    if gefen_accounts.STAGE_ACCOUNTS.get(stage or ""):
         try:
             _replace_gefen_accounts(db, new_school_id, DEFAULT_ACADEMIC_YEAR, [
-                {"covers": c} for c in gefen_accounts.STAGE_ACCOUNTS[body.stage]
+                {"covers": c} for c in gefen_accounts.STAGE_ACCOUNTS[stage]
             ])
         except Exception as e:
             logger.warning("Failed to create gefen accounts for new school (non-fatal): %s", e)
     _notify_school_created(db, user, new_school_id, new_school.get("name", "בית ספר"))
     return new_school
+
+
+def _activate_directory_copy(db, user: dict, school_id: str, body: SchoolIn, x_client_surface: str | None) -> dict:
+    """An Excel-import row whose symbol the org already has as a directory copy: that copy gets
+    the row's values (an empty cell never erases what the copy has) and joins the client list."""
+    source = school_activity.client_surface(x_client_surface)
+    changes = {
+        k: v for k, v in body.model_dump(exclude_none=True, exclude=_NON_COLUMN_FIELDS).items()
+        # stage mirrors the accounts — set below; an empty access list still means "restricted", like any import
+        if (v not in ("", []) or k == "restrict_access_to") and k not in ("symbol", "stage")
+    }
+    before = (db.table("schools").select("*").eq("id", school_id).execute().data or [None])[0]
+    updated = (
+        db.table("schools").update({**changes, "status": "active"})
+        .eq("id", school_id).eq("org_id", user["org_id"]).eq("status", "directory").execute().data or []
+    )
+    if not updated:  # added to the client list meanwhile (another tab / user)
+        raise HTTPException(status_code=409, detail={
+            "code": "duplicate_symbol", "message": "בית ספר עם סמל מוסד זה כבר קיים במערכת",
+            "existing_school_id": school_id, "existing_school_name": (before or {}).get("name"),
+            "existing_school_status": "active",
+        })
+    school = updated[0]
+    school_activity.log_school_activity(
+        db, school_id=school_id, org_id=user["org_id"], actor_id=user["id"], source=source,
+        action="updated", before=before, after=school,
+        fields=tuple(school_activity.TRACKED_SCHOOL_FIELDS) + ("status",),
+    )
+    if user["role"] == "advisor":
+        try:
+            db.table("advisor_schools").upsert({"advisor_id": user["id"], "school_id": school_id}).execute()
+        except Exception as e:
+            logger.warning("Failed to auto-assign advisor to activated school (non-fatal): %s", e)
+    # The row's accounts only when the copy has none yet — never replace accounts it already has.
+    if gefen_accounts.STAGE_ACCOUNTS.get(body.stage or ""):
+        try:
+            has_accounts = db.table("gefen_accounts").select("id").eq("school_id", school_id).limit(1).execute().data
+            if not has_accounts:
+                _replace_gefen_accounts(db, school_id, DEFAULT_ACADEMIC_YEAR, [
+                    {"covers": c} for c in gefen_accounts.STAGE_ACCOUNTS[body.stage]
+                ])
+        except Exception as e:
+            logger.warning("Failed to create gefen accounts for activated school (non-fatal): %s", e)
+    _notify_school_created(db, user, school_id, school.get("name") or "בית ספר")
+    return school
+
+
+_IMPORT_CONTACT_NAME_FIELDS = (
+    "principal_name", "principal_chativa_name", "secretary_name", "secretary_chativa_name",
+    "finance_contact_name", "finance_contact_chativa_name",
+)
+
+
+class ImportPreviewIn(BaseModel):
+    symbols: list[str]
+
+
+@router.post("/import/preview")
+def import_preview(body: ImportPreviewIn, user: Annotated[dict, Depends(get_current_user)]):
+    """Excel import: what the org and the national directory already know about each symbol.
+    match = client (an active school) | recycle (in the recycle bin) | org_copy (the org's
+    directory copy — the import makes it the client) | directory_only | not_in_directory.
+    `directory` = the values "השלם מהמאגר" would fill (never a placeholder phone).
+    `contacts` = the contact names the org's card already has (to check a row's meeting coordinators)."""
+    if user["role"] not in ("owner", "manager"):
+        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+    symbols = sorted({str(s or "").strip() for s in body.symbols if str(s or "").strip()})
+    if len(symbols) > 5000:
+        raise HTTPException(status_code=400, detail="יותר מדי שורות בקובץ")
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            org_rows = (
+                db.table("schools").select("id, name, symbol, status, " + ", ".join(_IMPORT_CONTACT_NAME_FIELDS))
+                .eq("org_id", user["org_id"]).in_("symbol", symbols)
+                .in_("status", ["active", "pending_deletion", "directory"]).execute().data or []
+            ) if symbols else []
+            entries = school_directory.entries_by_symbol(db, symbols)
+            break
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("import_preview attempt 1 failed: %s — resetting and retrying", exc)
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("import_preview failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    rank = {"active": 0, "pending_deletion": 1, "directory": 2}
+    by_symbol: dict[str, dict] = {}
+    for r in sorted(org_rows, key=lambda r: rank.get(r["status"], 9)):
+        by_symbol.setdefault((r.get("symbol") or "").strip(), r)
+    match_for = {"active": "client", "pending_deletion": "recycle", "directory": "org_copy"}
+    result = {}
+    for sym in symbols:
+        org = by_symbol.get(sym)
+        entry = entries.get(sym)
+        result[sym] = {
+            "match": match_for[org["status"]] if org else ("directory_only" if entry else "not_in_directory"),
+            "school_id": org["id"] if org else None,
+            "school_name": org["name"] if org else None,
+            "directory": school_directory.fill_values(entry) if entry else None,
+            "contacts": {k: org[k] for k in _IMPORT_CONTACT_NAME_FIELDS if org and org.get(k)},
+        }
+    return {"symbols": result}
 
 
 _PROFILE_BULK_FIELDS = {
@@ -1758,7 +1881,7 @@ def update_school(
     school_name = old_school.data[0]["name"] if old_school.data else "בית ספר"
     activity_before = school_activity.fetch_school(db, school_id) if old_school.data else None
 
-    update_data = body.model_dump(exclude_none=True, exclude={"onboarding"})
+    update_data = body.model_dump(exclude_none=True, exclude=_NON_COLUMN_FIELDS)
     # schools.stage mirrors the Gefen accounts (PUT /{school_id}/accounts) — a tab loaded before
     # the accounts editor existed may still send it; dropping it keeps the mirror consistent.
     update_data.pop("stage", None)

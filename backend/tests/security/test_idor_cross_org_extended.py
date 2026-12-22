@@ -2938,3 +2938,80 @@ def test_contact_change_preview_same_org_works(org_b_client, admin_db):
     # A preview never writes the card.
     after = admin_db.table("schools").select("principal_email").eq("id", ORG_B_SCHOOL_ID).execute().data[0]
     assert before == after
+
+
+# ---------------------------------------------------------------------------
+# Excel school import — directory-aware preview + activating the org's directory copy
+# ---------------------------------------------------------------------------
+
+def test_import_preview_never_reveals_another_orgs_school(org_b_client, admin_db):
+    sym = (admin_db.table("schools").select("symbol").eq("id", ORG_A_SCHOOL_ID).execute().data[0] or {}).get("symbol")
+    assert sym
+    own = admin_db.table("schools").select("id").eq("org_id", ORG_B_ID).eq("symbol", sym).execute().data
+    resp = org_b_client.post("/schools/import/preview", json={"symbols": [sym]})
+    assert resp.status_code == 200, resp.text
+    item = resp.json()["symbols"][sym.strip()]
+    assert item["school_id"] != ORG_A_SCHOOL_ID
+    if not own:
+        assert item["match"] in ("directory_only", "not_in_directory") and item["school_id"] is None
+
+
+def test_import_preview_same_org_works(org_b_client, admin_db):
+    row = admin_db.table("schools").select("symbol, status").eq("id", ORG_B_SCHOOL_ID).execute().data[0]
+    resp = org_b_client.post("/schools/import/preview", json={"symbols": [row["symbol"]]})
+    assert resp.status_code == 200, resp.text
+    item = resp.json()["symbols"][row["symbol"].strip()]
+    if row["status"] == "active":
+        assert item["match"] == "client" and item["school_id"] == ORG_B_SCHOOL_ID
+
+
+def _cleanup_school(admin_db, school_id):
+    for table in ("school_activity", "school_directory_links", "gefen_accounts", "school_year_admin_data", "notifications"):
+        try:
+            admin_db.table(table).delete().eq("school_id", school_id).execute()
+        except Exception:
+            pass
+    admin_db.table("schools").delete().eq("id", school_id).execute()
+
+
+def test_import_activates_the_orgs_directory_copy(org_b_client, admin_db):
+    sym = f"9{uuid.uuid4().int % 10**5:05d}"
+    copy = admin_db.table("schools").insert({
+        "org_id": ORG_B_ID, "name": "עותק מאגר לבדיקה", "symbol": sym, "status": "directory",
+        "city": "עיר המאגר", "meeting_coordinator": "principal",
+    }).execute().data[0]
+    try:
+        resp = org_b_client.post("/schools/", json={
+            "name": "", "symbol": sym, "city": "", "principal_name": "מנהל מהקובץ",
+            "meeting_coordinators": {"gefen": "principal"}, "use_directory_copy": True,
+        })
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["id"] == copy["id"]
+        saved = admin_db.table("schools").select("status, name, city, principal_name").eq("id", copy["id"]).execute().data[0]
+        # Same card, now a client; empty cells never erased the copy's values.
+        assert saved == {"status": "active", "name": "עותק מאגר לבדיקה", "city": "עיר המאגר", "principal_name": "מנהל מהקובץ"}
+        assert len(admin_db.table("schools").select("id").eq("org_id", ORG_B_ID).eq("symbol", sym).execute().data) == 1
+    finally:
+        _cleanup_school(admin_db, copy["id"])
+
+
+def test_import_fill_from_directory_keeps_the_files_values(org_b_client, admin_db):
+    taken = {r["symbol"] for r in admin_db.table("schools").select("symbol").eq("org_id", ORG_B_ID).execute().data if r.get("symbol")}
+    entries = admin_db.table("school_directory").select("symbol, name, city, phone, phone_valid").not_.is_("city", "null").limit(200).execute().data
+    entry = next(e for e in entries if e["symbol"] not in taken)
+    created_id = None
+    try:
+        resp = org_b_client.post("/schools/", json={
+            "name": "", "symbol": entry["symbol"], "city": "עיר מהקובץ",
+            "meeting_coordinators": {"gefen": "principal"}, "fill_from_directory": True,
+        })
+        assert resp.status_code == 200, resp.text
+        created_id = resp.json()["id"]
+        saved = admin_db.table("schools").select("name, city, school_phone").eq("id", created_id).execute().data[0]
+        assert saved["name"] == entry["name"]          # empty in the file → the directory's
+        assert saved["city"] == "עיר מהקובץ"            # the file wins
+        if entry.get("phone_valid") is False:
+            assert not saved["school_phone"]           # never the Ministry's placeholder phone
+    finally:
+        if created_id:
+            _cleanup_school(admin_db, created_id)

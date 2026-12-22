@@ -30,7 +30,9 @@ export function chipText(r) {
   return r.name || r.email;
 }
 
-export default function RecipientChipsInput({ id, label, value, onChange, contacts, users, disabled, autoFocus, trailing, placeholder, hint }) {
+// `invalid` + `errorText`: set by the window after a send attempt that this field blocked (no
+// recipient / a bad address) — a red frame and the reason under the field.
+export default function RecipientChipsInput({ id, label, value, onChange, contacts, users, disabled, autoFocus, trailing, placeholder, hint, invalid, errorText }) {
   const [text, setText] = useState("");
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -126,7 +128,7 @@ export default function RecipientChipsInput({ id, label, value, onChange, contac
   }
 
   return (
-    <div className="flex items-start gap-2 border-b border-slate-200 py-1.5" dir="rtl">
+    <div className={`flex items-start gap-2 py-1.5 ${invalid ? "border border-red-400 bg-red-50/40 rounded-lg px-1.5 my-0.5" : "border-b border-slate-200"}`} dir="rtl">
       <label htmlFor={id} title={hint} className="text-xs text-slate-500 w-10 pt-1.5 flex-shrink-0">{label}</label>
       <div className="flex-1 min-w-0 relative">
         <div className="flex flex-wrap items-center gap-1" onClick={() => inputRef.current?.focus()}>
@@ -155,6 +157,8 @@ export default function RecipientChipsInput({ id, label, value, onChange, contac
             aria-expanded={open && suggestions.length > 0}
             aria-controls={listId}
             aria-autocomplete="list"
+            aria-invalid={invalid || undefined}
+            aria-describedby={invalid && errorText ? `${id}-error` : undefined}
             autoComplete="off"
             autoFocus={autoFocus}
             disabled={disabled}
@@ -163,6 +167,9 @@ export default function RecipientChipsInput({ id, label, value, onChange, contac
             title={hint}
             onChange={e => { setText(e.target.value); setOpen(true); setActive(0); }}
             onKeyDown={onKeyDown}
+            // A name typed but never picked ("דנית" + "שליחה"): when the window brings the cursor
+            // back here, the matching suggestions open again so one click picks the recipient.
+            onFocus={() => { if (text.trim()) { setOpen(true); setActive(0); } }}
             onPaste={e => {
               const pasted = e.clipboardData.getData("text");
               const found = pasted.match(EMAIL_IN_TEXT_RE);
@@ -180,6 +187,9 @@ export default function RecipientChipsInput({ id, label, value, onChange, contac
             className="flex-1 min-w-[140px] text-sm bg-transparent outline-none py-1"
           />
         </div>
+        {invalid && errorText && (
+          <p id={`${id}-error`} role="alert" className="text-[11px] text-red-600 mt-0.5">{errorText}</p>
+        )}
         {open && suggestions.length > 0 && (
           <ul id={listId} role="listbox" aria-label="הצעות לנמענים"
             className="absolute z-20 top-full mt-1 right-0 left-0 bg-white border border-slate-200 rounded-xl shadow-xl py-1 max-h-64 overflow-y-auto">

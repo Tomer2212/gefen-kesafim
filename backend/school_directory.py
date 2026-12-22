@@ -271,6 +271,24 @@ def copy_fields(directory_row: dict) -> dict:
     return {school_col: directory_row.get(dir_col) for dir_col, school_col in COPY_FIELDS.items()}
 
 
+def fill_values(directory_row: dict) -> dict:
+    """The non-empty values a new school card takes from its directory entry. Never the
+    Ministry's placeholder phone (phone_valid=false) — it is no school's real number."""
+    values = {k: v for k, v in copy_fields(directory_row).items() if v not in (None, "", [])}
+    if directory_row.get("phone_valid") is False:
+        values.pop("school_phone", None)
+    return values
+
+
+def entries_by_symbol(db, symbols: list[str]) -> dict[str, dict]:
+    """Directory entries of these symbols, keyed by symbol."""
+    wanted = sorted({(s or "").strip() for s in symbols if (s or "").strip()})
+    if not wanted:
+        return {}
+    rows = db.table("school_directory").select(DIRECTORY_SELECT).in_("symbol", wanted).execute().data or []
+    return {r["symbol"]: r for r in rows}
+
+
 def fetch_all_directory(db) -> list[dict]:
     return db.table("school_directory").select(DIRECTORY_SELECT).execute().data or []
 
@@ -532,7 +550,7 @@ def adopt(db, org_id: str, directory_id: str, actor_id: str | None) -> dict:
         return {"school_id": school_id, "created": False}
 
     payload = {
-        **{k: v for k, v in copy_fields(entry).items() if v not in (None, "", [])},
+        **fill_values(entry),
         "org_id": org_id,
         "status": "directory",
         "meeting_coordinator": "principal",

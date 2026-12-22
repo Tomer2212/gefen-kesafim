@@ -14,9 +14,12 @@ BEINAYIM_ONLY = [
     43,44,45,46,47,49,50,51,52,53,56,57,60,63,64,65,67,68,69,
     70,71,72,73,74,75,77,78,80,81,83,84,85,88,89,90,126,128,
     129,130,131,132,133,134,135,147,149,151,153,155,161,166,168,
+    145,178,182,186,
 ]
 # 149 ("עמלות אשראי") — not in תשפ"ו's code file, but reported in תשפ"ו Gefen files (both
 # files of schools 312520/313783); יסודי/חטיבת ביניים only, like תשפ"ז (decided 3.12.26).
+# 145/178/182/186 — not in the code files, reported in Gefen files; יסודי/חטיבת ביניים only,
+# both years (BEINAYIM_ONLY_TASHPAZ extends this list) — decided 22.12.26.
 
 SHARED = [157, 159, 163]
 

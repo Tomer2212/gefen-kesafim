@@ -2911,7 +2911,7 @@ function ChecksTab({ accounts, schoolId, schoolName, schoolStage, logs, logsErro
           issues={yearMismatch.issues}
           files={yearMismatch.files}
           initialYear={yearMismatch.initialYear}
-          hasAccountTabs={hasAccountTabs}
+          isSheshsSnati={hasAccountTabs}
           // "Add file" is updating one specific, already-existing check — its year and
           // division are fixed by that check, not something to retarget here. Hide both
           // selectors (accounts=[] hides the division one; allowYearOverride=false hides
@@ -3002,7 +3002,7 @@ export default function SchoolPage() {
     const onKey = e => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       const t = e.target;
-      if (t?.closest?.("input, textarea, select, [contenteditable='true'], [role='dialog']")) return;
+      if (t?.closest?.("input, textarea, select, [contenteditable='true'], [role='dialog'], [role='alertdialog']")) return;
       changeFocusedSection(null);
     };
     window.addEventListener("keydown", onKey);

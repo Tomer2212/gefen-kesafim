@@ -115,6 +115,7 @@ function NoteEmailComposer({ win, slot }) {
   const [editorHeight, setEditorHeight] = useState(240);
   const [ask, setAsk] = useState(null); // "close" | "delete"
   const [dragOver, setDragOver] = useState(false);
+  const [missingField, setMissingField] = useState(null); // see `shownBlock`
   const createdHereRef = useRef(false); // the server draft exists only because a file was attached here
   const addedKeysRef = useRef([]); // files attached in this window since the draft was last saved
   const sendingRef = useRef(false); // a second click / Ctrl+Enter before the first send re-renders
@@ -247,16 +248,23 @@ function NoteEmailComposer({ win, slot }) {
   const totalBytes = attachments.reduce((s, a) => s + (a.size || 0), 0);
   const invalid = [...to, ...cc].filter(r => !isValidEmail(r.email));
   const senderEmail = options?.sender?.email;
-  const blockReason = !options ? "" :
-    !options.available ? "הארגון אינו מחובר ל-Microsoft, ולכן לא ניתן לשלוח מייל מהמערכת."
-    : !senderEmail ? "לא נמצאה כתובת מייל למשתמש שלך — יש לעדכן אותה בפרופיל."
-    : !to.length ? "יש לבחור לפחות נמען אחד בשדה \"אל\""
-    : invalid.length ? "יש לתקן או להסיר כתובות לא תקינות (מסומנות באדום)"
-    : !subject.trim() ? "יש למלא נושא"
-    : to.length + cc.length > (limits.max_recipients || 30) ? `ניתן לשלוח לעד ${limits.max_recipients || 30} נמענים`
-    : totalBytes > limits.max_attachments_bytes ? "הקבצים גדולים מדי לשליחה במייל (עד 2.8MB בסך הכול)"
-    : uploading ? "ממתין לסיום העלאת הקבצים…"
-    : "";
+  // What still stops sending, and the field it belongs to. The send button stays clickable: a
+  // click shows the reason under that field (red frame + focus) instead of a silent grey button.
+  const block = !options ? null :
+    !options.available ? { field: "general", text: "הארגון אינו מחובר ל-Microsoft, ולכן לא ניתן לשלוח מייל מהמערכת." }
+    : !senderEmail ? { field: "general", text: "לא נמצאה כתובת מייל למשתמש שלך — יש לעדכן אותה בפרופיל." }
+    : !to.length ? { field: "to", text: "בחרו לפחות נמען אחד — לחיצה על איש קשר למטה, או הקלדת שם ובחירה מהרשימה שנפתחת / הקלדת כתובת מייל" }
+    : invalid.length ? {
+      field: to.some(r => !isValidEmail(r.email)) ? "to" : "cc",
+      text: "יש לתקן או להסיר כתובות לא תקינות (מסומנות באדום)",
+    }
+    : !subject.trim() ? { field: "subject", text: "יש למלא נושא" }
+    : to.length + cc.length > (limits.max_recipients || 30) ? { field: "to", text: `ניתן לשלוח לעד ${limits.max_recipients || 30} נמענים` }
+    : totalBytes > limits.max_attachments_bytes ? { field: "general", text: "הקבצים גדולים מדי לשליחה במייל (עד 2.8MB בסך הכול) — יש להסיר קובץ" }
+    : null;
+  const blockReason = uploading ? "ממתין לסיום העלאת הקבצים…" : (block?.text || "");
+  // The field marked after a blocked send — cleared by itself once that field is fixed.
+  const shownBlock = block && missingField === block.field ? block : null;
   const busy = sending || savingDraft || !!sent;
 
   function payload() {
@@ -288,7 +296,14 @@ function NoteEmailComposer({ win, slot }) {
   }
 
   async function send() {
-    if (busy || blockReason || sendingRef.current) return;
+    if (busy || uploading || sendingRef.current) return;
+    if (block) {
+      setMissingField(block.field);
+      const target = { to: `note-email-to-${id}`, cc: `note-email-cc-${id}`, subject: `note-email-subject-${id}` }[block.field];
+      if (target) setTimeout(() => document.getElementById(target)?.focus(), 0);
+      return;
+    }
+    setMissingField(null);
     sendingRef.current = true;
     setSending(true);
     setError("");
@@ -584,9 +599,11 @@ function NoteEmailComposer({ win, slot }) {
           </div>
 
           <RecipientChipsInput id={`note-email-to-${id}`} label="אל" value={to} contacts={contacts} users={users} disabled={busy}
+            invalid={shownBlock?.field === "to"} errorText={shownBlock?.text}
             placeholder="הנמענים הראשיים — שם, תפקיד או כתובת מייל"
             onChange={v => { setTo(v); changed({ to: v }); }} />
           <RecipientChipsInput id={`note-email-cc-${id}`} label="עותק" value={cc} contacts={contacts} users={users} disabled={busy}
+            invalid={shownBlock?.field === "cc"} errorText={shownBlock?.text}
             placeholder=""
             hint="מקבלים את המייל לידיעה בלבד (CC); כל הנמענים רואים אותם"
             onChange={v => { setCc(v); changed({ cc: v }); }} />
@@ -616,13 +633,18 @@ function NoteEmailComposer({ win, slot }) {
             </div>
           )}
 
-          <div className="flex items-center gap-2 border-b border-slate-200 py-1.5">
+          <div className={`flex items-center gap-2 py-1.5 ${shownBlock?.field === "subject" ? "border border-red-400 bg-red-50/40 rounded-lg px-1.5 my-0.5" : "border-b border-slate-200"}`}>
             <label htmlFor={`note-email-subject-${id}`} className="text-xs text-slate-500 w-10 flex-shrink-0">נושא</label>
             <input id={`note-email-subject-${id}`} type="text" value={subject} disabled={busy} maxLength={250}
               placeholder={isSchool ? "נושא המייל" : undefined}
+              aria-invalid={shownBlock?.field === "subject" || undefined}
+              aria-describedby={shownBlock?.field === "subject" ? `note-email-subject-error-${id}` : undefined}
               onChange={e => { setSubject(e.target.value); changed({ subject: e.target.value }); }}
               className="flex-1 min-w-0 text-sm outline-none py-1 bg-transparent" />
           </div>
+          {shownBlock?.field === "subject" && (
+            <p id={`note-email-subject-error-${id}`} role="alert" className="text-[11px] text-red-600 mt-0.5">{shownBlock.text}</p>
+          )}
 
           <div ref={editorAreaRef} className="pt-2 flex-1" style={{ minHeight: MIN_EDITOR_HEIGHT + 8 }}>
             <EditorBoundary message="טעינת עורך המייל נכשלה — רענון הדף יטען אותו מחדש (מה שהקלדת שמור בדפדפן)">
@@ -661,13 +683,16 @@ function NoteEmailComposer({ win, slot }) {
             </div>
           )}
 
+          {shownBlock?.field === "general" && (
+            <div role="alert" className="mt-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{shownBlock.text}</div>
+          )}
           {error && <div role="alert" className="mt-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</div>}
         </div>
       )}
 
       {options && (
         <div className="flex items-center gap-2 px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex-shrink-0 flex-wrap">
-          <button type="button" onClick={send} disabled={busy || !!blockReason} title={blockReason || "שליחה (Ctrl+Enter)"}
+          <button type="button" onClick={send} disabled={busy || uploading > 0} title={blockReason || "שליחה (Ctrl+Enter)"}
             className="btn-blue text-sm px-5 py-1.5 disabled:opacity-50">
             {sending ? "שולח…" : "שליחה"}
           </button>

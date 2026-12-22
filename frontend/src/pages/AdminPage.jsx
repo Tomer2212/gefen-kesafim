@@ -5,9 +5,11 @@ import { Link, useBlocker, useLocation, useNavigate } from "react-router-dom";
 import axios from "axios";
 import * as XLSX from "xlsx";
 import { principalNames, gefenFilesResponsibleLines, meetingCoordinatorLines } from "../components/schoolContactLines";
+import DirectorySymbolHint from "../components/DirectorySymbolHint";
 import { Building2, Phone, Handshake, UsersRound } from "lucide-react";
 import Sidebar from "../components/Sidebar";
 import AddSchoolChooserModal from "../components/AddSchoolChooserModal";
+import AddSchoolMethodChooser from "../components/AddSchoolMethodChooser";
 
 // ── Shared visual language with SchoolPage.jsx's "פרטי בית הספר" tab ──
 const SECTION_TITLE_CLS = "text-[23px] font-bold text-black flex items-center gap-2";
@@ -74,6 +76,8 @@ import { PLAN_TYPES, SEPARATE_KEY, normalizePlan, planSummary, planTypeSummary, 
 import DateField from "../components/DateField";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
 import SchoolProfileFieldTiles from "../components/SchoolProfileFieldTiles";
+import { CLIENT_STATUS_OPTIONS, CONTACT_FIELD_COLUMNS, FINANCE_SOFTWARE_OPTIONS, FUNDING_METHOD_OPTIONS, SERVICE_TYPE_OPTIONS,
+  accountsLabel, contactText, financeSoftwareDisplay, optionLabel } from "../components/admin/schoolFieldColumns";
 import { FOUNDED_YEAR_ERROR, PROFILE_FIELD_KEYS, PROFILE_OTHER, PROFILE_SELECT_FIELDS, PROFILE_SELECT_KEYS, foundedYearForApi, isValidFoundedYear, matchProfileSelect, profileFieldLabel, profileOptions } from "../constants/schoolProfileFields";
 import { GRADE_LEVEL_OPTIONS, GRADE_ORDER } from "../constants/gradeLevels";
 
@@ -356,36 +360,12 @@ const ADMIN_MEETINGS_DONE_COLUMNS = [
   ...MEETING_TYPE_BREAKDOWN_COLUMNS.map(c => ({ key: c.key, label: c.label })),
 ];
 
-const SERVICE_TYPE_OPTIONS = [
-  { value: "gefen", label: "גפן" },
-  { value: "current", label: "שוטף" },
-  { value: "gefen_current", label: "גפן+שוטף" },
-  { value: "district", label: "מחוז" },
-  { value: "takuma", label: "תקומה" },
-];
-
 // The 3 per-service-type "יועץ מלווה [גפן/שוטף/מחוז]" lists (school_advisors_gefen/current/
 // district) — same set used on SchoolPage's ליווי sub-sections.
 const SERVICE_TYPE_TABS = [
   { key: "gefen", label: "גפן" },
   { key: "current", label: "שוטף" },
   { key: "district", label: "מחוז" },
-];
-
-// "אמצעי הזמנה" — multi-select from a closed list (same field shown in ליווי on SchoolPage,
-// backed by school_year_admin_data.order_method as a text[] column).
-const FUNDING_METHOD_OPTIONS = [
-  { value: "private", label: "פרטי" },
-  { value: "authority", label: "רשות" },
-  { value: "district", label: "מחוז" },
-  { value: "other", label: "אחר" },
-];
-
-const CLIENT_STATUS_OPTIONS = [
-  { value: "active", label: "פעיל" },
-  { value: "inactive", label: "לא פעיל" },
-  { value: "in_progress", label: "בתהליך" },
-  { value: "former", label: "לקוח עבר" },
 ];
 
 const SECTOR_OPTIONS = [
@@ -448,39 +428,13 @@ const ADMIN_CONTROL_LETTER_COLUMNS = [
 
 // "אנשי קשר" columns — same keys/labels as DashboardPage's CONTACT_COLUMNS, read-only here
 // (contacts are edited in the school card). Read off the school row via schoolContactLines.
-const ADMIN_CONTACT_COLUMNS = [
-  { key: "principal_name",        label: "מנהל/ת" },
-  { key: "secretary_name",        label: "מנהלנ/ית" },
-  { key: "finance_contact_name",  label: "אחראי/ת כספים" },
-  { key: "principal_email",       label: "מייל מנהל/ת" },
-  { key: "secretary_email",       label: "מייל מנהלנ/ית" },
-  { key: "finance_contact_email", label: "מייל אחראי/ת כספים" },
-  { key: "principal_phone",       label: "טלפון מנהל/ת" },
-  { key: "secretary_phone",       label: "טלפון מנהלנ/ית" },
-  { key: "finance_contact_phone", label: "טלפון אחראי/ת כספים" },
-  { key: "meeting_coordinator_slots",     label: "מתאם פגישות" },
-  { key: "gefen_files_responsible_slots", label: 'אחראי/ת קבצי גפן' },
-];
+const ADMIN_CONTACT_COLUMNS = CONTACT_FIELD_COLUMNS;
 const ADMIN_CONTACT_KEYS = ADMIN_CONTACT_COLUMNS.map(c => c.key);
 const ADMIN_CONTACT_KEY_SET = new Set(ADMIN_CONTACT_KEYS);
 
 // Columns added after users already had saved admin prefs — hidden by default, like the
 // meeting breakdown columns (the back-fill effect also adds them hidden for saved prefs).
 const ADMIN_HIDDEN_BY_DEFAULT_KEYS = ["education_authority", "sector", ...PROFILE_SELECT_KEYS, "founded_year", "client_status", "ministry_stage", "meeting_plan", ...ADMIN_CONTACT_KEYS];
-
-// "חשבונות במערכת גפן" of the table's selected year (resolved_gefen_accounts, from the year
-// data); falls back to the school list's current-year value until that loads.
-function adminAccountsLabel(school, yad) {
-  return schoolAccountsLabel(Array.isArray(yad?.resolved_gefen_accounts) ? { year_gefen_accounts: yad.resolved_gefen_accounts } : school);
-}
-
-// Display text of a contact column — shared by sorting/text filtering.
-function adminContactText(school, key) {
-  if (key === "principal_name") return principalNames(school).join(", ");
-  if (key === "meeting_coordinator_slots") return meetingCoordinatorLines(school).map(l => l.text).join("; ");
-  if (key === "gefen_files_responsible_slots") return gefenFilesResponsibleLines(school).map(l => l.text).join("; ");
-  return school[key] || "";
-}
 
 function formatDDMMYY(iso) {
   if (!iso) return "";
@@ -594,10 +548,6 @@ const ADMIN_FILTER_META = [
 ];
 const ADMIN_FILTER_META_BY_KEY = Object.fromEntries(ADMIN_FILTER_META.map(m => [m.key, m]));
 
-function optionLabel(options, value) {
-  if (value === null || value === undefined || value === "") return null;
-  return options.find(o => o.value === value)?.label || value;
-}
 function yesNo(v, yes, no) { return v === true ? yes : v === false ? no : null; }
 
 // filterValues of one school — also what sorting compares. null = empty cell.
@@ -608,7 +558,7 @@ function adminFilterValues(school, yad, quarterly) {
     city: school.city || null,
     authority: school.authority || null,
     ministry_stage: ministryStageLabel(school) || null,
-    stage: adminAccountsLabel(school, yad) || null,
+    stage: accountsLabel(school, yad) || null,
     district: school.district || null,
     education_authority: school.education_authority || null,
     sector: school.sector || null,
@@ -640,7 +590,7 @@ function adminFilterValues(school, yad, quarterly) {
   for (const c of MEETING_TYPE_BREAKDOWN_COLUMNS) {
     out[c.key] = school.meetings_stats?.by_type?.[c.breakdownType]?.[c.breakdownMetric] ?? null;
   }
-  for (const k of ADMIN_CONTACT_KEYS) out[k] = adminContactText(school, k) || null;
+  for (const k of ADMIN_CONTACT_KEYS) out[k] = contactText(school, k) || null;
   for (const q of ["1", "2", "3", "4"]) {
     const summary = quarterly?.[q];
     out[`quarterly_notes_${q}`] = summary?.count ? (summary.latest_segment?.content || `(${summary.count} הערות)`) : null;
@@ -770,21 +720,6 @@ function normalizeImportedPhone(digits) {
   return s;
 }
 
-const FINANCE_SOFTWARE_OPTIONS = [
-  { value: "", label: "בחר" },
-  { value: "kesafim2000", label: "כספים 2000" },
-  { value: "payscool", label: "פייסקול" },
-  { value: "schoolcash", label: "סקולקאש" },
-  { value: "other", label: "אחר" },
-];
-
-// "אחר" carries an optional free-text name (schools.finance_software_other_text) → "אחר (פירוט)".
-function financeSoftwareDisplay(school) {
-  const label = FINANCE_SOFTWARE_OPTIONS.find(o => o.value && o.value === school.finance_software)?.label || school.finance_software || "";
-  const other = school.finance_software === "other" ? (school.finance_software_other_text || "").trim() : "";
-  return other ? `${label} (${other})` : label;
-}
-
 const PRINCIPAL_TICHON_ROW  = { label: "מנהל/ת חט\"ע", nameField: "principal_name",         phoneField: "principal_phone",         emailField: "principal_email",         dayOffField: "principal_day_off",         coordValue: "principal", slotRoleKey: "principal" };
 const PRINCIPAL_SINGLE_ROW  = { label: "מנהל/ת",       nameField: "principal_name",         phoneField: "principal_phone",         emailField: "principal_email",         dayOffField: "principal_day_off",         coordValue: "principal", slotRoleKey: "principal" };
 const PRINCIPAL_CHATIVA_ROW = { label: "מנהל/ת חט\"ב", nameField: "principal_chativa_name", phoneField: "principal_chativa_phone", emailField: "principal_chativa_email", dayOffField: "principal_chativa_day_off", coordValue: "principal_chativa", slotRoleKey: "principal_chativa" };
@@ -907,8 +842,8 @@ function validateSymbol(val) {
 
 const EMPTY_FORM = { name: "", symbol: "", city: "", authority: "", stage: "", ministry_stage: "", ministry_stage_other_text: "", finance_software: "", finance_software_other_text: "", principal_name: "", principal_phone: "", principal_email: "", secretary_name: "", secretary_phone: "", secretary_email: "", finance_contact_name: "", finance_contact_phone: "", finance_contact_email: "", school_phone: "", address: "", district: "", restrict_access_to: null, extra_contacts: [], principal_day_off: [], secretary_day_off: [], finance_contact_day_off: [], meeting_coordinator: null, meeting_coordinators: {}, gefen_files_responsible: {}, principal_chativa_name: "", principal_chativa_phone: "", principal_chativa_email: "", principal_chativa_day_off: [], principal_same_person: true, secretary_chativa_name: "", secretary_chativa_phone: "", secretary_chativa_email: "", secretary_chativa_day_off: [], secretary_same_person: true, finance_contact_chativa_name: "", finance_contact_chativa_phone: "", finance_contact_chativa_email: "", finance_contact_chativa_day_off: [], finance_same_person: true, education_authority: "", sector: "", supervision: "", grade_levels: [], study_days: [], student_count: "", advisor_pending_types: [], ...Object.fromEntries(PROFILE_FIELD_KEYS.map(k => [k, ""])) };
 
-const IMPORT_FIELD_CONFIG = [
-  { key: "name",                  label: "שם בית ספר",          required: true },
+const IMPORT_FIELDS_BASE = [
+  { key: "name",                  label: "שם בית ספר",          required: true, requiredUnlessFill: true },
   { key: "symbol",                label: "סמל מוסד",             required: true },
   { key: "city",                  label: "עיר",                  required: false },
   { key: "authority",             label: "בעלות",                required: false },
@@ -945,9 +880,9 @@ const IMPORT_FIELD_CONFIG = [
   { key: "coordinator_district",         label: "מתאם פגישות — מחוז",               required: false, ranked: 3, hint: "כנ\"ל — סוג שירות מחוז (אף פעם לא מתפצל לפי חטיבה)" },
   { key: "service_type",          label: "סוג שירות",             required: true, hint: "גפן / שוטף / גפן+שוטף / מחוז / תקומה" },
   { key: "client_status",         label: "סטטוס לקוח",            required: true, hint: "פעיל / לא פעיל / בתהליך / לקוח עבר" },
-  { key: "advisor_gefen",         label: "יועץ מלווה — גפן",      required: true, hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
-  { key: "advisor_current",       label: "יועץ מלווה — שוטף",     required: true, hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
-  { key: "advisor_district",      label: "יועץ מלווה — מחוז",     required: true, hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
+  { key: "advisor_gefen",         label: "יועץ מלווה — גפן",      required: false, requiredOneOf: "advisors", requiredOneOfLabel: "יועץ מלווה", hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
+  { key: "advisor_current",       label: "יועץ מלווה — שוטף",     required: false, requiredOneOf: "advisors", requiredOneOfLabel: "יועץ מלווה", hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
+  { key: "advisor_district",      label: "יועץ מלווה — מחוז",     required: false, requiredOneOf: "advisors", requiredOneOfLabel: "יועץ מלווה", hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
   { key: "education_authority",    label: "רשות חינוך",           required: false },
   { key: "sector",                label: "מגזר",                 required: false, hint: "יהודי / ערבי / צ'רקסי / בדואי / דרוזי" },
   { key: "supervision",           label: "פיקוח",                required: false, hint: "ממלכתי / ממלכתי דתי / חרדי" },
@@ -966,6 +901,100 @@ const IMPORT_FIELD_CONFIG = [
   { key: "meeting_duration_district",   label: "זמן לפגישה [מחוז]",     required: false, hint: 'שעות:דקות ("1:30"), דקות ("90") או "שעה וחצי"' },
   { key: "general_notes",         label: "הערות כלליות",         required: false, hint: "טקסט חופשי — יתווסף לאזור ההערות בכרטיס בית הספר בשם \"מיובא מאקסל\"" },
 ];
+
+// The wide mapping window ("מיפוי עמודות לייבוא"): its sections, the small tables inside them, and
+// the fields' place in them. `fixed` = "ערך קבוע לכל בתי הספר" (+): one value for every row, or only
+// for the rows whose cell is empty when a column is mapped too. `fromDirectory` = "השלם מהמאגר"
+// can fill it (school_directory.COPY_FIELDS).
+const IMPORT_LAYOUT = [
+  { id: "school", title: "פרטי בית הספר", column: "main", columns: 2 },
+  { id: "service", title: "פרטי ליווי", column: "side", tables: [{
+    id: "liaison", requiredOneOf: "advisors",
+    note: "יועץ מלווה: חובה לבחור עמודה (או ערך קבוע) לפחות לסוג אחד — רק לסוגים שיש בקובץ.",
+    rows: [{ id: "gefen", label: "גפן" }, { id: "current", label: "שוטף" }, { id: "district", label: "מחוז" }],
+    cols: [{ id: "advisor", label: "יועץ מלווה" }, { id: "allocation", label: "הקצאת פגישות" }, { id: "duration", label: "זמן לפגישה" }],
+  }] },
+  { id: "contacts", title: "אנשי קשר", column: "main", tables: [
+    { id: "contacts", rows: [{ id: "principal", label: "מנהל/ת" }, { id: "secretary", label: "מנהלנ/ית" }, { id: "finance", label: "אחראי/ת כספים" }],
+      cols: [{ id: "name", label: "שם" }, { id: "phone", label: "טלפון" }, { id: "email", label: "מייל" }] },
+    { id: "contacts_chativa", collapsible: 'אנשי קשר נפרדים לחט"ב (בית ספר שש-שנתי)',
+      note: 'ממלאים רק לבית ספר שש-שנתי (תיכון + חטיבת ביניים) שבו לחטיבת הביניים יש מנהל/ת, מנהלנ/ית או אחראי/ת כספים משלה. אם אותו אדם אחראי על שתי החטיבות — משאירים ריק.',
+      rows: [{ id: "principal", label: 'מנהל/ת חט"ב' }, { id: "secretary", label: 'מנהלנ/ית חט"ב' }, { id: "finance", label: 'אחראי/ת כספים חט"ב' }],
+      cols: [{ id: "name", label: "שם" }, { id: "phone", label: "טלפון" }, { id: "email", label: "מייל" }] },
+  ] },
+  { id: "notes", title: "הערות", column: "side" },
+  { id: "coordinators", title: "מתאמי פגישות", column: "side",
+    help: {
+      title: "מתאמי פגישות — איך זה עובד?",
+      lines: [
+        "בכל שורה בוחרים מי מבית הספר יקבל את הבקשות לקביעת פגישה — לכל סוג פגישה בנפרד (גפן / שוטף / מחוז). הבחירה היא לפי תפקיד: מנהל/ת, מנהלנ/ית או אחראי/ת כספים.",
+        "כדי שהמערכת תזהה בוודאות מי זה, אפשר לבחור עד 3 עמודות. היא מזהה לפי שם התפקיד, מייל, שם מלא או טלפון (כפי שהם מופיעים באזור \"אנשי קשר\" של אותה שורה). קודם נבדקת עדיפות 1; אם התא שם ריק — עדיפות 2, ואחריה 3.",
+        "לדוגמה: רוצים שהמנהלנית תתאם את פגישות הגפן? בשורה \"גפן\" בוחרים בעדיפות 1 את העמודה עם המייל של המנהלנית, בעדיפות 2 את העמודה עם הטלפון שלה, ובעדיפות 3 את העמודה עם השם שלה.",
+        "אותו תפקיד בכל בתי הספר? לוחצים על + בסוף השורה ובוחרים אותו פעם אחת לכולם.",
+        "אין צורך למלא סוג פגישה שאין בקובץ.",
+      ],
+    },
+    tables: [
+    { id: "coordinators", ranked: 3, rowHeader: "סוג פגישה" },
+    { id: "coordinators_six", ranked: 3, rowHeader: "סוג פגישה", collapsible: "מתאמים נפרדים לכל חטיבה (בית ספר שש-שנתי)",
+      note: 'רק לבית ספר שש-שנתי (תיכון + חטיבת ביניים) שבו לכל חטיבה מתאם/ת פגישות אחר/ת. אם משאירים ריק — גם בשש-שנתי נלקח מה שנבחר ב"גפן" / "שוטף" למעלה.' },
+  ] },
+];
+const COORDINATOR_FIXED_ROLES = [
+  { value: "principal", label: "מנהל/ת" },
+  { value: "secretary", label: "מנהלנ/ית" },
+  { value: "finance_contact", label: "אחראי/ת כספים" },
+];
+const COORDINATOR_FIXED_ROLES_SPLIT = [
+  ...COORDINATOR_FIXED_ROLES,
+  { value: "principal_chativa", label: 'מנהל/ת חט"ב' },
+  { value: "secretary_chativa", label: 'מנהלנ/ית חט"ב' },
+  { value: "finance_contact_chativa", label: 'אחראי/ת כספים חט"ב' },
+];
+const withoutOther = (opts) => opts.filter(o => o.value && o.value !== "other" && o.value !== PROFILE_OTHER && o.value !== MINISTRY_STAGE_OTHER).map(({ value, label }) => ({ value, label }));
+const CONTACT_PREFIX = { principal: "principal", secretary: "secretary", finance: "finance_contact" };
+const IMPORT_FIELD_EXTRAS = {
+  ...Object.fromEntries(["name", "symbol", "city", "authority", "ministry_stage", "stage", "finance_software", "address", "district", "school_phone",
+    "education_authority", "sector", "supervision", "grade_levels", "study_days", "student_count", ...PROFILE_SELECT_KEYS, "founded_year"]
+    .map(k => [k, { section: "school" }])),
+  ministry_stage: { section: "school", fixed: { kind: "select", options: withoutOther(MINISTRY_STAGE_OPTIONS) } },
+  stage: { section: "school", fixed: { kind: "select", options: withoutOther(SCHOOL_STAGE_OPTIONS) } },
+  finance_software: { section: "school", fixed: { kind: "select", options: withoutOther(FINANCE_SOFTWARE_OPTIONS) } },
+  district: { section: "school", fixed: { kind: "select", options: DISTRICT_OPTIONS.map(d => ({ value: d, label: d })) } },
+  sector: { section: "school", fixed: { kind: "select", options: withoutOther(SECTOR_OPTIONS) } },
+  supervision: { section: "school", fixed: { kind: "select", options: withoutOther(SUPERVISION_OPTIONS) } },
+  ...Object.fromEntries(PROFILE_SELECT_KEYS.map(k => [k, { section: "school", fixed: { kind: "select", options: withoutOther(profileOptions(k)) } }])),
+  service_type: { section: "service", fixed: { kind: "select", options: SERVICE_TYPE_OPTIONS } },
+  client_status: { section: "service", fixed: { kind: "select", options: CLIENT_STATUS_OPTIONS } },
+  ...Object.fromEntries(["gefen", "current", "district"].flatMap(t => [
+    [`advisor_${t}`, { section: "service", table: "liaison", row: t, col: "advisor", fixed: { kind: "users" } }],
+    [`meeting_allocation_${t}`, { section: "service", table: "liaison", row: t, col: "allocation", fixed: { kind: "number" } }],
+    [`meeting_duration_${t}`, { section: "service", table: "liaison", row: t, col: "duration", fixed: { kind: "duration" } }],
+  ])),
+  ...Object.fromEntries(Object.entries(CONTACT_PREFIX).flatMap(([row, prefix]) => ["name", "phone", "email"].flatMap(col => [
+    [`${prefix}_${col}`, { section: "contacts", table: "contacts", row, col }],
+    [`${prefix}_chativa_${col}`, { section: "contacts", table: "contacts_chativa", row, col }],
+  ]))),
+  coordinator_gefen:            { rowLabel: "גפן" },
+  coordinator_gefen_tichon:     { rowLabel: "גפן — תיכון", split: true },
+  coordinator_gefen_beinayim:   { rowLabel: 'גפן — חט"ב', split: true },
+  coordinator_current:          { rowLabel: "שוטף" },
+  coordinator_current_tichon:   { rowLabel: "שוטף — תיכון", split: true },
+  coordinator_current_beinayim: { rowLabel: 'שוטף — חט"ב', split: true },
+  coordinator_district:         { rowLabel: "מחוז" },
+  general_notes: { section: "notes" },
+};
+const IMPORT_FROM_DIRECTORY = new Set(["name", "city", "address", "school_phone", "principal_name", "district", "authority", "ministry_stage",
+  "education_authority", "supervision", "sector", "grade_levels", "study_days", ...PROFILE_SELECT_KEYS, "founded_year"]);
+const IMPORT_FIELD_CONFIG = IMPORT_FIELDS_BASE.map(f => {
+  const extra = IMPORT_FIELD_EXTRAS[f.key] || {};
+  const field = { ...f, ...extra, fromDirectory: IMPORT_FROM_DIRECTORY.has(f.key) };
+  if (f.key.startsWith("coordinator_")) {
+    Object.assign(field, { section: "coordinators", table: extra.split ? "coordinators_six" : "coordinators",
+      fixed: { kind: "role", options: extra.split ? COORDINATOR_FIXED_ROLES_SPLIT : COORDINATOR_FIXED_ROLES } });
+  }
+  return field;
+});
 
 const USER_IMPORT_FIELD_CONFIG = [
   { key: "email",       label: "אימייל",         required: true },
@@ -1254,6 +1283,11 @@ function normalizeRole(raw) {
 // identified by an EXACT match on full name, email, or phone — separated by
 // a comma/semicolon, or (best effort) glued together with no separator.
 // ---------------------------------------------------------------------------
+// An import cell that carries nothing (an update never sends it — it would erase the card's value).
+const isEmptyImportValue = (v) =>
+  v === null || v === undefined || v === "" || (Array.isArray(v) && v.length === 0)
+  || (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0);
+
 const normNameKey = (s) => String(s || "").replace(/ /g, " ").replace(/\s+/g, " ").trim().toLowerCase();
 const normEmailKey = (s) => String(s || "").replace(/\s+/g, "").trim().toLowerCase();
 function normPhoneKey(s) {
@@ -1942,7 +1976,7 @@ const SchoolRow = memo(function SchoolRow({
             </div>
           ) : "—");
         }
-        if (ADMIN_CONTACT_KEY_SET.has(key)) return bc(adminContactText(school, key) || "—");
+        if (ADMIN_CONTACT_KEY_SET.has(key)) return bc(contactText(school, key) || "—");
         if (key === "finance_software") return bc(
           <>
             <label htmlFor={`fin-${rowKey}`} className="sr-only">תוכנת כספים</label>
@@ -1964,7 +1998,7 @@ const SchoolRow = memo(function SchoolRow({
             )}
           </>
         );
-        if (key === "stage") return bc(adminAccountsLabel(school, yad) || "—");
+        if (key === "stage") return bc(accountsLabel(school, yad) || "—");
         if (PROFILE_SELECT_KEYS.includes(key)) {
           const label = colLabel;
           const otherKey = `${key}_other_text`;
@@ -2284,6 +2318,15 @@ export default function AdminPage() {
   // Schools state
   const [schools, setSchools] = useState([]);
   const [addChooserOpen, setAddChooserOpen] = useState(false);
+  // "+ הוסף בית ספר": directory / manual / Excel. Reopened when the add page's "חזרה" brings the user back.
+  const [addMethodOpen, setAddMethodOpen] = useState(() => !!location.state?.openAddSchoolMethod);
+  // The last import's file + mapping, so the problems window's "חזרה" reopens the mapping as it was.
+  const [lastImportMapping, setLastImportMapping] = useState(null);
+  useEffect(() => {
+    // Consumed once — a refresh must not reopen the window.
+    if (location.state?.openAddSchoolMethod) navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [loadingSchools, setLoadingSchools] = useState(true);
   const [schoolForm, setSchoolForm] = useState(EMPTY_FORM);
   // "חשבונות במערכת גפן" in the add/edit school modal — saved with PUT /schools/{id}/accounts,
@@ -2740,7 +2783,7 @@ export default function AdminPage() {
   }, [adminColOrder, adminColVisible]);
 
   // Same panel as DashboardPage's "עמודות להצגה": portaled (fixed) so the table never clips it,
-  // right edge aligned with the toolbar's right edge.
+  // right edge aligned with the right edge of the tab's button row (the button sits in it).
   // Follows the button when the page scrolls or the window resizes (a fixed panel would
   // otherwise stay behind, detached from it).
   useEffect(() => {
@@ -4157,6 +4200,42 @@ export default function AdminPage() {
     if (imported > 0) await loadUsers();
   }
 
+  // "הורדת תבנית": an empty workbook with only what the school has to supply — symbol first,
+  // then the mapping window's fields in its reading order (פרטי בית הספר, אנשי קשר, פרטי ליווי,
+  // הערות, מתאמי פגישות), WITHOUT the fields "השלם מהמאגר" fills from the directory. One column
+  // per meeting coordinator (the backup priorities are optional). The user still maps the columns.
+  function downloadSchoolImportTemplate() {
+    const contactKeys = (suffix) => ["principal", "secretary", "finance_contact"]
+      .flatMap(p => ["name", "phone", "email"].map(c => `${p}${suffix}_${c}`));
+    const order = [
+      "symbol",
+      ...IMPORT_FIELD_CONFIG.filter(f => f.section === "school" && f.key !== "symbol").map(f => f.key),
+      ...contactKeys(""), ...contactKeys("_chativa"),
+      "service_type", "client_status",
+      ...["gefen", "current", "district"].flatMap(t => [`advisor_${t}`, `meeting_allocation_${t}`, `meeting_duration_${t}`]),
+      "general_notes",
+      "coordinator_gefen", "coordinator_current", "coordinator_district",
+      "coordinator_gefen_beinayim", "coordinator_gefen_tichon", "coordinator_current_beinayim", "coordinator_current_tichon",
+    ];
+    const SIX_YEAR_HEADERS = {
+      coordinator_gefen_beinayim: "שש שנתי מתאם פגישות גפן-חטיבת ביניים",
+      coordinator_gefen_tichon: "שש שנתי מתאם פגישות גפן-תיכון",
+      coordinator_current_beinayim: "שש שנתי מתאם פגישות שוטף-חטיבת ביניים",
+      coordinator_current_tichon: "שש שנתי מתאם פגישות שוטף-תיכון",
+    };
+    const byKey = Object.fromEntries(IMPORT_FIELD_CONFIG.map(f => [f.key, f]));
+    const headers = order
+      // The principal's name stays (decided 2026-12-22) — next to the principal's phone and email.
+      .filter(k => byKey[k] && (!byKey[k].fromDirectory || k === "principal_name"))
+      .map(k => SIX_YEAR_HEADERS[k] || byKey[k].label);
+    const ws = XLSX.utils.aoa_to_sheet([headers]);
+    ws["!cols"] = headers.map(h => ({ wch: Math.max(12, h.length + 2) }));
+    const wb = XLSX.utils.book_new();
+    wb.Workbook = { Views: [{ RTL: true }] };
+    XLSX.utils.book_append_sheet(wb, ws, "בתי ספר");
+    XLSX.writeFile(wb, "תבנית ייבוא בתי ספר.xlsx");
+  }
+
   function handleImport(e) {
     const file = e.target.files[0];
     if (!file) return;
@@ -4177,6 +4256,10 @@ export default function AdminPage() {
         const previewRow = nonEmpty[1].map(v => String(v).trim());
         const dataRows = nonEmpty.slice(1);
         setImportMappingData({ headers, previewRow, dataRows });
+        // A fixed "יועץ מלווה" in the mapping window is picked from the org's users.
+        if (!users || users.length === 0) {
+          axios.get("/schools/users/all").then(res => { if (Array.isArray(res.data)) setUsers(res.data); }).catch(() => {});
+        }
       } catch {
         setImportResult({ imported: 0, errors: ["שגיאה בקריאת הקובץ — ודא שמדובר בקובץ Excel תקין"] });
       }
@@ -4213,8 +4296,30 @@ export default function AdminPage() {
     meeting_duration_district:   { label: "זמן לפגישה [מחוז]",  target: "yearAdmin", match: matchMeetingDuration,  kind: "duration" },
   };
 
+  // The meeting-coordinator slots a row needs and the ones its cells resolve. `contactView` =
+  // the contact names known for the row (the file, plus what the org's existing card has).
+  // `fixedRoles` = "ערך קבוע" per slot (מתאם פגישות), used when the slot's cells are all empty.
+  function resolveImportCoordinators(stage, serviceType, coordinatorRawBySlot, contactView, fixedRoles = {}) {
+    const requiredSlots = slotsForSchool({ stage }, serviceType);
+    const coordinators = {};
+    const coordinatorProblems = [];
+    for (const slot of requiredSlots) {
+      const raw = coordinatorRawBySlot[slot] || "";
+      const coordRes = raw ? resolveCoordinator(raw, contactView) : (fixedRoles[slot] ? { role: fixedRoles[slot] } : resolveCoordinator(raw, contactView));
+      const role = coordRes?.role || null;
+      const name = role ? (contactView[COORDINATOR_NAME_FIELD[role]] || "") : "";
+      if (role && name) {
+        coordinators[slot] = role;
+      } else {
+        coordinatorProblems.push({ slot, raw, suggestedRole: role || "", suggestedName: name });
+      }
+    }
+    return { requiredSlots, coordinators, coordinatorProblems };
+  }
+
   // Parse one mapped Excel row into a structured plan row (no network calls, no writes).
-  function parseImportRow(row, i, mapping, idx, existingBySymbol) {
+  // ctx.preview = POST /schools/import/preview by symbol; ctx.fillFromDirectory = "השלם מהמאגר".
+  function parseImportRow(row, i, mapping, idx, existingBySymbol, ctx = {}) {
     const school = {};
     const yearAdmin = {};
     const advisorRaw = { gefen: "", current: "", district: "" };
@@ -4223,6 +4328,13 @@ export default function AdminPage() {
     let generalNotes = "";
     let financeSoftwareRaw = "";
     let ministryStageRaw = "";
+    // "ערך קבוע לכל בתי הספר": used where the row's cell is empty (or no column was mapped).
+    // Already in the stored form — never goes through match(), and never replaces an unclear value.
+    const fixed = ctx.fixed || {};
+    const hasFixed = (k) => fixed[k] !== undefined && fixed[k] !== null && !(Array.isArray(fixed[k]) && fixed[k].length === 0);
+    const fixedCoordinatorRoles = {};
+    const fixedAdvisors = {};
+    let fixedFinance;
     IMPORT_FIELD_CONFIG.forEach(f => {
       // coordinator_<slot>: up to 3 ranked columns each — take the first that is not
       // blank / an Excel error / a lone 0 (a broken lookup result).
@@ -4236,11 +4348,23 @@ export default function AdminPage() {
           coordinatorRawBySlot[slot] = v;
           break;
         }
+        if (!coordinatorRawBySlot[slot] && hasFixed(f.key)) fixedCoordinatorRoles[slot] = fixed[f.key];
+        return;
+      }
+      let raw = "";
+      if (mapping[f.key] !== null && mapping[f.key] !== undefined) {
+        raw = String(row[mapping[f.key]] ?? "").trim();
+        if (isBlankOrError(raw)) raw = "";
+      }
+      if (!raw && hasFixed(f.key)) {
+        const v = fixed[f.key];
+        if (f.key === "finance_software") fixedFinance = v;
+        else if (IMPORT_ADVISOR_KEYS[f.key]) fixedAdvisors[IMPORT_ADVISOR_KEYS[f.key]] = v;
+        else if (CLOSED_FIELD_SPECS[f.key]) (CLOSED_FIELD_SPECS[f.key].target === "yearAdmin" ? yearAdmin : school)[f.key] = v;
+        else school[f.key] = v; // ministry_stage / profile selects
         return;
       }
       if (mapping[f.key] === null || mapping[f.key] === undefined) return;
-      let raw = String(row[mapping[f.key]] ?? "").trim();
-      if (isBlankOrError(raw)) raw = "";
       if (f.key === "finance_software") { financeSoftwareRaw = raw; return; }
       if (f.key === "ministry_stage") { ministryStageRaw = raw; return; }
       if (PROFILE_SELECT_KEYS.includes(f.key)) {
@@ -4284,16 +4408,41 @@ export default function AdminPage() {
         });
       }
     }
+    // A six-year school's per-division coordinator left empty falls back to the regular
+    // גפן / שוטף one (the cells, else its fixed role) — most six-year schools have one coordinator.
+    for (const base of ["gefen", "current"]) {
+      for (const slot of [`${base}_tichon`, `${base}_beinayim`]) {
+        if (coordinatorRawBySlot[slot] || fixedCoordinatorRoles[slot]) continue;
+        if (coordinatorRawBySlot[base]) coordinatorRawBySlot[slot] = coordinatorRawBySlot[base];
+        else if (fixedCoordinatorRoles[base]) fixedCoordinatorRoles[slot] = fixedCoordinatorRoles[base];
+      }
+    }
+
+    // "השלם מהמאגר": a field the row leaves empty takes the directory's value — only for a
+    // symbol the org has no card for yet (an org copy / existing school keeps what its card has).
+    const dirInfo = ctx.preview?.[String(school.symbol || "").trim()] || null;
+    const filledFromDirectory = [];
+    if (ctx.fillFromDirectory && dirInfo?.match === "directory_only") {
+      for (const [k, v] of Object.entries(dirInfo.directory || {})) {
+        if (k === "symbol" || rawByKey[k] || (k === "ministry_stage" && ministryStageRaw)) continue;
+        const cur = school[k];
+        if (cur === undefined || cur === null || cur === "" || (Array.isArray(cur) && cur.length === 0)) {
+          school[k] = v;
+          filledFromDirectory.push(k);
+        }
+      }
+    }
+
     // Ministry stage is free text at heart — never a problem; unknown wording becomes "אחר" + text.
     const ministry = matchMinistryStage(ministryStageRaw);
     if (ministry.ministry_stage) {
       school.ministry_stage = ministry.ministry_stage;
       if (ministry.ministry_stage_other_text) school.ministry_stage_other_text = ministry.ministry_stage_other_text;
-      // A one-level Ministry stage fills an empty "חשבונות במערכת גפן" — never on a row that
-      // updates an existing school (it already has its own value).
-      const suggested = stageSuggestionForMinistryStage(ministry.ministry_stage);
-      if (suggested && !school.stage && !(school.symbol && existingBySymbol?.get(school.symbol))) school.stage = suggested;
     }
+    // A one-level Ministry stage fills an empty "חשבונות במערכת גפן" — never on a row that
+    // updates an existing school (it already has its own value).
+    const suggested = stageSuggestionForMinistryStage(school.ministry_stage);
+    if (suggested && !school.stage && !(school.symbol && existingBySymbol?.get(school.symbol))) school.stage = suggested;
     if ("student_count" in rawByKey) {
       fieldIssues.push({ field: "student_count", label: "מס' תלמידים", target: "school", kind: "number", raw: rawByKey.student_count });
     }
@@ -4307,44 +4456,47 @@ export default function AdminPage() {
     school.secretary_same_person = !school.secretary_chativa_name;
     school.finance_same_person = !school.finance_contact_chativa_name;
 
+    // A new client needs a service type — it decides which meeting coordinators the school needs.
+    // An existing school being updated keeps its own when the cell is empty.
+    const duplicateSymbol = school.symbol ? existingBySymbol?.get(school.symbol) : null;
+    if (!yearAdmin.service_type && !duplicateSymbol && !fieldIssues.some(fi => fi.field === "service_type")) {
+      const spec = CLOSED_FIELD_SPECS.service_type;
+      fieldIssues.push({
+        field: "service_type", label: spec.label, target: spec.target, kind: spec.kind,
+        allowEmpty: false, raw: "", options: spec.options(), recognized: null, unknown: [], missing: true,
+      });
+    }
+
     // One coordinator per applicable slot (stage/service_type-dependent) instead of a single
     // school-wide value — mirrors the school-card checkbox grid and _slots_for_school on the
-    // backend.
-    const requiredSlots = slotsForSchool({ stage: school.stage }, yearAdmin.service_type);
-    const coordinators = {};
-    const coordinatorProblems = [];
-    for (const slot of requiredSlots) {
-      const raw = coordinatorRawBySlot[slot] || "";
-      const coordRes = resolveCoordinator(raw, school);
-      const role = coordRes?.role || null;
-      const name = role ? (school[COORDINATOR_NAME_FIELD[role]] || "") : "";
-      if (role && name) {
-        coordinators[slot] = role;
-      } else {
-        coordinatorProblems.push({ slot, raw, suggestedRole: role || "", suggestedName: name });
-      }
-    }
+    // backend. Contact names the org's existing card already has count too.
+    const contactView = { ...(dirInfo?.contacts || {}) };
+    for (const [k, v] of Object.entries(school)) if (v) contactView[k] = v;
+    const { requiredSlots, coordinators, coordinatorProblems } =
+      resolveImportCoordinators(school.stage, yearAdmin.service_type, coordinatorRawBySlot, contactView, fixedCoordinatorRoles);
 
     const advisorBase = {};
     const advisorProblems = {};
     for (const t of ["gefen", "current", "district"]) {
-      const r = resolveAdvisorCell(advisorRaw[t], idx);
+      const r = !advisorRaw[t] && fixedAdvisors[t] ? { ids: [...fixedAdvisors[t]], problems: [] } : resolveAdvisorCell(advisorRaw[t], idx);
       advisorBase[t] = r.ids;
       advisorProblems[t] = r.problems.map(p => ({ ...p, type: t, typeLabel: SERVICE_TYPE_TABS.find(s => s.key === t)?.label || t }));
     }
     const requiredTypes = yearAdmin.client_status === "active" ? activeServiceTypes(yearAdmin.service_type) : [];
 
-    const financeSoftware = matchFinanceSoftware(financeSoftwareRaw);
+    const financeSoftware = !financeSoftwareRaw && fixedFinance !== undefined ? { value: fixedFinance, status: "ok" } : matchFinanceSoftware(financeSoftwareRaw);
     school.finance_software = financeSoftware.value;
 
     // A symbol matching an existing school (active OR in the recycle bin) must never silently
     // create a duplicate — surfaced as a problem requiring an explicit "update the existing
     // school instead" confirmation (or row removal), mirroring the server-side 409 that
     // create_school() now raises for the exact same collision on any other creation path.
-    const duplicateSymbol = school.symbol ? existingBySymbol?.get(school.symbol) : null;
+    // The org's directory copy of the symbol is not a duplicate: the import makes it the client.
+    const useDirectoryCopy = dirInfo?.match === "org_copy";
+    const knownName = school.name || dirInfo?.school_name || "";
 
     const problems = [];
-    if (!school.name || !school.symbol) problems.push({ kind: "missing_identity" });
+    if (!knownName || !school.symbol) problems.push({ kind: "missing_identity" });
     if (duplicateSymbol) problems.push({ kind: "duplicate_symbol", existing: duplicateSymbol });
     for (const cp of coordinatorProblems) {
       problems.push({ kind: "coordinator_issue", slot: cp.slot, suggestedRole: cp.suggestedRole, suggestedName: cp.suggestedName, raw: cp.raw });
@@ -4363,8 +4515,18 @@ export default function AdminPage() {
       school, yearAdmin, coordinatorRawBySlot, coordinators, requiredSlots, generalNotes,
       financeSoftwareRaw, financeSoftwareIssue: financeSoftware.status === "none",
       fieldIssues, advisorRaw, advisorBase, advisorProblems, requiredTypes, problems, duplicateSymbol,
-      name: school.name || "", symbol: school.symbol || "",
+      contactView, fixedCoordinatorRoles, useDirectoryCopy, fillFromDirectory: !!ctx.fillFromDirectory, filledFromDirectory,
+      directoryMatch: dirInfo?.match || null,
+      name: knownName, symbol: school.symbol || "",
     };
+  }
+
+  // The problems modal re-derives the coordinator slots when the user picks a service type /
+  // accounts that the file didn't give.
+  function importRowSlots(planRow, serviceType, stage) {
+    const { requiredSlots, coordinators } =
+      resolveImportCoordinators(stage, serviceType, planRow.coordinatorRawBySlot, planRow.contactView || planRow.school, planRow.fixedCoordinatorRoles);
+    return { requiredSlots, coordinators };
   }
 
   // Build final straight from the parsed row (fast path — no problems to resolve).
@@ -4385,11 +4547,29 @@ export default function AdminPage() {
     };
   }
 
-  async function confirmImport(mapping) {
+  async function confirmImport(mapping, opts = {}) {
     if (!importMappingData) return;
     const { dataRows } = importMappingData;
+    setLastImportMapping({ data: importMappingData, mapping, fillFromDirectory: !!opts.fillFromDirectory, fixed: opts.fixed || {} });
     setImportMappingData(null);
     setImportResult(null);
+    // What the org and the national directory already know about each symbol: an existing
+    // client, the org's directory copy (the import turns it into the client — never a second
+    // card), or a directory entry ("השלם מהמאגר" fills what the row leaves empty).
+    let preview;
+    setImporting(true);
+    setImportProgressMsg("בודק סמלי מוסד מול מאגר בתי הספר...");
+    try {
+      const symbols = mapping.symbol == null ? [] : dataRows.map(r => String(r[mapping.symbol] ?? "").trim()).filter(Boolean);
+      const res = await axios.post("/schools/import/preview", { symbols }, { retryable: true });
+      preview = res.data?.symbols || {};
+    } catch {
+      setImportResult({ imported: 0, errors: ["בדיקת סמלי המוסד מול מאגר בתי הספר נכשלה — נסו שוב בעוד רגע"] });
+      return;
+    } finally {
+      setImporting(false);
+      setImportProgressMsg("");
+    }
     // The org users list is loaded lazily (only on the משתמשים/billing tabs). The import
     // needs it to match advisor cells by name/email/phone — fetch it now if it's empty.
     let userList = users;
@@ -4405,10 +4585,31 @@ export default function AdminPage() {
       setImportProgressMsg("");
     }
     const idx = buildUserMatchIndex(userList);
-    // schools is already loaded with include_deleted=true (loadSchools()), so this also
-    // catches a symbol belonging to a recycle-bin school, not just an active one.
-    const existingBySymbol = new Map(schools.filter(s => s.symbol).map(s => [s.symbol, s]));
-    const rows = dataRows.map((row, i) => parseImportRow(row, i, mapping, idx, existingBySymbol));
+    // An existing client or a recycle-bin school of the symbol (from the server — never only
+    // what this tab happens to have loaded).
+    const existingBySymbol = new Map(
+      Object.entries(preview)
+        .filter(([, p]) => p.match === "client" || p.match === "recycle")
+        .map(([sym, p]) => [sym, { id: p.school_id, name: p.school_name, status: p.match === "recycle" ? "pending_deletion" : "active" }])
+    );
+    const ctx = { preview, fillFromDirectory: !!opts.fillFromDirectory, fixed: opts.fixed || {} };
+    const rows = dataRows.map((row, i) => parseImportRow(row, i, mapping, idx, existingBySymbol, ctx));
+    // The same symbol in several rows of the file: only one card per symbol, so the user picks
+    // which row to import (the problems modal removes the others).
+    const rowsBySymbol = new Map();
+    for (const r of rows) {
+      if (!r.symbol) continue;
+      if (!rowsBySymbol.has(r.symbol)) rowsBySymbol.set(r.symbol, []);
+      rowsBySymbol.get(r.symbol).push(r);
+    }
+    for (const group of rowsBySymbol.values()) {
+      if (group.length < 2) continue;
+      const members = group.map(r => ({ rowIndex: r.rowIndex, excelRow: r.excelRow, name: r.name }));
+      for (const r of group) {
+        r.fileDuplicateRows = members;
+        r.problems.push({ kind: "file_duplicate" });
+      }
+    }
     if (rows.some(r => r.problems.length > 0)) {
       setImportPlan({ rows });
       return;
@@ -4442,10 +4643,32 @@ export default function AdminPage() {
       // existing school already has — the PUT clears a profile field when it is sent as null.
       if (school.founded_year == null) delete school.founded_year;
       const existingSchoolId = r.final.existingSchoolId;
+      let yearAdminToSave = r.final.yearAdmin || r.yearAdmin || {};
+      if (existingSchoolId) {
+        // Updating an existing school: an empty cell never erases what the card already has.
+        for (const [k, v] of Object.entries(school)) {
+          if (isEmptyImportValue(v)) delete school[k];
+        }
+        for (const [flag, nameKey] of [["principal_same_person", "principal_chativa_name"], ["secretary_same_person", "secretary_chativa_name"], ["finance_same_person", "finance_contact_chativa_name"]]) {
+          if (!school[nameKey]) delete school[flag];
+        }
+        if (!school.name) school.name = r.duplicateSymbol?.name || schools.find(s => s.id === existingSchoolId)?.name || "";
+        yearAdminToSave = Object.fromEntries(Object.entries(yearAdminToSave).filter(([, v]) => !isEmptyImportValue(v)));
+        // Access: the file's advisors are added to whoever already sees the school — never taken away.
+        const current = schools.find(s => s.id === existingSchoolId);
+        if (!current || current.restrict_access_to == null) delete school.restrict_access_to;
+        else school.restrict_access_to = [...new Set([...(current.restrict_access_to || []), ...(school.restrict_access_to || [])])];
+      } else {
+        // Always: the server turns the org's directory copy into the client only when one exists —
+        // also for a symbol typed in the problems modal, which the preview never saw.
+        school.use_directory_copy = true;
+        if (r.fillFromDirectory) school.fill_from_directory = true;
+      }
       // Updating an existing (duplicate-symbol) school never needs coordinators re-supplied —
       // PUT only overwrites whatever fields this row actually provides.
       const missingCoordinatorSlots = (r.requiredSlots || []).some(slot => !school.meeting_coordinators?.[slot]);
-      if (!existingSchoolId && (!school.name || !school.symbol || missingCoordinatorSlots)) {
+      const hasName = school.name || r.useDirectoryCopy || (r.fillFromDirectory && r.directoryMatch === "directory_only");
+      if (!existingSchoolId && (!hasName || !school.symbol || missingCoordinatorSlots)) {
         errors.push(`שורה ${r.excelRow}: חסרים פרטי חובה (שם / סמל / מתאם פגישות) — לא יובאה`);
         continue;
       }
@@ -4459,7 +4682,7 @@ export default function AdminPage() {
           newId = res.data.id;
         }
         imported++;
-        const yearAdmin = r.final.yearAdmin || r.yearAdmin || {};
+        const yearAdmin = yearAdminToSave;
         if (Object.values(yearAdmin).some(v => v !== null && v !== undefined && v !== "")) {
           try {
             await axios.put(`/schools/${newId}/year-admin-data`, yearAdmin, { params: { academic_year: DEFAULT_ACADEMIC_YEAR }, ...surface("import") });
@@ -4769,7 +4992,65 @@ export default function AdminPage() {
           {/* Schools Tab */}
           {activeTab === "schools" && (
             <div>
-              <div className="flex justify-end gap-2 mb-4">
+              <div className="flex justify-end gap-2 mb-4" ref={adminColToolbarRef}>
+                <div className="relative" ref={adminColPickerRef}>
+                  <button type="button" onClick={() => { setShowAdminColPicker(o => !o); setAdminColPickerQuery(""); }} className="btn-ghost text-sm px-4 py-2"
+                    aria-haspopup="true" aria-expanded={showAdminColPicker}>
+                    עמודות לתצוגה
+                  </button>
+                  {showAdminColPicker && adminColPickerPos && createPortal(
+                    <div
+                      ref={adminColPickerMenuRef}
+                      className="fixed z-50 bg-white border border-slate-200 rounded-xl py-2 shadow-lg"
+                      style={{ top: adminColPickerPos.top, right: adminColPickerPos.right, minWidth: 820, maxWidth: "95vw" }}
+                      dir="rtl"
+                    >
+                      <div className="px-3 pb-2">
+                        <input
+                          type="search"
+                          autoFocus
+                          value={adminColPickerQuery}
+                          onChange={e => setAdminColPickerQuery(e.target.value)}
+                          placeholder="חיפוש עמודה..."
+                          className="w-full text-sm border border-slate-200 rounded-lg px-3 py-1.5 outline-none focus:border-blue-400 bg-white"
+                          aria-label="חיפוש עמודה"
+                        />
+                      </div>
+                      <div className="px-2 max-h-[70vh] overflow-y-auto">
+                        {adminColumnCategories.map((cat, ci) => {
+                          const matches = cat.cols.filter(col =>
+                            !adminColPickerQuery.trim() || col.label.includes(adminColPickerQuery.trim())
+                          );
+                          if (matches.length === 0) return null;
+                          return (
+                            <div key={cat.title} className={ci === 0 ? "mb-2" : "mb-2 mt-5"}>
+                              <p className="text-xs font-semibold text-black px-2 pt-2 pb-1 text-center">{cat.title}</p>
+                              <div className="grid grid-cols-3 gap-x-6 gap-y-0.5">
+                                {matches.map(col => (
+                                  <label key={col.key} className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={!!adminColVisible[col.key]}
+                                      onChange={() => toggleAdminColVisible(col.key)}
+                                      className="w-3.5 h-3.5 rounded accent-blue-600 flex-shrink-0"
+                                    />
+                                    <span className="text-sm text-slate-700 whitespace-nowrap">{col.label}</span>
+                                  </label>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {adminColumnCategories.every(cat =>
+                        cat.cols.filter(col => !adminColPickerQuery.trim() || col.label.includes(adminColPickerQuery.trim())).length === 0
+                      ) && (
+                        <p className="text-xs text-slate-400 px-4 py-2">לא נמצאו עמודות</p>
+                      )}
+                    </div>,
+                    document.body
+                  )}
+                </div>
                 <button type="button" onClick={() => setBulkEditMode(o => !o)}
                   aria-pressed={bulkEditMode}
                   className={`text-sm px-4 py-2 rounded-lg border transition-colors ${
@@ -4777,16 +5058,14 @@ export default function AdminPage() {
                   }`}>
                   עריכה מרובה{bulkEditMode && bulkSelection.schoolIds.size > 0 ? ` (${bulkSelection.schoolIds.size} נבחרו)` : ""}
                 </button>
+                {/* Opened by "ייבוא מאקסל" in the add-school window. */}
                 <input ref={importRef} type="file" accept=".xlsx,.xls" className="hidden" onChange={handleImport} aria-label="ייבוא בתי ספר מאקסל" />
-                <button onClick={() => importRef.current?.click()} disabled={importing} className="btn-ghost text-sm px-4 py-2">
-                  {importing ? (importProgressMsg || "מייבא...") : "ייבוא מאקסל"}
-                </button>
                 <div className="relative group">
                   <button
-                    onClick={canAddSchool === true ? () => setAddChooserOpen(true) : undefined}
-                    disabled={canAddSchool !== true}
+                    onClick={canAddSchool === true && !importing ? () => setAddMethodOpen(true) : undefined}
+                    disabled={canAddSchool !== true || importing}
                     className={`btn-blue text-sm px-4 py-2 ${canAddSchool !== true ? "opacity-40 cursor-not-allowed" : ""}`}
-                  >+ הוסף בית ספר</button>
+                  >{importing ? (importProgressMsg || "מייבא...") : "+ הוסף בית ספר"}</button>
                   {canAddSchool === false && (
                     <div className="absolute left-1/2 -translate-x-1/2 top-full mt-1.5 z-50 hidden group-hover:block w-max max-w-xs bg-yellow-50 border border-yellow-300 text-yellow-800 text-xs rounded-lg px-3 py-2 shadow-md whitespace-nowrap">
                       יש לבקש הרשאה מהבעלים כדי להוסיף בית ספר
@@ -4857,10 +5136,27 @@ export default function AdminPage() {
 
 
               {/* School form */}
+              {addMethodOpen && (
+                <AddSchoolMethodChooser
+                  onClose={() => setAddMethodOpen(false)}
+                  onFromDirectory={() => { setAddMethodOpen(false); setAddChooserOpen(true); }}
+                  onManual={() => { setAddMethodOpen(false); navigate("/school/new", { state: { backTo: `${location.pathname}?tab=schools` } }); }}
+                  onImport={() => {
+                    setAddMethodOpen(false);
+                    const input = importRef.current;
+                    if (!input) return;
+                    // Closing the file picker without a file brings the add-school window back.
+                    input.addEventListener("cancel", () => setAddMethodOpen(true), { once: true });
+                    input.click();
+                  }}
+                  onDownloadTemplate={downloadSchoolImportTemplate}
+                />
+              )}
               {addChooserOpen && (
                 <AddSchoolChooserModal schools={schools}
                   onClose={() => setAddChooserOpen(false)}
-                  onManualAdd={() => { setAddChooserOpen(false); openNewForm(); }} />
+                  onBack={() => { setAddChooserOpen(false); setAddMethodOpen(true); }}
+                  onManualAdd={() => { setAddChooserOpen(false); navigate("/school/new", { state: { backTo: `${location.pathname}?tab=schools` } }); }} />
               )}
               {showSchoolForm && (
                 <div className="bg-white rounded-2xl border border-slate-200/60 shadow-sm p-6 mb-4">
@@ -4985,13 +5281,14 @@ export default function AdminPage() {
                           onConfirm={() => { setAccountsRemovalPrompt(null); saveSchool({ confirmRemoval: true }); }}
                         />
                       )}
+                      {!editingSchool && !schoolConflict && <DirectorySymbolHint symbol={schoolForm.symbol} />}
                       {schoolConflict && (
                         <div role="alert" className="text-xs text-red-600 mt-1 flex items-center gap-2 flex-wrap">
                           <span>
                             בית ספר עם סמל זה כבר קיים — <b>{schoolConflict.existing_school_name}</b>
                             {schoolConflict.existing_school_status === "pending_deletion" ? " (בסל מחזור)" : schoolConflict.existing_school_status === "directory" ? " (פתחו אותו בעבר ממאגר בתי הספר — בכרטיס שלו אפשר להוסיף אותו לרשימת הלקוחות)" : ""}
                           </span>
-                          <button type="button" onClick={() => navigate(`/school/${schoolConflict.existing_school_id}`)}
+                          <button type="button" onClick={() => navigate(`/school/${schoolConflict.existing_school_id}${schoolConflict.existing_school_status === "directory" ? "?onboard=1" : ""}`)}
                             className="underline font-medium hover:text-red-700">
                             מעבר לכרטיס בית הספר
                           </button>
@@ -5608,7 +5905,7 @@ export default function AdminPage() {
               <input ref={adminContractInputRef} type="file" className="hidden" onChange={handleContractFileChange} aria-label="העלאת קובץ חוזה" />
 
               <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
-                <div className="flex items-center gap-2 flex-wrap" ref={adminColToolbarRef}>
+                <div className="flex items-center gap-2 flex-wrap">
                   <label htmlFor="admin-schools-search" className="sr-only">חיפוש בתי ספר</label>
                   <input
                     id="admin-schools-search"
@@ -5618,64 +5915,6 @@ export default function AdminPage() {
                     placeholder="חיפוש לפי שם, סמל או עיר..."
                     className="input-field text-sm w-56"
                   />
-                  <div className="relative" ref={adminColPickerRef}>
-                    <button type="button" onClick={() => { setShowAdminColPicker(o => !o); setAdminColPickerQuery(""); }} className="btn-ghost text-xs px-3 py-1.5"
-                      aria-haspopup="true" aria-expanded={showAdminColPicker}>
-                      עמודות לתצוגה
-                    </button>
-                    {showAdminColPicker && adminColPickerPos && createPortal(
-                      <div
-                        ref={adminColPickerMenuRef}
-                        className="fixed z-50 bg-white border border-slate-200 rounded-xl py-2 shadow-lg"
-                        style={{ top: adminColPickerPos.top, right: adminColPickerPos.right, minWidth: 820, maxWidth: "95vw" }}
-                        dir="rtl"
-                      >
-                        <div className="px-3 pb-2">
-                          <input
-                            type="search"
-                            autoFocus
-                            value={adminColPickerQuery}
-                            onChange={e => setAdminColPickerQuery(e.target.value)}
-                            placeholder="חיפוש עמודה..."
-                            className="w-full text-sm border border-slate-200 rounded-lg px-3 py-1.5 outline-none focus:border-blue-400 bg-white"
-                            aria-label="חיפוש עמודה"
-                          />
-                        </div>
-                        <div className="px-2 max-h-[70vh] overflow-y-auto">
-                          {adminColumnCategories.map((cat, ci) => {
-                            const matches = cat.cols.filter(col =>
-                              !adminColPickerQuery.trim() || col.label.includes(adminColPickerQuery.trim())
-                            );
-                            if (matches.length === 0) return null;
-                            return (
-                              <div key={cat.title} className={ci === 0 ? "mb-2" : "mb-2 mt-5"}>
-                                <p className="text-xs font-semibold text-black px-2 pt-2 pb-1 text-center">{cat.title}</p>
-                                <div className="grid grid-cols-3 gap-x-6 gap-y-0.5">
-                                  {matches.map(col => (
-                                    <label key={col.key} className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer">
-                                      <input
-                                        type="checkbox"
-                                        checked={!!adminColVisible[col.key]}
-                                        onChange={() => toggleAdminColVisible(col.key)}
-                                        className="w-3.5 h-3.5 rounded accent-blue-600 flex-shrink-0"
-                                      />
-                                      <span className="text-sm text-slate-700 whitespace-nowrap">{col.label}</span>
-                                    </label>
-                                  ))}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                        {adminColumnCategories.every(cat =>
-                          cat.cols.filter(col => !adminColPickerQuery.trim() || col.label.includes(adminColPickerQuery.trim())).length === 0
-                        ) && (
-                          <p className="text-xs text-slate-400 px-4 py-2">לא נמצאו עמודות</p>
-                        )}
-                      </div>,
-                      document.body
-                    )}
-                  </div>
                 </div>
                 <AcademicYearSelector value={adminAcademicYear} onChange={setAdminAcademicYear} />
               </div>
@@ -6440,7 +6679,14 @@ export default function AdminPage() {
           totalRows={importMappingData.dataRows.length}
           fieldConfig={IMPORT_FIELD_CONFIG}
           confirmLabel={`ייבא ${importMappingData.dataRows.length} בתי ספר`}
+          directoryFill
+          initialMapping={importMappingData.initialMapping}
+          initialFill={importMappingData.initialFill}
+          initialFixed={importMappingData.initialFixed}
+          layout={IMPORT_LAYOUT}
+          fixedUsers={users}
           onConfirm={confirmImport}
+          onBack={() => { setImportMappingData(null); setAddMethodOpen(true); }}
           onCancel={() => setImportMappingData(null)}
         />
       )}
@@ -6449,7 +6695,12 @@ export default function AdminPage() {
           rows={importPlan.rows}
           users={users}
           requiredTypesFor={(svc, status) => (status === "active" ? activeServiceTypes(svc) : [])}
+          slotsFor={importRowSlots}
           onCommit={commitSchoolImport}
+          onBack={lastImportMapping ? () => {
+            setImportPlan(null);
+            setImportMappingData({ ...lastImportMapping.data, initialMapping: lastImportMapping.mapping, initialFill: lastImportMapping.fillFromDirectory, initialFixed: lastImportMapping.fixed });
+          } : undefined}
           onClose={() => setImportPlan(null)}
         />
       )}
