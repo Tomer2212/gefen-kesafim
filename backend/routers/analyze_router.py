@@ -2681,7 +2681,7 @@ def _finalize_tikhnun_metrics(
             bud_code_sums = exec_sums_by_code.setdefault(_bud_norm, {})
             bud_code_sums[_ck] = bud_code_sums.get(_ck, 0.0) + _amt
 
-        _fseen: set = set()
+        _fdedup = _ComponentDedup()
         _filtered_plans = []
         for row in perut_rows[1:]:
             raw_bname = str(row[0]).strip() if row[0] else ""
@@ -2690,22 +2690,8 @@ def _finalize_tikhnun_metrics(
             col_r = row[17] if len(row) > 17 else None
             if not col_r or not str(col_r).strip():
                 continue
-            _col13 = row[13] if len(row) > 13 else None
-            if _col13 is not None:
-                key10 = (
-                    str(row[9] or "").strip()  if len(row) > 9  else "",
-                    str(row[10] or "").strip() if len(row) > 10 else "",
-                    str(row[11] or "").strip() if len(row) > 11 else "",
-                    str(row[12] or "").strip() if len(row) > 12 else "",
-                    _col13,
-                    str(row[17] or "").strip(),
-                )
-            else:
-                key10 = (tuple(str(x).strip() if x else "" for x in row[:10]),
-                         str(row[17] or "").strip())
-            if key10 in _fseen:
+            if not _fdedup.counts(row, str(row[17] or "").strip()):
                 continue
-            _fseen.add(key10)
             _filtered_plans.append(row)
 
         # Group rows by (A,B,C,D,E,G,H,I,J,O,R) — skipping only col F (funding basket)
@@ -3357,6 +3343,117 @@ _YOZMA_CODES_BEINAYIM = {
 }
 
 
+class _ComponentDedup:
+    """Which "פירוט המענים" rows count toward a planned sum ("טרם דווח", "סכום חייב
+    בדיווח", "ניהול ותפעול"). A response split between baskets (col F) lists each of its
+    components under every basket — those copies count once, from the first basket
+    (A-J group) that has them. Identical-looking components within one basket are each
+    counted (school 212274: 743492 = 2 × "מרחבי למידה 40,000" = 80,000; both used to be
+    collapsed into one). A row without a component cost (col N) counts once per A-J +
+    code, as before."""
+
+    def __init__(self):
+        self._owner: dict = {}
+
+    def counts(self, row, code: str) -> bool:
+        group = tuple(str(x).strip() if x else "" for x in row[:10])
+        n = row[13] if len(row) > 13 else None
+        if n is None:
+            key = (group, code)
+            if key in self._owner:
+                return False
+            self._owner[key] = group
+            return True
+        key = tuple(str(row[i] or "").strip() if len(row) > i else "" for i in (9, 10, 11, 12)) + (n, code)
+        return self._owner.setdefault(key, group) == group
+
+
+def _planned_by_code(perut_rows: list, codes, budget_norm: str | None = None) -> dict:
+    """Planned amount per report code (only `codes`) from "פירוט המענים" — the one rule
+    for the "יוזמות וצרכים" table.
+
+    A response's rows repeat columns A-J, and col P (עלות מתקציב) holds the WHOLE
+    response's cost on each of them. A response with component costs (col N, עלות
+    למרכיב) is counted component by component under each component's own code
+    (757139 = כיבוד 2,000 + נלוות 11,000, school 681379). Every component row counts —
+    two identical-looking rows are two components (2 × "הסעות 2,500"). A response split
+    between baskets (col F) lists its components under each basket, so they are taken
+    from its first basket only, and the response keeps the budget's cost: the sum of
+    each basket's P (the components are scaled only when they don't add up to it).
+    A response without component costs keeps the old rule: its first row's P under
+    that row's code."""
+    from zihuy_core import normalize_budget_name as _nb
+
+    def _to_f(v):
+        if v is None:
+            return 0.0
+        try:
+            return float(str(v).replace(",", "").strip())
+        except Exception:
+            return 0.0
+
+    groups: dict = {}
+    for row in perut_rows[1:]:
+        if not row:
+            continue
+        if budget_norm is not None and (not row[0] or _nb(str(row[0])) != budget_norm):
+            continue
+        key = tuple(str(x).strip() if x else "" for x in row[:10])
+        groups.setdefault(key, []).append(row)
+
+    # The same response in several baskets: columns A-J without F (index 5).
+    plans: dict = {}
+    for key, rows in groups.items():
+        plans.setdefault(key[:5] + key[6:], []).append(rows)
+
+    out: dict = {c: 0.0 for c in codes}
+
+    def _code(r):
+        return str(r[17] or "").strip() if len(r) > 17 else ""
+
+    for basket_groups in plans.values():
+        if any(len(r) > 13 and r[13] is not None for rows in basket_groups for r in rows):
+            comps = [r for r in basket_groups[0] if len(r) > 13 and r[13] is not None]
+            comps_total = sum(_to_f(r[13]) for r in comps)
+            budget_total = sum(_to_f(rows[0][15]) if len(rows[0]) > 15 else 0.0 for rows in basket_groups)
+            factor = 1.0
+            if comps_total > 0 and budget_total > 0 and abs(comps_total - budget_total) > 1:
+                factor = budget_total / comps_total
+            for r in comps:
+                if _code(r) in out:
+                    out[_code(r)] += _to_f(r[13]) * factor
+        else:
+            for rows in basket_groups:
+                first = rows[0]
+                if _code(first) in out:
+                    out[_code(first)] += _to_f(first[15]) if len(first) > 15 else 0.0
+    return out
+
+
+def _fix_root_yozma(tikhnun_result: dict, perut_rows: list) -> None:
+    """Re-counts the root yozma_03/04 "בתכנון" (what a single-budget school's tab and the
+    downloads show) with _planned_by_code. tikhnun_processor counted only a response's
+    first row, crediting its code with the whole response. Caps and codes stay as
+    computed; nothing changes for a file whose totals already agree."""
+    flexible = float((tikhnun_result.get("overview") or {}).get("flexible_remaining") or 0)
+    for mult in ("03", "04"):
+        y = tikhnun_result.get(f"yozma_{mult}")
+        if not isinstance(y, dict) or not y.get("detail"):
+            continue
+        by_code = _planned_by_code(perut_rows, [d["code"] for d in y["detail"]])
+        if all(round(by_code.get(d["code"], 0.0)) == d.get("betikhnun") for d in y["detail"]):
+            continue
+        for d in y["detail"]:
+            bt = round(by_code.get(d["code"], 0.0))
+            diff = (d.get("cap") or 0) - bt
+            d["betikhnun"] = bt
+            d["hefresh"] = round(min(diff, flexible) if diff >= 0 else diff)
+        total = round(sum(by_code.values()))
+        y["betikhnun"] = total
+        y["hefresh"] = (y.get("max") or 0) - total
+        y["is_negative"] = y["hefresh"] < 0
+
+
 def _compute_per_budget_yozma(
     budgets_list: list,
     perut_rows: list,
@@ -3388,35 +3485,8 @@ def _compute_per_budget_yozma(
                     break
         yozma_map = _YOZMA_CODES_TIKKON if stage == "תיכון" else _YOZMA_CODES_BEINAYIM
 
-        # Dedup by component identity (plan+supplier+type+name+code) so each
-        # physical component is counted once even when it appears in multiple baskets.
-        component_seen: set = set()
-        betikhnun_total = 0.0
-        detail_betikhnun: dict = {c: 0.0 for c in yozma_map}
-        for row in perut_rows[1:]:
-            if not row[0] or _nb_yoz(str(row[0])) != budget_norm:
-                continue
-            code = str(row[17] or "").strip()
-            if code not in yozma_map:
-                continue
-            _c13 = row[13] if len(row) > 13 else None
-            if _c13 is not None:
-                comp_key = (
-                    str(row[9] or "").strip()  if len(row) > 9  else "",
-                    str(row[10] or "").strip() if len(row) > 10 else "",
-                    str(row[11] or "").strip() if len(row) > 11 else "",
-                    str(row[12] or "").strip() if len(row) > 12 else "",
-                    _c13,
-                    code,
-                )
-            else:
-                comp_key = (tuple(str(x).strip() if x else "" for x in row[:10]), code)
-            if comp_key in component_seen:
-                continue
-            component_seen.add(comp_key)
-            amt = _to_f(_c13) if _c13 is not None else _to_f(row[15])
-            betikhnun_total += amt
-            detail_betikhnun[code] = detail_betikhnun.get(code, 0.0) + amt
+        detail_betikhnun = _planned_by_code(perut_rows, list(yozma_map), budget_norm)
+        betikhnun_total = sum(detail_betikhnun.values())
 
         # Sum doch execution amounts per yozma code (for "משויך" column)
         code_exec: dict = {c: 0.0 for c in yozma_map}
@@ -3494,8 +3564,7 @@ def _compute_per_budget_nihul_summary(
                     break
         nihul_code = _NIHUL_CODE_TIKKON if stage == "תיכון" else _NIHUL_CODE_BEINAYIM
 
-        # Dedup by component identity, same as _compute_per_budget_yozma
-        component_seen: set = set()
+        component_dedup = _ComponentDedup()
         betikhnun_total = 0.0
         for row in perut_rows[1:]:
             if not row[0] or _nb_nihul(str(row[0])) != budget_norm:
@@ -3503,21 +3572,9 @@ def _compute_per_budget_nihul_summary(
             code = str(row[17] or "").strip()
             if code != nihul_code:
                 continue
-            _c13 = row[13] if len(row) > 13 else None
-            if _c13 is not None:
-                comp_key = (
-                    str(row[9] or "").strip()  if len(row) > 9  else "",
-                    str(row[10] or "").strip() if len(row) > 10 else "",
-                    str(row[11] or "").strip() if len(row) > 11 else "",
-                    str(row[12] or "").strip() if len(row) > 12 else "",
-                    _c13,
-                    code,
-                )
-            else:
-                comp_key = (tuple(str(x).strip() if x else "" for x in row[:10]), code)
-            if comp_key in component_seen:
+            if not component_dedup.counts(row, code):
                 continue
-            component_seen.add(comp_key)
+            _c13 = row[13] if len(row) > 13 else None
             betikhnun_total += _to_f(_c13) if _c13 is not None else _to_f(row[15])
 
         # Max planning budget: up to 500,000 -> flat 25,000; otherwise 5% of budget height
@@ -3777,6 +3834,11 @@ def _compute_multi_budget_tikhnun(
         perut_rows = [list(r) for r in wb[perut_ws_name].iter_rows(values_only=True)]
         wb.close()
 
+        try:
+            _fix_root_yozma(tikhnun_result, perut_rows)
+        except Exception as _rye:
+            logger.warning("root yozma component recount failed (non-fatal): %s", _rye)
+
         def _to_f(v):
             if v is None:
                 return 0.0
@@ -3840,7 +3902,7 @@ def _compute_multi_budget_tikhnun(
         # sum_chayav per budget from פירוט המענים
         name_to_idx    = {b["raw_name"]: i for i, b in enumerate(budgets_raw)}
         norm_to_idx    = {b["norm_name"]: i for i, b in enumerate(budgets_raw)}
-        seen_plan_keys: set = set()
+        component_dedup = _ComponentDedup()
         for row in perut_rows[1:]:
             raw_bname = str(row[0]).strip() if row[0] else ""
             col_r     = row[17] if len(row) > 17 else None
@@ -3851,22 +3913,9 @@ def _compute_multi_budget_tikhnun(
                 idx = norm_to_idx.get(_norm_bname(raw_bname))
             if idx is None:
                 continue
-            _sk13 = row[13] if len(row) > 13 else None
-            if _sk13 is not None:
-                key = (
-                    str(row[9] or "").strip()  if len(row) > 9  else "",
-                    str(row[10] or "").strip() if len(row) > 10 else "",
-                    str(row[11] or "").strip() if len(row) > 11 else "",
-                    str(row[12] or "").strip() if len(row) > 12 else "",
-                    _sk13,
-                    str(row[17] or "").strip(),
-                )
-            else:
-                key = (tuple(str(x).strip() if x else "" for x in row[:10]),
-                       str(row[17] or "").strip())
-            if key in seen_plan_keys:
+            if not component_dedup.counts(row, str(row[17] or "").strip()):
                 continue
-            seen_plan_keys.add(key)
+            _sk13 = row[13] if len(row) > 13 else None
             budgets_raw[idx]["sum_chayav"] += _to_f(_sk13) if _sk13 is not None else (_to_f(row[15]) if len(row) > 15 else 0.0)
 
         # No doch files — build budgets list only (no nikuy/pct_tanuz)
