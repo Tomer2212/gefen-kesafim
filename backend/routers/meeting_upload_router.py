@@ -82,7 +82,7 @@ def _classify_uploaded_file(path: Path, academic_year: str | None = None) -> dic
         except Exception as exc:
             logger.warning("meeting-upload: gefen division detection failed for %s: %s", path.name, exc)
     elif kind == "tikhnun":
-        division_type = _detect_tikhnun_division(path)
+        division_type = _detect_tikhnun_division(path, academic_year)
         try:
             roster = extract_plan_roster(str(path))
             budgets = list(roster.keys())

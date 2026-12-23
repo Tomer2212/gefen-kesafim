@@ -463,7 +463,7 @@ async def detect_file_year(
             found_years = _read_tikhnun_school_years(dest)
             mapped_years = {get_academic_year_for_calendar_year(y) for y in found_years}
             mapped_years.discard(None)
-            detected_division = _detect_tikhnun_division(dest)
+            detected_division = _detect_tikhnun_division(dest, eff_year)
             if not mapped_years:
                 entry = {"status": "unrecognized", "detected_academic_year": None}
                 return {**entry, "detected_division": detected_division, "severity": _entry_severity(entry, eff_year)}
@@ -4345,7 +4345,7 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
                 td1 = load_tikhnun(str(tikhnun_paths[1]))
                 td0["filename"] = tikhnun_paths[0].name
                 td1["filename"] = tikhnun_paths[1].name
-                tikkon_data, beinayim_data = _assign_tikhnun_pair(td0, td1)
+                tikkon_data, beinayim_data = _assign_tikhnun_pair(td0, td1, tikhnun_paths, academic_year)
                 tikkon_fpath   = str(tikhnun_paths[0]) if td0 is tikkon_data   else str(tikhnun_paths[1])
                 beinayim_fpath = str(tikhnun_paths[0]) if td0 is beinayim_data else str(tikhnun_paths[1])
                 tikkon_result   = build_tikhnun_result(tikkon_data)   if tikkon_data   else None
@@ -4474,7 +4474,9 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
                 if split_divisions is not None:
                     # A split run checks the plan against its own division's doch only — the
                     # other division's rows would all be left unidentified against this plan.
-                    single_plan_division = "tikkon" if tikhnun_data.get("school_stage") == "תיכון" else "beinayim"
+                    single_plan_division = _tikhnun_division_of(tikhnun_data, tikhnun_paths[0], academic_year)
+                    if single_plan_division not in ("tikkon", "beinayim"):
+                        single_plan_division = "tikkon" if tikhnun_data.get("school_stage") == "תיכון" else "beinayim"
                     own_gpath = _find_gefen_path_for_division(gefen_paths, gefen_file_stats, single_plan_division)
                     if own_gpath:
                         plan_gefen_paths = [own_gpath]
@@ -4494,7 +4496,7 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
                 td1 = load_tikhnun(str(tikhnun_paths[1]))
                 td0["filename"] = tikhnun_paths[0].name
                 td1["filename"] = tikhnun_paths[1].name
-                tikkon_data, beinayim_data = _assign_tikhnun_pair(td0, td1)
+                tikkon_data, beinayim_data = _assign_tikhnun_pair(td0, td1, tikhnun_paths, academic_year)
                 tikkon_fpath   = str(tikhnun_paths[0]) if td0 is tikkon_data   else str(tikhnun_paths[1])
                 beinayim_fpath = str(tikhnun_paths[0]) if td0 is beinayim_data else str(tikhnun_paths[1])
                 if tikkon_data:
@@ -5223,15 +5225,61 @@ def _finance_budget_scoped(paths: list[Path], finance_type: str) -> bool:
     return True  # schoolcash — not checked yet
 
 
-def _detect_tikhnun_division(path: Path) -> str | None:
-    """Detect which division (תיכון / חטיבת ביניים) a tikhnun planning file belongs to,
-    via its school_stage field — same mapping convention already used by
-    _assign_tikhnun_pair ("תיכון" → tikkon, anything else → beinayim). Fail-open
-    (None) on any read error; a genuinely broken file is the normal pipeline's
-    problem to report, not this pre-flight check's."""
+def _tikhnun_division_from(stage: str | None, codes: set[int], academic_year: str | None = None) -> str | None:
+    """Which division a planning file belongs to. Its "שלב מוסד" is the WHOLE institution's
+    stage, so a combined stage ('חט"ב + עליונה', "יסודי ועליונה", …) shows on each account's
+    file alike — then the file's own report codes decide (the doch's rule, _detect_gefen_division):
+    elyona codes only → tikkon, others only → beinayim, both → "both", none → None (never
+    guessed). A stage that is "תיכון" (עליונה בלבד) or names no elyona keeps the old mapping.
+    (2026-12-23, school 420463: an elyona-only plan of "יסודי ועליונה" read as beinayim.)"""
+    stage = (stage or "").strip()
+    if stage == "תיכון":
+        return "tikkon"
+    if "עליונה" not in stage:
+        return "beinayim"
+    tikkon_only, beinayim_only, _ = _lists_for_year(academic_year)
+    has_tikkon = bool(codes & set(tikkon_only))
+    has_beinayim = bool(codes & set(beinayim_only))
+    if has_tikkon and has_beinayim:
+        return "both"
+    if has_tikkon:
+        return "tikkon"
+    return "beinayim" if has_beinayim else None
+
+
+def _tikhnun_plan_codes(path: Path) -> set[int]:
+    """Report codes (col R) of the "פירוט המענים" sheet; empty on any read problem."""
+    codes: set[int] = set()
     try:
-        td = load_tikhnun(str(path))
-        return "tikkon" if td.get("school_stage") == "תיכון" else "beinayim"
+        wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+        try:
+            for row in wb["פירוט המענים"].iter_rows(min_row=2, values_only=True):
+                if len(row) > 17 and row[17] not in (None, ""):
+                    try:
+                        codes.add(int(float(str(row[17]).strip())))
+                    except ValueError:
+                        pass
+        finally:
+            wb.close()
+    except Exception as exc:
+        logger.warning("_tikhnun_plan_codes failed for %s: %s", path, exc)
+    return codes
+
+
+def _tikhnun_division_of(td: dict, path: Path | str, academic_year: str | None = None) -> str | None:
+    """_tikhnun_division_from for a loaded plan — reads the codes only for a combined stage."""
+    stage = td.get("school_stage")
+    if (stage or "").strip() != "תיכון" and "עליונה" in (stage or ""):
+        return _tikhnun_division_from(stage, _tikhnun_plan_codes(Path(path)), academic_year)
+    return _tikhnun_division_from(stage, set(), academic_year)
+
+
+def _detect_tikhnun_division(path: Path, academic_year: str | None = None) -> str | None:
+    """Detect which division (תיכון / חטיבת ביניים) a tikhnun planning file belongs to —
+    see _tikhnun_division_from. Fail-open (None) on any read error; a genuinely broken
+    file is the normal pipeline's problem to report, not this pre-flight check's."""
+    try:
+        return _tikhnun_division_of(load_tikhnun(str(path)), path, academic_year)
     except Exception as exc:
         logger.warning("_detect_tikhnun_division failed for %s: %s", path, exc)
         return None
@@ -5283,7 +5331,7 @@ def _collect_file_issues(
     flow; the separate tikhnun-only run mode (_classify_files's early return) always
     has tikhnun_paths non-empty, so the synthetic "missing" entry below never fires
     there."""
-    tikhnun_divisions = [_detect_tikhnun_division(p) for p in tikhnun_paths]
+    tikhnun_divisions = [_detect_tikhnun_division(p, expected_year) for p in tikhnun_paths]
     # Exactly 2 tikhnun files, one of each division — a legitimate "both divisions at
     # once" upload (mirrors the gefen split_divisions case below); never flag either
     # file's division as a mismatch in that case, regardless of the active tab.
@@ -5379,8 +5427,16 @@ def _classify_files(paths: list[Path]) -> tuple[list[Path], list[Path], str | No
     return gefen, finance_list, finance_type, tikhnun_paths
 
 
-def _assign_tikhnun_pair(td0: dict, td1: dict) -> tuple[dict | None, dict | None]:
-    """Assign two loaded tikhnun dicts to (tikkon, beinayim) based on school_stage."""
+def _assign_tikhnun_pair(td0: dict, td1: dict, paths: list | None = None,
+                         academic_year: str | None = None) -> tuple[dict | None, dict | None]:
+    """Assign two loaded tikhnun dicts to (tikkon, beinayim): by _tikhnun_division_of when the
+    two files come out as one of each division (a combined "שלב מוסד" on both), else by
+    school_stage as before."""
+    if paths and len(paths) == 2:
+        d0 = _tikhnun_division_of(td0, paths[0], academic_year)
+        d1 = _tikhnun_division_of(td1, paths[1], academic_year)
+        if {d0, d1} == {"tikkon", "beinayim"}:
+            return (td0, td1) if d0 == "tikkon" else (td1, td0)
     tikkon, beinayim = None, None
     for td in (td0, td1):
         if td.get("school_stage") == "תיכון":

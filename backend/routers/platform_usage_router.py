@@ -3,7 +3,8 @@ alerts before a limit is reached, and the weekly manual check (Supabase egress +
 which no API exposes) that Claude records from the owner's screenshots.
 
 Cron: pg_cron `platform-hourly-tick` calls POST /platform/hourly-tick every hour; the code decides
-by Israel time what is due (daily check at 07:00 Sun-Thu, manual-check reminders at 09/12/15)."""
+by Israel time what is due (a database memory sample every hour, daily check at 07:00 Sun-Thu,
+evening memory check at 18:00 Sun-Thu, manual-check reminders at 09/12/15)."""
 import logging
 import os
 import re
@@ -36,6 +37,8 @@ RENDER_OVERAGE_PER_GB = 0.15
 
 WORKDAYS = {6, 0, 1, 2, 3}  # Python weekday(): Sun=6, Mon=0 … Thu=3
 DAILY_CHECK_HOUR = 7
+EVENING_CHECK_HOUR = 18
+EVENING_CHECK_LAST_HOUR = 21
 MANUAL_REMINDER_HOURS = (9, 12, 15)
 RESEND_ALERT_LEVELS = (70, 85, 95)
 EMAIL_LOG_RETENTION_DAYS = 400
@@ -128,6 +131,111 @@ def _resend_section(db, settings: dict, now: datetime) -> dict:
 _METRIC_RE = re.compile(r"^(node_memory_(?:MemTotal|MemAvailable|SwapTotal|SwapFree|Committed_AS)_bytes)\{[^}]*\}\s+(\S+)", re.M)
 
 
+def _db_memory() -> dict | None:
+    """Database server memory (the same numbers as the dashboard's "Memory commitment" chart).
+    Never raises."""
+    try:
+        url, key = _env("SUPABASE_URL"), _env("SUPABASE_SERVICE_ROLE_KEY")
+        resp = httpx.get(f"{url}/customer/v1/privileged/metrics", auth=("service_role", key), timeout=15)
+        resp.raise_for_status()
+        m = {name: float(val) for name, val in _METRIC_RE.findall(resp.text)}
+        total = m.get("node_memory_MemTotal_bytes")
+        committed = m.get("node_memory_Committed_AS_bytes")
+        if not total or committed is None:
+            return None
+        # Supabase marks SEVERE above 90% of physical RAM plus 1 GiB.
+        severe_at = 0.9 * total + 1024 ** 3
+        return {
+            "total_bytes": total,
+            "available_bytes": m.get("node_memory_MemAvailable_bytes"),
+            "swap_used_bytes": (m.get("node_memory_SwapTotal_bytes") or 0) - (m.get("node_memory_SwapFree_bytes") or 0),
+            "committed_bytes": committed, "severe_at_bytes": severe_at,
+            "commit_pct_of_severe": round(committed * 100 / severe_at, 1),
+        }
+    except Exception as exc:
+        logger.warning("platform usage: supabase memory metrics failed (non-fatal): %s", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Memory history — Committed_AS creeps up between restarts (55% → 88% of SEVERE in 5 weeks after
+# the 16/11 upgrade, with flat load), so it is sampled hourly to see the rate and warn days ahead.
+# ---------------------------------------------------------------------------
+
+MEMORY_RETENTION_DAYS = 400
+MEMORY_TREND_DAYS = 7
+MEMORY_DAILY_DAYS = 14
+MEMORY_RESTART_DROP_PCT = 10   # a drop this large between two samples = the server was restarted
+MEMORY_PROJECTION_DAYS = 3     # warn when SEVERE is projected within this many days
+MEMORY_PROJECTION_MIN_DAYS = 3  # ...but only with this much history since the last restart
+MEMORY_ALERT_LEVELS = (75, 85, 95)
+
+
+def _sample_pct(s: dict) -> float:
+    return s["committed_bytes"] * 100 / s["severe_at_bytes"]
+
+
+def _sample_time(s: dict) -> datetime:
+    return datetime.fromisoformat(str(s["taken_at"]).replace("Z", "+00:00"))
+
+
+def _memory_samples(db, days: int) -> list:
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        return (db.table("platform_memory_samples").select("taken_at, committed_bytes, severe_at_bytes")
+                .gte("taken_at", since).order("taken_at").execute().data or [])
+    except Exception as exc:
+        logger.warning("platform usage: memory samples read failed (non-fatal): %s", exc)
+        return []
+
+
+def _record_memory_sample(db, mem: dict | None) -> None:
+    if not mem:
+        return
+    try:
+        db.table("platform_memory_samples").insert({
+            "committed_bytes": int(mem["committed_bytes"]), "severe_at_bytes": int(mem["severe_at_bytes"]),
+            "total_bytes": int(mem["total_bytes"]),
+            "available_bytes": int(mem["available_bytes"]) if mem.get("available_bytes") is not None else None,
+            "swap_used_bytes": int(mem["swap_used_bytes"]),
+        }).execute()
+    except Exception as exc:
+        logger.warning("platform usage: memory sample insert failed (non-fatal): %s", exc)
+
+
+def memory_trend(samples: list, now: datetime) -> dict:
+    """Pure: samples (oldest first) → today's change, daily rate since the last restart, days to SEVERE."""
+    if not samples:
+        return {}
+    pcts = [_sample_pct(s) for s in samples]
+    restart_at, start = None, 0
+    for i in range(1, len(samples)):
+        if pcts[i - 1] - pcts[i] >= MEMORY_RESTART_DROP_PCT:
+            restart_at, start = samples[i]["taken_at"], i
+    out: dict = {"current_pct": round(pcts[-1], 1), "last_restart_at": restart_at}
+    today = now.astimezone(IL_TZ).date()
+    today_idx = [i for i in range(start, len(samples)) if _sample_time(samples[i]).astimezone(IL_TZ).date() == today]
+    if today_idx:
+        out["today_change_pct"] = round(pcts[-1] - pcts[today_idx[0]], 1)
+    span_days = (_sample_time(samples[-1]) - _sample_time(samples[start])).total_seconds() / 86400
+    out["history_days"] = round(span_days, 1)
+    if span_days >= 0.5:
+        rate = (pcts[-1] - pcts[start]) / span_days
+        out["rate_per_day"] = round(rate, 2)
+        if rate > 0 and pcts[-1] < 100:
+            out["days_to_severe"] = round((100 - pcts[-1]) / rate, 1)
+    return out
+
+
+def memory_daily_max(samples: list) -> list:
+    """Pure: [{date (Israel), max_pct}] per day, oldest first."""
+    by_day: dict = {}
+    for s in samples:
+        d = _sample_time(s).astimezone(IL_TZ).date().isoformat()
+        by_day[d] = max(by_day.get(d, 0), _sample_pct(s))
+    return [{"date": d, "max_pct": round(v, 1)} for d, v in sorted(by_day.items())]
+
+
 def _supabase_section(db) -> dict:
     out: dict = {"usage_url": SUPABASE_USAGE_URL}
     try:
@@ -140,26 +248,14 @@ def _supabase_section(db) -> dict:
     except Exception as exc:
         logger.warning("platform usage: supabase stats failed (non-fatal): %s", exc)
         out["stats_error"] = True
-    # Database server memory (the same numbers as the dashboard's "Memory commitment" chart).
-    try:
-        url, key = _env("SUPABASE_URL"), _env("SUPABASE_SERVICE_ROLE_KEY")
-        resp = httpx.get(f"{url}/customer/v1/privileged/metrics", auth=("service_role", key), timeout=15)
-        resp.raise_for_status()
-        m = {name: float(val) for name, val in _METRIC_RE.findall(resp.text)}
-        total = m.get("node_memory_MemTotal_bytes")
-        committed = m.get("node_memory_Committed_AS_bytes")
-        if total and committed is not None:
-            # Supabase marks SEVERE above 90% of physical RAM plus 1 GiB.
-            severe_at = 0.9 * total + 1024 ** 3
-            out["memory"] = {
-                "total_bytes": total,
-                "available_bytes": m.get("node_memory_MemAvailable_bytes"),
-                "swap_used_bytes": (m.get("node_memory_SwapTotal_bytes") or 0) - (m.get("node_memory_SwapFree_bytes") or 0),
-                "committed_bytes": committed, "severe_at_bytes": severe_at,
-                "commit_pct_of_severe": round(committed * 100 / severe_at, 1),
-            }
-    except Exception as exc:
-        logger.warning("platform usage: supabase memory metrics failed (non-fatal): %s", exc)
+    mem = _db_memory()
+    if mem:
+        out["memory"] = mem
+        now = datetime.now(timezone.utc)
+        samples = _memory_samples(db, MEMORY_DAILY_DAYS)
+        week = [s for s in samples if _sample_time(s) >= now - timedelta(days=MEMORY_TREND_DAYS)]
+        out["memory"]["trend"] = memory_trend(week, now)
+        out["memory"]["daily_max"] = memory_daily_max(samples)
     # API requests per day — a proxy for how fast log ingestion grows.
     try:
         ref = re.sub(r"^https://([^.]+)\..*$", r"\1", _env("SUPABASE_URL"))
@@ -298,6 +394,37 @@ def update_settings(body: PlatformSettingsIn, user: Annotated[dict, Depends(get_
 # Daily automatic check
 # ---------------------------------------------------------------------------
 
+RESTART_ADVICE = "מומלץ לאתחל את שרת המסד אחרי שעות העבודה (Supabase ← Project Settings ← General ← Restart project)."
+
+
+def _memory_issues(mem: dict | None) -> list[dict]:
+    if not mem:
+        return []
+    pct = mem["commit_pct_of_severe"]
+    trend = mem.get("trend") or {}
+    pace = ""
+    if trend.get("rate_per_day") is not None:
+        pace = f" קצב: {trend['rate_per_day']:+}% ביום"
+        if trend.get("days_to_severe") is not None:
+            pace += f", צפי לחציית הסף בעוד כ-{trend['days_to_severe']} ימים"
+        pace += "."
+    issues = []
+    if mem["committed_bytes"] >= mem["severe_at_bytes"]:
+        issues.append({"key": "supabase-memory", "level": 100,
+                       "text": f"Supabase: הזיכרון של שרת המסד במצב SEVERE ({mem['committed_bytes'] / 1024 ** 3:.2f}GB מובטחים, הסף {mem['severe_at_bytes'] / 1024 ** 3:.2f}GB) — סיכון לקריסה.{pace} {RESTART_ADVICE} אם הנתון חוזר לסף מהר — לשדרג את ה-Compute."})
+    else:
+        reached = [lvl for lvl in MEMORY_ALERT_LEVELS if pct >= lvl]
+        if reached:
+            issues.append({"key": "supabase-memory", "level": reached[-1],
+                           "text": f"Supabase: הזיכרון של שרת המסד מתקרב לסף SEVERE ({pct}% מהסף).{pace} {RESTART_ADVICE}"})
+    days = trend.get("days_to_severe")
+    if (days is not None and days < MEMORY_PROJECTION_DAYS
+            and (trend.get("history_days") or 0) >= MEMORY_PROJECTION_MIN_DAYS and pct < 100):
+        issues.append({"key": "supabase-memory-projection", "level": 1,
+                       "text": f"Supabase: בקצב הנוכחי ({trend['rate_per_day']:+}% ביום) הזיכרון של שרת המסד יחצה את סף SEVERE בעוד כ-{days} ימים (כעת {pct}%). {RESTART_ADVICE}"})
+    return issues
+
+
 def _evaluate(resend: dict, supabase: dict, render: dict) -> list[dict]:
     """Each issue: {key, level, text}. `key` + `level` dedupe alerts (see _run_daily_check)."""
     issues = []
@@ -316,17 +443,67 @@ def _evaluate(resend: dict, supabase: dict, render: dict) -> list[dict]:
         issues.append({"key": "supabase-storage", "level": 70, "text": f"Supabase: נפח הקבצים הגיע ל-{supabase['storage_bytes'] / 1024 ** 3:.1f}GB מתוך 100GB."})
     if supabase.get("connections") and supabase.get("max_connections") and supabase["connections"] >= 0.8 * supabase["max_connections"]:
         issues.append({"key": "supabase-connections", "level": 80, "text": f"Supabase: {supabase['connections']} חיבורים פתוחים מתוך {supabase['max_connections']}."})
-    mem = supabase.get("memory")
-    if mem and mem["committed_bytes"] >= mem["severe_at_bytes"]:
-        issues.append({"key": "supabase-memory", "level": 100,
-                       "text": f"Supabase: הזיכרון של שרת המסד במצב SEVERE ({mem['committed_bytes'] / 1024 ** 3:.2f}GB מובטחים, הסף {mem['severe_at_bytes'] / 1024 ** 3:.2f}GB) — סיכון לקריסה. יש לשדרג את ה-Compute."})
-    elif mem and mem["committed_bytes"] >= 0.85 * mem["severe_at_bytes"]:
-        issues.append({"key": "supabase-memory", "level": 85,
-                       "text": f"Supabase: הזיכרון של שרת המסד מתקרב לסף SEVERE ({mem['commit_pct_of_severe']}% מהסף)."})
+    issues += _memory_issues(supabase.get("memory"))
     if render.get("projected_overage_usd", 0) > 10:
         issues.append({"key": f"render-bandwidth:{date.today().strftime('%Y-%m')}", "level": 1,
                        "text": f"Render: צפי תעבורה {render['projected_gb']}GB החודש — חריגה צפויה בעלות כ-${render['projected_overage_usd']} (לא משבית)."})
     return issues
+
+
+# Issues that come and go (a restart clears memory): once resolved they may alert again.
+RECURRING_KEYS = ("supabase-memory", "supabase-memory-projection", "supabase-connections")
+
+
+def _new_alerts(state: dict, issues: list[dict], supabase: dict) -> tuple[list[dict], dict]:
+    """Pure: which issues weren't alerted yet at their level, and the updated state. A recurring
+    issue is cleared only when it was actually measured — a failed metrics read must not clear it,
+    or the next successful read would alert the same level again."""
+    state = dict(state or {})
+    new_issues = [i for i in issues if state.get(i["key"], 0) < i["level"]]
+    for i in issues:
+        state[i["key"]] = max(state.get(i["key"], 0), i["level"])
+    measured = {"supabase-memory": bool(supabase.get("memory")),
+                "supabase-memory-projection": bool(supabase.get("memory")),
+                "supabase-connections": supabase.get("connections") is not None}
+    for k in RECURRING_KEYS:
+        if k in state and measured[k] and not any(i["key"] == k for i in issues):
+            state.pop(k)
+    return new_issues, state
+
+
+def _send_alerts(db, new_issues: list[dict], heading: str) -> None:
+    if not new_issues:
+        return
+    lines = "".join(f"<li style='margin-bottom:6px'>{i['text']}</li>" for i in new_issues)
+    html = (f"<div dir='rtl' style='font-family:Arial,sans-serif;font-size:14px;color:#1e293b'>"
+            f"<p><b>{heading}</b></p><ul>{lines}</ul>"
+            f"<p><a href='{APP_URL}/super-admin?tab=usage'>למסך שימוש ומכסות</a></p></div>")
+    # Raises on failure: nothing is recorded, so hourly-tick retries within the hour.
+    _send_simple_email(ALERT_EMAIL, "⚠️ גפן AI — התראת קיבולת", html, raise_errors=True)
+    try:
+        admins = db.table("profiles").select("id").eq("is_superadmin", True).execute().data or []
+        if admins:
+            db.table("notifications").insert([{
+                "recipient_id": a["id"], "type": "platform_usage_alert",
+                "data": {"title": "התראת קיבולת: " + new_issues[0]["text"]
+                         + (f" (ועוד {len(new_issues) - 1})" if len(new_issues) > 1 else ""),
+                         "deeplink": "/super-admin?tab=usage"},
+            } for a in admins]).execute()
+    except Exception as exc:
+        logger.warning("platform check: notification insert failed (non-fatal): %s", exc)
+
+
+def _run_evening_check(db) -> dict:
+    """18:00 Sun–Thu: database memory + connections only, so a problem leaves a whole evening to
+    restart instead of the morning before work. Shares alert_state with the morning check."""
+    settings = _settings(db)
+    supabase = _supabase_section(db)
+    issues = [i for i in _evaluate({}, supabase, {}) if i["key"] in RECURRING_KEYS]
+    new_issues, state = _new_alerts(settings.get("alert_state"), issues, supabase)
+    _send_alerts(db, new_issues, "בדיקת הערב של גפן AI מצאה דברים שדורשים תשומת לב (יש ערב שלם לטפל בהם):")
+    result = {"issues": issues, "alerted": [i["key"] for i in new_issues], "at": datetime.now(timezone.utc).isoformat()}
+    db.table("platform_settings").update({"alert_state": state, "last_evening_check_at": result["at"]}).eq("id", 1).execute()
+    return result
 
 
 def _run_daily_check(db) -> dict:
@@ -334,37 +511,18 @@ def _run_daily_check(db) -> dict:
     now = _now_il()
     resend, supabase, render = _resend_section(db, settings, now), _supabase_section(db), _render_section(settings, now)
     issues = _evaluate(resend, supabase, render)
-    state = dict(settings.get("alert_state") or {})
-    new_issues = [i for i in issues if state.get(i["key"], 0) < i["level"]]
-    for i in issues:
-        state[i["key"]] = max(state.get(i["key"], 0), i["level"])
-    # A resolved memory/connection issue may alert again if it comes back.
-    for k in ("supabase-memory", "supabase-connections"):
-        if k in state and not any(i["key"] == k for i in issues):
-            state.pop(k)
-    if new_issues:
-        lines = "".join(f"<li style='margin-bottom:6px'>{i['text']}</li>" for i in new_issues)
-        html = (f"<div dir='rtl' style='font-family:Arial,sans-serif;font-size:14px;color:#1e293b'>"
-                f"<p><b>הבדיקה היומית של גפן AI מצאה דברים שדורשים תשומת לב:</b></p><ul>{lines}</ul>"
-                f"<p><a href='{APP_URL}/super-admin?tab=usage'>למסך שימוש ומכסות</a></p></div>")
-        # Raises on failure: nothing is recorded, so hourly-tick retries within the hour.
-        _send_simple_email(ALERT_EMAIL, "⚠️ גפן AI — התראת קיבולת", html, raise_errors=True)
-        try:
-            admins = db.table("profiles").select("id").eq("is_superadmin", True).execute().data or []
-            if admins:
-                db.table("notifications").insert([{
-                    "recipient_id": a["id"], "type": "platform_usage_alert",
-                    "data": {"title": "התראת קיבולת: " + new_issues[0]["text"]
-                             + (f" (ועוד {len(new_issues) - 1})" if len(new_issues) > 1 else ""),
-                             "deeplink": "/super-admin?tab=usage"},
-                } for a in admins]).execute()
-        except Exception as exc:
-            logger.warning("platform daily check: notification insert failed (non-fatal): %s", exc)
+    new_issues, state = _new_alerts(settings.get("alert_state"), issues, supabase)
+    _send_alerts(db, new_issues, "הבדיקה היומית של גפן AI מצאה דברים שדורשים תשומת לב:")
     try:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=EMAIL_LOG_RETENTION_DAYS)).isoformat()
         db.table("email_send_log").delete().lt("sent_at", cutoff).execute()
     except Exception as exc:
         logger.warning("platform daily check: email_send_log prune failed (non-fatal): %s", exc)
+    try:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=MEMORY_RETENTION_DAYS)).isoformat()
+        db.table("platform_memory_samples").delete().lt("taken_at", cutoff).execute()
+    except Exception as exc:
+        logger.warning("platform daily check: memory samples prune failed (non-fatal): %s", exc)
     result = {"issues": issues, "alerted": [i["key"] for i in new_issues], "at": datetime.now(timezone.utc).isoformat()}
     db.table("platform_settings").update({
         "alert_state": state, "last_daily_check_at": result["at"], "last_daily_check_result": result,
@@ -458,16 +616,22 @@ def hourly_tick(request: Request):
     db = get_admin_client()
     now = _now_il()
     out: dict = {}
-    # From 07:00 on, until it has run today — a tick missed (deploy) or failed (email) is retried.
-    if now.weekday() in WORKDAYS and now.hour >= DAILY_CHECK_HOUR:
-        settings = _settings(db)
-        last = settings.get("last_daily_check_at")
+    # Every hour, every day: one sample (the checks below read it as part of the trend).
+    _record_memory_sample(db, _db_memory())
+    # From 07:00 / 18:00 on, until it has run today — a tick missed (deploy) or failed (email) is retried.
+    # The evening check gives up at 22:00 rather than email in the middle of the night.
+    for field, first, last_hour, run, name in (
+            ("last_daily_check_at", DAILY_CHECK_HOUR, 23, _run_daily_check, "daily_check"),
+            ("last_evening_check_at", EVENING_CHECK_HOUR, EVENING_CHECK_LAST_HOUR, _run_evening_check, "evening_check")):
+        if now.weekday() not in WORKDAYS or not first <= now.hour <= last_hour:
+            continue
+        last = _settings(db).get(field)
         if not last or datetime.fromisoformat(last).astimezone(IL_TZ).date() != now.date():
             try:
-                out["daily_check"] = _run_daily_check(db)
+                out[name] = run(db)
             except Exception as exc:
-                logger.error("platform hourly tick: daily check failed: %s", exc, exc_info=True)
-                out["daily_check"] = {"error": str(exc)}
+                logger.error("platform hourly tick: %s failed: %s", name, exc, exc_info=True)
+                out[name] = {"error": str(exc)}
     try:
         out["manual_reminder"] = _run_manual_reminder(db, now)
     except Exception as exc:

@@ -132,6 +132,35 @@ function OrgTable({ resend }) {
   );
 }
 
+const signed = n => `${n > 0 ? "+" : ""}${n}%`;
+
+function MemoryTrend({ trend, dailyMax }) {
+  if (!trend || trend.current_pct == null) return null;
+  const parts = [];
+  if (trend.today_change_pct != null) parts.push(`היום: ${signed(trend.today_change_pct)}`);
+  if (trend.rate_per_day != null) parts.push(`ממוצע: ${signed(trend.rate_per_day)} ביום`);
+  if (trend.days_to_severe != null) parts.push(`צפי לסף: בעוד כ-${trend.days_to_severe} ימים`);
+  return (
+    <div className="mb-4 -mt-2">
+      {parts.length > 0 ? (
+        <p className="text-xs text-slate-600 tabular-nums">{parts.join(" · ")}</p>
+      ) : (
+        <p className="text-xs text-slate-400">המגמה תוצג אחרי כמה שעות של מדידה (נמדד כל שעה)</p>
+      )}
+      {trend.last_restart_at && <p className="text-xs text-slate-500">אתחול אחרון זוהה ב-{dateTimeIL(trend.last_restart_at)}</p>}
+      {dailyMax?.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 mt-2 text-xs" aria-label="שיא יומי של זיכרון שרת המסד">
+          {dailyMax.map(d => (
+            <span key={d.date} className="rounded-lg bg-slate-50 px-2 py-1 tabular-nums" style={{ color: barColor(d.max_pct) }}>
+              {dateIL(d.date)}: {d.max_pct}%
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function SupabaseCard({ supabase }) {
   const mem = supabase.memory;
   const reqs = supabase.requests_per_day || [];
@@ -147,12 +176,15 @@ function SupabaseCard({ supabase }) {
         </>
       )}
       {mem ? (
-        <Meter
-          label="זיכרון שרת המסד (מתוך הסף שבו Supabase מתריעים SEVERE)"
-          valueText={`${gb(mem.committed_bytes)} מתוך ${gb(mem.severe_at_bytes)} (${mem.commit_pct_of_severe}%)`}
-          pct={mem.commit_pct_of_severe}
-          hint={`זיכרון פיזי: ${mb(mem.total_bytes)} · Swap בשימוש: ${mb(mem.swap_used_bytes)}${mem.commit_pct_of_severe >= 100 ? " — מעל הסף: סיכון לקריסה, יש לשדרג את ה-Compute" : ""}`}
-        />
+        <>
+          <Meter
+            label="זיכרון שרת המסד (מתוך הסף שבו Supabase מתריעים SEVERE)"
+            valueText={`${gb(mem.committed_bytes)} מתוך ${gb(mem.severe_at_bytes)} (${mem.commit_pct_of_severe}%)`}
+            pct={mem.commit_pct_of_severe}
+            hint={`זיכרון פיזי: ${mb(mem.total_bytes)} · Swap בשימוש: ${mb(mem.swap_used_bytes)}${mem.commit_pct_of_severe >= 100 ? " — מעל הסף: סיכון לקריסה, מומלץ לאתחל את שרת המסד אחרי שעות העבודה" : ""}`}
+          />
+          <MemoryTrend trend={mem.trend} dailyMax={mem.daily_max} />
+        </>
       ) : (
         <p className="text-xs text-slate-400 mb-4">נתוני הזיכרון לא זמינים כרגע</p>
       )}

@@ -160,3 +160,88 @@ def test_failed_alert_email_is_retried_not_marked_sent(monkeypatch):
 def test_render_timestamps_use_z_suffix():
     # Render's metrics API answers 400 to "+00:00" offsets.
     assert pu._render_ts(_il(2026, 11, 1, 0)) == "2026-10-31T22:00:00Z"
+
+
+# --- Database memory: hourly samples, trend, evening check -----------------------------------
+
+SEVERE = 2_800_000_000
+
+
+def _sample(iso, pct):
+    return {"taken_at": iso, "committed_bytes": int(SEVERE * pct / 100), "severe_at_bytes": SEVERE}
+
+
+def _mem(pct, trend=None):
+    return {"committed_bytes": SEVERE * pct / 100, "severe_at_bytes": SEVERE,
+            "commit_pct_of_severe": pct, "trend": trend or {}}
+
+
+def test_memory_trend_rate_today_and_days_to_severe():
+    samples = [_sample("2026-12-20T05:00:00+00:00", 85), _sample("2026-12-23T05:00:00+00:00", 88),
+               _sample("2026-12-23T17:00:00+00:00", 88.5)]
+    t = pu.memory_trend(samples, datetime(2026, 12, 23, 18, tzinfo=pu.timezone.utc))
+    assert t["current_pct"] == 88.5 and t["today_change_pct"] == 0.5
+    assert t["rate_per_day"] == pytest.approx(1.0)   # 85 → 88.5 in 3.5 days
+    assert t["days_to_severe"] == pytest.approx(11.5)
+    assert t["last_restart_at"] is None
+
+
+def test_memory_trend_starts_over_after_a_restart():
+    samples = [_sample("2026-12-21T05:00:00+00:00", 80), _sample("2026-12-23T19:00:00+00:00", 88),
+               _sample("2026-12-23T20:00:00+00:00", 55), _sample("2026-12-24T20:00:00+00:00", 56)]
+    t = pu.memory_trend(samples, datetime(2026, 12, 24, 21, tzinfo=pu.timezone.utc))
+    assert t["last_restart_at"] == "2026-12-23T20:00:00+00:00"
+    assert t["rate_per_day"] == pytest.approx(1.0) and t["history_days"] == 1.0
+
+
+def test_memory_daily_max_by_israel_day():
+    rows = pu.memory_daily_max([_sample("2026-12-22T22:30:00+00:00", 80),   # 23/12 00:30 Israel
+                                _sample("2026-12-22T20:00:00+00:00", 70),
+                                _sample("2026-12-22T10:00:00+00:00", 75)])
+    assert rows == [{"date": "2026-12-22", "max_pct": 75.0}, {"date": "2026-12-23", "max_pct": 80.0}]
+
+
+@pytest.mark.parametrize("pct,level", [(70, None), (76, 75), (88, 85), (97, 95), (101, 100)])
+def test_memory_alert_levels(pct, level):
+    issues = [i for i in pu._memory_issues(_mem(pct)) if i["key"] == "supabase-memory"]
+    assert (issues[0]["level"] if issues else None) == level
+
+
+def test_memory_projection_needs_history_and_a_close_date():
+    close = {"rate_per_day": 4, "days_to_severe": 2, "history_days": 4}
+    assert any(i["key"] == "supabase-memory-projection" for i in pu._memory_issues(_mem(70, close)))
+    young = dict(close, history_days=1)
+    assert not any(i["key"] == "supabase-memory-projection" for i in pu._memory_issues(_mem(70, young)))
+    far = dict(close, days_to_severe=10)
+    assert not any(i["key"] == "supabase-memory-projection" for i in pu._memory_issues(_mem(70, far)))
+
+
+def test_evening_and_morning_share_alerts_and_a_restart_rearms_them(monkeypatch):
+    db = FakeDb({"platform_settings": [{"id": 1, "alert_state": {}}], "profiles": [], "notifications": []})
+    emails = []
+    monkeypatch.setattr(pu, "_send_simple_email", lambda to, subj, html, **_k: emails.append(html))
+    monkeypatch.setattr(pu, "_resend_section", lambda *_a: {})
+    monkeypatch.setattr(pu, "_render_section", lambda *_a: {})
+    monkeypatch.setattr(pu, "_supabase_section", lambda *_a: {"memory": _mem(88), "db_bytes": 7 * 1024 ** 3})
+    pu._run_evening_check(db)
+    assert len(emails) == 1 and "בדיקת הערב" in emails[0] and "8GB" not in emails[0]   # memory only
+    pu._run_daily_check(db)   # same memory level next morning: only the new DB-size issue
+    assert len(emails) == 2 and "SEVERE" not in emails[1]
+    monkeypatch.setattr(pu, "_supabase_section", lambda *_a: {"memory": _mem(55)})
+    pu._run_evening_check(db)   # restarted → cleared
+    monkeypatch.setattr(pu, "_supabase_section", lambda *_a: {"memory": _mem(86)})
+    pu._run_evening_check(db)
+    assert len(emails) == 3
+
+
+def test_failed_memory_read_does_not_rearm_the_alert(monkeypatch):
+    db = FakeDb({"platform_settings": [{"id": 1, "alert_state": {}}], "profiles": [], "notifications": []})
+    emails = []
+    monkeypatch.setattr(pu, "_send_simple_email", lambda to, subj, html, **_k: emails.append(html))
+    monkeypatch.setattr(pu, "_supabase_section", lambda *_a: {"memory": _mem(88)})
+    pu._run_evening_check(db)
+    monkeypatch.setattr(pu, "_supabase_section", lambda *_a: {})   # metrics endpoint failed
+    pu._run_evening_check(db)
+    monkeypatch.setattr(pu, "_supabase_section", lambda *_a: {"memory": _mem(88)})
+    pu._run_evening_check(db)
+    assert len(emails) == 1

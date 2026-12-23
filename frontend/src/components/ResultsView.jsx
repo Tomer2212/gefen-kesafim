@@ -774,6 +774,16 @@ function YozmaDualDialog({ tikkonLabel, beinayimLabel, targetYear, onAnswer, onC
 // Tikhnun tab content components
 // ---------------------------------------------------------------------------
 
+// A division's title in a two-plan result. "שלב מוסד" is the whole institution's stage, so a
+// combined one ('חט"ב + עליונה') is the same on both plans — then the division the server
+// assigned the plan to (by its report codes) names it instead.
+const COMBINED_STAGE_LABELS = { tikkon: "חטיבה עליונה", beinayim: "חטיבת ביניים" };
+function dualLabel(tikhnun, division) {
+  const stage = tikhnun?.school_stage;
+  if (!stage || (stage !== "תיכון" && stage.includes("עליונה"))) return COMBINED_STAGE_LABELS[division];
+  return stage;
+}
+
 function DualTikhnunSection({ label, children }) {
   return (
     <div className="flex flex-col gap-4">
@@ -2759,8 +2769,8 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
           targetYear={yozmaDialogTargetYear}
           divisionLabel={
             yozmaDualPending === "tikkon"
-              ? (tikhnunTikkon?.school_stage ?? "חטיבה עליונה")
-              : (tikhnunBeinayim?.school_stage ?? "חטיבת ביניים")
+              ? dualLabel(tikhnunTikkon, "tikkon")
+              : dualLabel(tikhnunBeinayim, "beinayim")
           }
           onAnswer={handleYozmaAnswer}
           onCancel={() => { setShowYozmaDialog(false); setYozmaDualPending(null); }}
@@ -2768,8 +2778,8 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
       )}
       {showYozmaDialog && isDualTikhnun && yozmaDualPending === "both" && (
         <YozmaDualDialog
-          tikkonLabel={tikhnunTikkon?.school_stage ?? "חטיבה עליונה"}
-          beinayimLabel={tikhnunBeinayim?.school_stage ?? "חטיבת ביניים"}
+          tikkonLabel={dualLabel(tikhnunTikkon, "tikkon")}
+          beinayimLabel={dualLabel(tikhnunBeinayim, "beinayim")}
           targetYear={yozmaDialogTargetYear}
           onAnswer={handleDualYozmaAnswer}
           onCancel={() => { setShowYozmaDialog(false); setYozmaDualPending(null); }}
@@ -2880,12 +2890,12 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
             <div className="flex flex-col gap-24">
               <UnknownCodesNotice codes={unknownCodes} />
               {tikhnunTikkon && (
-                <DualTikhnunSection label={tikhnunTikkon.school_stage}>
+                <DualTikhnunSection label={dualLabel(tikhnunTikkon, "tikkon")}>
                   <SikarTab tikhnun={tikhnunTikkon} activeBudgetName={activeBudgetNameTikkon} setActiveBudgetName={setActiveBudgetNameTikkon} />
                 </DualTikhnunSection>
               )}
               {tikhnunBeinayim && (
-                <DualTikhnunSection label={tikhnunBeinayim.school_stage}>
+                <DualTikhnunSection label={dualLabel(tikhnunBeinayim, "beinayim")}>
                   <SikarTab tikhnun={tikhnunBeinayim} activeBudgetName={activeBudgetNameBeinayim} setActiveBudgetName={setActiveBudgetNameBeinayim} />
                 </DualTikhnunSection>
               )}
@@ -2974,8 +2984,8 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
           const { tikkon, beinayim } = splitByDivision(result.rows_gefen_rejected ?? []);
           return (
             <div className="flex flex-col gap-24">
-              {tikhnunTikkon   && <DualTikhnunSection label={tikhnunTikkon.school_stage}><RejectedTab result={result} rows={tikkon} tikhnun={tikhnunTikkon} /></DualTikhnunSection>}
-              {tikhnunBeinayim && <DualTikhnunSection label={tikhnunBeinayim.school_stage}><RejectedTab result={result} rows={beinayim} tikhnun={tikhnunBeinayim} /></DualTikhnunSection>}
+              {tikhnunTikkon   && <DualTikhnunSection label={dualLabel(tikhnunTikkon, "tikkon")}><RejectedTab result={result} rows={tikkon} tikhnun={tikhnunTikkon} /></DualTikhnunSection>}
+              {tikhnunBeinayim && <DualTikhnunSection label={dualLabel(tikhnunBeinayim, "beinayim")}><RejectedTab result={result} rows={beinayim} tikhnun={tikhnunBeinayim} /></DualTikhnunSection>}
             </div>
           );
         })()}
@@ -2984,16 +2994,16 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
           const { tikkon, beinayim } = splitByDivision(result.rows_gefen_no_pdf ?? []);
           return (
             <div className="flex flex-col gap-24">
-              {tikhnunTikkon   && <DualTikhnunSection label={tikhnunTikkon.school_stage}><NoPdfTab result={result} rows={tikkon}   tikhnun={tikhnunTikkon} /></DualTikhnunSection>}
-              {tikhnunBeinayim && <DualTikhnunSection label={tikhnunBeinayim.school_stage}><NoPdfTab result={result} rows={beinayim} tikhnun={tikhnunBeinayim} /></DualTikhnunSection>}
+              {tikhnunTikkon   && <DualTikhnunSection label={dualLabel(tikhnunTikkon, "tikkon")}><NoPdfTab result={result} rows={tikkon}   tikhnun={tikhnunTikkon} /></DualTikhnunSection>}
+              {tikhnunBeinayim && <DualTikhnunSection label={dualLabel(tikhnunBeinayim, "beinayim")}><NoPdfTab result={result} rows={beinayim} tikhnun={tikhnunBeinayim} /></DualTikhnunSection>}
             </div>
           );
         })()}
         {activeTab === "kvua" && !isDualTikhnun && <KvuaTab tikhnun={hasTikhnun ? tikhnun : null} activeBudgetName={activeBudgetName} setActiveBudgetName={setActiveBudgetName} />}
         {activeTab === "kvua" && isDualTikhnun && (
           <div className="flex flex-col gap-24">
-            {tikhnunTikkon   && <DualTikhnunSection label={tikhnunTikkon.school_stage}><KvuaTab tikhnun={tikhnunTikkon} activeBudgetName={activeBudgetNameTikkon} setActiveBudgetName={setActiveBudgetNameTikkon} /></DualTikhnunSection>}
-            {tikhnunBeinayim && <DualTikhnunSection label={tikhnunBeinayim.school_stage}><KvuaTab tikhnun={tikhnunBeinayim} activeBudgetName={activeBudgetNameBeinayim} setActiveBudgetName={setActiveBudgetNameBeinayim} /></DualTikhnunSection>}
+            {tikhnunTikkon   && <DualTikhnunSection label={dualLabel(tikhnunTikkon, "tikkon")}><KvuaTab tikhnun={tikhnunTikkon} activeBudgetName={activeBudgetNameTikkon} setActiveBudgetName={setActiveBudgetNameTikkon} /></DualTikhnunSection>}
+            {tikhnunBeinayim && <DualTikhnunSection label={dualLabel(tikhnunBeinayim, "beinayim")}><KvuaTab tikhnun={tikhnunBeinayim} activeBudgetName={activeBudgetNameBeinayim} setActiveBudgetName={setActiveBudgetNameBeinayim} /></DualTikhnunSection>}
           </div>
         )}
         {activeTab === "partial" && !isDualTikhnun && (
@@ -3002,8 +3012,8 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
         )}
         {activeTab === "partial" && isDualTikhnun && (
           <div className="flex flex-col gap-24">
-            {tikhnunTikkon   && <DualTikhnunSection label={tikhnunTikkon.school_stage}><PartialTab tikhnun={tikhnunTikkon} schoolId={schoolId} division="tikkon" currentUser={currentUser} activeBudgetName={activeBudgetNameTikkon} setActiveBudgetName={setActiveBudgetNameTikkon} /></DualTikhnunSection>}
-            {tikhnunBeinayim && <DualTikhnunSection label={tikhnunBeinayim.school_stage}><PartialTab tikhnun={tikhnunBeinayim} schoolId={schoolId} division="beinayim" currentUser={currentUser} activeBudgetName={activeBudgetNameBeinayim} setActiveBudgetName={setActiveBudgetNameBeinayim} /></DualTikhnunSection>}
+            {tikhnunTikkon   && <DualTikhnunSection label={dualLabel(tikhnunTikkon, "tikkon")}><PartialTab tikhnun={tikhnunTikkon} schoolId={schoolId} division="tikkon" currentUser={currentUser} activeBudgetName={activeBudgetNameTikkon} setActiveBudgetName={setActiveBudgetNameTikkon} /></DualTikhnunSection>}
+            {tikhnunBeinayim && <DualTikhnunSection label={dualLabel(tikhnunBeinayim, "beinayim")}><PartialTab tikhnun={tikhnunBeinayim} schoolId={schoolId} division="beinayim" currentUser={currentUser} activeBudgetName={activeBudgetNameBeinayim} setActiveBudgetName={setActiveBudgetNameBeinayim} /></DualTikhnunSection>}
           </div>
         )}
         <div style={{ display: activeTab === "yozma" && !isDualTikhnun ? undefined : "none" }}>
@@ -3021,16 +3031,16 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
           />
         </div>
         <div className="flex flex-col gap-24" style={{ display: activeTab === "yozma" && isDualTikhnun ? undefined : "none" }}>
-          {tikhnunTikkon   && <DualTikhnunSection label={tikhnunTikkon.school_stage}><YozmaTab tikhnun={tikhnunTikkon} multiplier={yozmaMultiplierTikkon} autoSwitch={yozmaAutoSwitchTikkon} schoolId={schoolId} academicYear={academicYear} divisionType="tikkon" onToggleMultiplier={handleToggleMultiplierTikkon} activeBudgetName={activeBudgetNameTikkon} setActiveBudgetName={setActiveBudgetNameTikkon} onEffectiveMultiplierChange={setActiveBudgetMultiplierTikkon} /></DualTikhnunSection>}
-          {tikhnunBeinayim && <DualTikhnunSection label={tikhnunBeinayim.school_stage}><YozmaTab tikhnun={tikhnunBeinayim} multiplier={yozmaMultiplierBeinayim} autoSwitch={yozmaAutoSwitchBeinayim} schoolId={schoolId} academicYear={academicYear} divisionType="beinayim" onToggleMultiplier={handleToggleMultiplierBeinayim} activeBudgetName={activeBudgetNameBeinayim} setActiveBudgetName={setActiveBudgetNameBeinayim} onEffectiveMultiplierChange={setActiveBudgetMultiplierBeinayim} /></DualTikhnunSection>}
+          {tikhnunTikkon   && <DualTikhnunSection label={dualLabel(tikhnunTikkon, "tikkon")}><YozmaTab tikhnun={tikhnunTikkon} multiplier={yozmaMultiplierTikkon} autoSwitch={yozmaAutoSwitchTikkon} schoolId={schoolId} academicYear={academicYear} divisionType="tikkon" onToggleMultiplier={handleToggleMultiplierTikkon} activeBudgetName={activeBudgetNameTikkon} setActiveBudgetName={setActiveBudgetNameTikkon} onEffectiveMultiplierChange={setActiveBudgetMultiplierTikkon} /></DualTikhnunSection>}
+          {tikhnunBeinayim && <DualTikhnunSection label={dualLabel(tikhnunBeinayim, "beinayim")}><YozmaTab tikhnun={tikhnunBeinayim} multiplier={yozmaMultiplierBeinayim} autoSwitch={yozmaAutoSwitchBeinayim} schoolId={schoolId} academicYear={academicYear} divisionType="beinayim" onToggleMultiplier={handleToggleMultiplierBeinayim} activeBudgetName={activeBudgetNameBeinayim} setActiveBudgetName={setActiveBudgetNameBeinayim} onEffectiveMultiplierChange={setActiveBudgetMultiplierBeinayim} /></DualTikhnunSection>}
         </div>
         {activeTab === "nihul" && !isDualTikhnun && (
           <NihulTab tikhnun={hasTikhnun ? tikhnun : null} activeBudgetName={activeBudgetName} setActiveBudgetName={setActiveBudgetName} />
         )}
         {activeTab === "nihul" && isDualTikhnun && (
           <div className="flex flex-col gap-24">
-            {tikhnunTikkon   && <DualTikhnunSection label={tikhnunTikkon.school_stage}><NihulTab tikhnun={tikhnunTikkon} activeBudgetName={activeBudgetNameTikkon} setActiveBudgetName={setActiveBudgetNameTikkon} /></DualTikhnunSection>}
-            {tikhnunBeinayim && <DualTikhnunSection label={tikhnunBeinayim.school_stage}><NihulTab tikhnun={tikhnunBeinayim} activeBudgetName={activeBudgetNameBeinayim} setActiveBudgetName={setActiveBudgetNameBeinayim} /></DualTikhnunSection>}
+            {tikhnunTikkon   && <DualTikhnunSection label={dualLabel(tikhnunTikkon, "tikkon")}><NihulTab tikhnun={tikhnunTikkon} activeBudgetName={activeBudgetNameTikkon} setActiveBudgetName={setActiveBudgetNameTikkon} /></DualTikhnunSection>}
+            {tikhnunBeinayim && <DualTikhnunSection label={dualLabel(tikhnunBeinayim, "beinayim")}><NihulTab tikhnun={tikhnunBeinayim} activeBudgetName={activeBudgetNameBeinayim} setActiveBudgetName={setActiveBudgetNameBeinayim} /></DualTikhnunSection>}
           </div>
         )}
       </div>
@@ -3038,7 +3048,7 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
       {isDualTikhnun ? (
         <div className="flex flex-col gap-5">
           {tikhnunTikkon && (
-            <DualTikhnunSection label={`הורדה - ${tikhnunTikkon.school_stage}`}>
+            <DualTikhnunSection label={`הורדה - ${dualLabel(tikhnunTikkon, "tikkon")}`}>
               <TabDownloadBar
                 activeTab={activeTab}
                 runId={runId}
@@ -3055,7 +3065,7 @@ export default function ResultsView({ result, runId, onNewRun, onTikhnunUpdate =
             </DualTikhnunSection>
           )}
           {tikhnunBeinayim && (
-            <DualTikhnunSection label={`הורדה - ${tikhnunBeinayim.school_stage}`}>
+            <DualTikhnunSection label={`הורדה - ${dualLabel(tikhnunBeinayim, "beinayim")}`}>
               <TabDownloadBar
                 activeTab={activeTab}
                 runId={runId}

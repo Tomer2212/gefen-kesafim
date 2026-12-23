@@ -62,6 +62,20 @@ def test_codes_145_178_182_186_are_yesodi_beinayim_in_both_years():
             assert fng.empty and gnf.empty and division == "beinayim" and checked == 2
 
 
+def test_code_183_is_tikkon_in_both_years():
+    # Reported in Gefen files though in no code file; the user checked it (2026-12-23).
+    from logic.reconciler import _lists_for_year
+    from zihuy_core import get_stage_junior_ambiguous
+    for year in (TASHPAV, TASHPAZ):
+        tikkon_only, beinayim_only, shared = _lists_for_year(year)
+        assert 183 in tikkon_only and 183 not in beinayim_only and 183 not in shared
+        assert get_stage_from_json(183, year) == "תיכון"
+        assert not get_stage_junior_ambiguous(183, year)
+        fng, gnf, division, checked = reconcile(_rows(("48", "a"), ("183", "b")),
+                                                _rows(("48", "a"), ("183", "b")), year)
+        assert fng.empty and gnf.empty and division == "tikkon" and checked == 2
+
+
 def test_school_210641_case_no_invented_gap():
     gefen = _rows(("43", "a"), ("170", "b"))
     finance = _rows(("43", "a"), ("170", "b"))
