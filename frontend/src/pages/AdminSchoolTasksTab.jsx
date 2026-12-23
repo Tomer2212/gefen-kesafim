@@ -9,6 +9,7 @@ import PersonTaskCreateWizard from "../components/personTasks/PersonTaskCreateWi
 import RoundsView from "../components/rounds/RoundsView";
 import { AcademicYearSelector } from "../components/AcademicYearSelector";
 import { DEFAULT_ACADEMIC_YEAR } from "../constants/academicYears";
+import { startPolling } from "../hooks/usePolling";
 
 const TASKS_REFRESH_MS = 60000;
 
@@ -65,18 +66,14 @@ export default function AdminSchoolTasksTab({ guardRef = null }) {
   // table picks that up by itself: no spinner, and a failed poll keeps the rows on screen.
   useEffect(() => {
     let stale = false;
-    function refresh() {
-      if (document.hidden) return;
+    const stop = startPolling(() => {
       axios.get("/tasks/", { params: { academic_year: academicYear } })
         .then(r => { if (!stale) setTasks(r.data); })
         .catch(() => {});
-    }
-    const timer = setInterval(refresh, TASKS_REFRESH_MS);
-    document.addEventListener("visibilitychange", refresh);
+    }, TASKS_REFRESH_MS);
     return () => {
       stale = true;
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
+      stop();
     };
   }, [academicYear]);
 

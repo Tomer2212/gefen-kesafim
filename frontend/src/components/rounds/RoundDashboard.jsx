@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import * as XLSX from "xlsx";
+import { usePolling } from "../../hooks/usePolling";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { useTasks } from "../../context/TasksContext";
 import TaskCreateWizard from "../tasks/TaskCreateWizard";
@@ -103,13 +104,9 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
     axios.get(`/rounds/${roundId}/conflicts`).then(r => setTaskConflicts(r.data)).catch(() => {});
   }
   useEffect(() => { load(); }, [roundId]);
-  useEffect(() => {
-    const t = setInterval(() => {
-      if (document.hidden) return;
-      axios.get(`/rounds/${roundId}`).then(r => { setData(r.data); setLoadError(false); }).catch(() => setLoadError(true));
-    }, 60000);
-    return () => clearInterval(t);
-  }, [roundId]);
+  usePolling(() => {
+    axios.get(`/rounds/${roundId}`).then(r => { setData(r.data); setLoadError(false); }).catch(() => setLoadError(true));
+  }, 60000, true, [roundId]);
 
   const rnd = data?.round;
   const perMeeting = marksPerMeeting(rnd);

@@ -3,6 +3,7 @@ import axios from "axios";
 import { CallsTable, useCallsTableView } from "../calls/CallsTable";
 import { linkAnswersPending, unlinkedCallPatch } from "../calls/CallRow";
 import { localToday } from "../../lib/dailyDateRange";
+import { startPolling } from "../../hooks/usePolling";
 
 // אזור אישי → ראשי → "שיחות": today's calls of the user (the "שיחות" tab's table), refreshed every
 // minute while the page is visible so a call that just ended shows up.
@@ -33,8 +34,7 @@ export default function HomeCallsPanel({ onCount }) {
 
   useEffect(() => {
     load();
-    const t = setInterval(() => { if (document.visibilityState === "visible") load(); }, 60000);
-    return () => clearInterval(t);
+    return startPolling(() => load(), 60000);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Same as the "שיחות" tab: a card linked from a row joins the call's linked cards at once.

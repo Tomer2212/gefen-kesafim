@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import axios from "axios";
 import DateField from "../DateField";
+import { startPolling } from "../../hooks/usePolling";
 import { PerformanceDayCard, PerformanceLegend } from "../performance/PerformanceDayCard";
 import { addCallItems, addOfficeItems, addOfflineItems } from "../performance/performanceItems";
 import { invalidateFreebusyCache } from "../meetings/dayScheduleUtils";
@@ -124,8 +125,7 @@ export default function PersonalCalendarPanel({ userId, role, callsEnabled }) {
   // Calls and Outlook changes made elsewhere show up without a reload.
   useEffect(() => {
     if (callsEnabled === null) return undefined;
-    const t = setInterval(() => { if (document.visibilityState === "visible") load({ silent: true }); }, 60000);
-    return () => clearInterval(t);
+    return startPolling(() => load({ silent: true }), 60000);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewMode, anchor, callsEnabled]);
 

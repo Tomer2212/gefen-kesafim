@@ -10,6 +10,7 @@ import { useMeetingReminders } from "../context/MeetingRemindersContext";
 import Avatar from "./Avatar";
 import OverdueMeetingsPopup from "./meetings/OverdueMeetingsPopup";
 import AdvisorPendingPopup from "./AdvisorPendingPopup";
+import { startPolling } from "../hooks/usePolling";
 
 function readCachedAvatar() {
   try { return localStorage.getItem("avatar_url") || ""; } catch { return ""; }
@@ -634,14 +635,16 @@ export default function Sidebar({ dark = false }) {
 
     fetchCount();
     checkRoundMembership();
-    const membershipTimer = setInterval(checkRoundMembership, 20000);
+    const stopMembership = startPolling(checkRoundMembership, 20000);
     checkMeetingReminders();
     checkEndPrompts();
     checkUnknownCallPrompts();
     checkAmbiguousCallPrompts();
     checkOverdueMeetings();
-    const t = setInterval(() => { fetchCount(); checkMeetingReminders(); checkEndPrompts(); checkUnknownCallPrompts(); checkAmbiguousCallPrompts(); checkOverdueMeetings(); }, 60000);
-    return () => { clearInterval(t); clearInterval(membershipTimer); };
+    // Paused in a hidden tab, slower while nobody uses the screen (usePolling.js). Idle pace
+    // 4 minutes, not 5: a meeting reminder's window can be 5 minutes ("5 דקות לפני").
+    const stopMain = startPolling(() => { fetchCount(); checkMeetingReminders(); checkEndPrompts(); checkUnknownCallPrompts(); checkAmbiguousCallPrompts(); checkOverdueMeetings(); }, 60000, { idleMs: 4 * 60 * 1000 });
+    return () => { stopMain(); stopMembership(); };
   }, []);
 
   useEffect(() => {
