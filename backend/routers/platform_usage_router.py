@@ -166,6 +166,7 @@ MEMORY_RETENTION_DAYS = 400
 MEMORY_TREND_DAYS = 7
 MEMORY_DAILY_DAYS = 14
 MEMORY_RESTART_DROP_PCT = 10   # a drop this large between two samples = the server was restarted
+MEMORY_WARMUP_HOURS = 6        # the rate is measured from this long after a restart
 MEMORY_PROJECTION_DAYS = 3     # warn when SEVERE is projected within this many days
 MEMORY_PROJECTION_MIN_DAYS = 3  # ...but only with this much history since the last restart
 MEMORY_ALERT_LEVELS = (75, 85, 95)
@@ -212,6 +213,12 @@ def memory_trend(samples: list, now: datetime) -> dict:
     for i in range(1, len(samples)):
         if pcts[i - 1] - pcts[i] >= MEMORY_RESTART_DROP_PCT:
             restart_at, start = samples[i]["taken_at"], i
+    if restart_at:
+        # Right after a restart the services re-connect and memory jumps (57% → 66% in 15 minutes
+        # on 23/12) — that warm-up isn't the creep, so the rate starts a few hours later.
+        settled = _sample_time(samples[start]) + timedelta(hours=MEMORY_WARMUP_HOURS)
+        later = [i for i in range(start, len(samples)) if _sample_time(samples[i]) >= settled]
+        start = later[0] if later else len(samples) - 1
     out: dict = {"current_pct": round(pcts[-1], 1), "last_restart_at": restart_at}
     today = now.astimezone(IL_TZ).date()
     today_idx = [i for i in range(start, len(samples)) if _sample_time(samples[i]).astimezone(IL_TZ).date() == today]

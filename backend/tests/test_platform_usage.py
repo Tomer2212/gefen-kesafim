@@ -188,10 +188,18 @@ def test_memory_trend_rate_today_and_days_to_severe():
 
 def test_memory_trend_starts_over_after_a_restart():
     samples = [_sample("2026-12-21T05:00:00+00:00", 80), _sample("2026-12-23T19:00:00+00:00", 88),
-               _sample("2026-12-23T20:00:00+00:00", 55), _sample("2026-12-24T20:00:00+00:00", 56)]
-    t = pu.memory_trend(samples, datetime(2026, 12, 24, 21, tzinfo=pu.timezone.utc))
+               _sample("2026-12-23T20:00:00+00:00", 55), _sample("2026-12-23T21:00:00+00:00", 64),  # warm-up
+               _sample("2026-12-24T02:00:00+00:00", 65), _sample("2026-12-25T02:00:00+00:00", 66)]
+    t = pu.memory_trend(samples, datetime(2026, 12, 25, 3, tzinfo=pu.timezone.utc))
     assert t["last_restart_at"] == "2026-12-23T20:00:00+00:00"
-    assert t["rate_per_day"] == pytest.approx(1.0) and t["history_days"] == 1.0
+    assert t["rate_per_day"] == pytest.approx(1.0) and t["history_days"] == 1.0   # from 6 h after the restart
+
+
+def test_memory_trend_has_no_rate_during_warmup():
+    samples = [_sample("2026-12-23T17:00:00+00:00", 88), _sample("2026-12-23T18:03:00+00:00", 57),
+               _sample("2026-12-23T18:18:00+00:00", 66.5)]
+    t = pu.memory_trend(samples, datetime(2026, 12, 23, 18, 20, tzinfo=pu.timezone.utc))
+    assert "rate_per_day" not in t and "days_to_severe" not in t and t["current_pct"] == 66.5
 
 
 def test_memory_daily_max_by_israel_day():
