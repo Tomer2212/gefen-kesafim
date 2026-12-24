@@ -6,7 +6,7 @@ import { normalizeTimeValue } from "../meetings/TimeInput";
 import { DeleteMeetingModal } from "../meetings/DeleteMeetingModal";
 import { MeetingsTable } from "../meetings/MeetingsTable";
 import { MeetingSummaryModal } from "../meetings/MeetingSummaryModal";
-import { schoolLabel } from "../meetings/SchoolPickerCell";
+import { meetingSchoolLabel } from "../meetings/SchoolPickerCell";
 import { buildSchoolContacts } from "../meetings/schoolContacts";
 import { useMeetingNotes } from "../../context/MeetingNotesContext";
 import { useAiSummaryEnabled } from "../../hooks/useAiSummaryEnabled";
@@ -310,7 +310,7 @@ export function MeetingPopup({ meetingId, date, initialMeetings, userId, role, s
               onRequestAccess={() => {}}
               canDeleteMeetings={role === "owner" || role === "manager"}
               showSchoolColumn
-              schoolLabelFor={m => schoolLabel({ name: m.school_name, symbol: m.school_symbol, city: m.school_city })}
+              schoolLabelFor={meetingSchoolLabel}
               hideAdvisorColumn
               showCalendarColumn={connected}
               onOpenSummary={setSummaryFor}

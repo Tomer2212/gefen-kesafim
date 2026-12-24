@@ -641,6 +641,7 @@ The years live in `backend/academic_years.py` (`ACADEMIC_YEARS`, `DEFAULT_ACADEM
 
 ## Auth Flow
 - **Login:** frontend calls `supabase.auth.signInWithPassword({ email, password })`
+- **Bot check (Cloudflare Turnstile, 2026-12-24):** every `signInWithPassword` / `resetPasswordForEmail` call (LoginPage, ProfilePage, Sidebar) gets a fresh single-use token from `lib/turnstile.js` `getCaptchaToken(container)` and sends it as `captchaToken`; Supabase verifies it ("CAPTCHA protection" in the Supabase dashboard, Turnstile secret there). The switch covers every such call, so **any new frontend call to `signInWithPassword`, `resetPasswordForEmail`, `signInWithOtp` or `signUp` must send a token too**, or it fails once the switch is on. No `VITE_TURNSTILE_SITE_KEY` = no-op.
 - **Session:** Supabase issues a JWT (ES256). Frontend stores it automatically.
 - **API calls:** `main.jsx` axios interceptor reads `supabase.auth.getSession()` and adds `Authorization: Bearer <token>` to every request.
 - **Backend verification:** `auth.py` verifies the JWT using Supabase's public JWKS key (fetched once on startup, cached 1 hour). No network call per request. Fetches `role` from the `profiles` table (cached 5 min per user).

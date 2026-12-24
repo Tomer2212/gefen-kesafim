@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import axios from "axios";
 import { supabase } from "../lib/supabase";
 import { describeConnectionError } from "../lib/connectionError";
 import { getTrustedDeviceToken, setTrustedDeviceToken } from "../lib/trustedDevice";
 import { getDeviceId } from "../lib/deviceSession";
+import { getCaptchaToken, loadTurnstile, isCaptchaError, CAPTCHA_ERROR_MESSAGE } from "../lib/turnstile";
 import logoImg from "../assets/logo.png";
 
 const LogoMark = () => (
@@ -32,6 +33,12 @@ export default function LoginPage() {
   const [mfaError, setMfaError]           = useState("");
   const [mfaLoading, setMfaLoading]       = useState(false);
   const [rememberDevice, setRememberDevice] = useState(false);
+
+  const loginCaptchaRef = useRef(null);
+  const resetCaptchaRef = useRef(null);
+
+  // Load the Turnstile script early so the check on submit doesn't wait for it.
+  useEffect(() => { loadTurnstile().catch(() => {}); }, []);
 
   useEffect(() => {
     try {
@@ -85,9 +92,18 @@ export default function LoginPage() {
     setLoading(true);
     setError("");
     try {
-      const { error: authError } = await supabase.auth.signInWithPassword({ email, password });
+      let captchaToken;
+      try {
+        captchaToken = await getCaptchaToken(loginCaptchaRef.current);
+      } catch {
+        setError(CAPTCHA_ERROR_MESSAGE);
+        return;
+      }
+      const { error: authError } = await supabase.auth.signInWithPassword({
+        email, password, options: { captchaToken },
+      });
       if (authError) {
-        setError("אימייל או סיסמה שגויים");
+        setError(isCaptchaError(authError) ? CAPTCHA_ERROR_MESSAGE : "אימייל או סיסמה שגויים");
         return;
       }
       const { data: aalData } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
@@ -162,11 +178,19 @@ export default function LoginPage() {
     setResetError("");
     setResetLoading(true);
     try {
+      let captchaToken;
+      try {
+        captchaToken = await getCaptchaToken(resetCaptchaRef.current);
+      } catch {
+        setResetError(CAPTCHA_ERROR_MESSAGE);
+        return;
+      }
       const { error: resetErr } = await supabase.auth.resetPasswordForEmail(resetEmail, {
         redirectTo: window.location.origin + "/set-password",
+        captchaToken,
       });
       if (resetErr) {
-        setResetError("שגיאה בשליחת המייל. אנא נסה שוב.");
+        setResetError(isCaptchaError(resetErr) ? CAPTCHA_ERROR_MESSAGE : "שגיאה בשליחת המייל. אנא נסה שוב.");
         return;
       }
       setView("sent");
@@ -244,6 +268,8 @@ export default function LoginPage() {
                     </button>
                   </div>
                 </div>
+
+                <div ref={loginCaptchaRef} role="group" aria-label="בדיקת אבטחה" className="flex justify-center empty:hidden" />
 
                 {error && (
                   <div role="alert" className="flex items-center gap-2 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">
@@ -392,6 +418,8 @@ export default function LoginPage() {
                     dir="ltr"
                   />
                 </div>
+
+                <div ref={resetCaptchaRef} role="group" aria-label="בדיקת אבטחה" className="flex justify-center empty:hidden" />
 
                 {resetError && (
                   <div role="alert" className="flex items-center gap-2 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">

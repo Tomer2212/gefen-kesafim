@@ -15,6 +15,7 @@ import { DOMAIN_OPTIONS } from "../constants/domains";
 import Avatar from "../components/Avatar";
 import AvatarCropModal from "../components/AvatarCropModal";
 import DateField from "../components/DateField";
+import { getCaptchaToken, isCaptchaError, CAPTCHA_ERROR_MESSAGE } from "../lib/turnstile";
 
 const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
 const AVATAR_TYPES = ["image/png", "image/jpeg", "image/webp"];
@@ -68,6 +69,7 @@ export default function ProfilePage() {
   const [nameError, setNameError] = useState("");
   const [nameSaved, setNameSaved] = useState(false);
   const nameInputRef = useRef(null);
+  const resetCaptchaRef = useRef(null);
 
   // מגדר — סימבולי בלבד: משפיע על תווית התפקיד ב-Sidebar עבור יועץ/מנהל.
   // "" = אין בחירה (ברירת מחדל), "male" = זכר, "female" = נקבה.
@@ -360,12 +362,23 @@ export default function ProfilePage() {
     setResetView("loading");
     setResetError("");
     try {
+      let captchaToken;
+      try {
+        captchaToken = await getCaptchaToken(resetCaptchaRef.current);
+      } catch {
+        setResetError(CAPTCHA_ERROR_MESSAGE);
+        setResetView("error");
+        return;
+      }
       const { error } = await supabase.auth.resetPasswordForEmail(userEmail, {
         redirectTo: window.location.origin + "/set-password",
+        captchaToken,
       });
       if (error) {
         const msg = error.message || "";
-        if (error.status === 429 || msg.toLowerCase().includes("security purposes") || msg.toLowerCase().includes("rate limit")) {
+        if (isCaptchaError(error)) {
+          setResetError(CAPTCHA_ERROR_MESSAGE);
+        } else if (error.status === 429 || msg.toLowerCase().includes("security purposes") || msg.toLowerCase().includes("rate limit")) {
           setResetError("נשלח מייל לאחרונה — נסה שוב בעוד מספר דקות.");
         } else {
           setResetError(`שגיאה: ${msg || "נסה שנית."}`);
@@ -518,6 +531,7 @@ export default function ProfilePage() {
                     {/* Password reset */}
                     <div className="flex flex-col gap-1.5">
                       <span className="text-xs font-semibold text-slate-500">איפוס סיסמה</span>
+                      <div ref={resetCaptchaRef} role="group" aria-label="בדיקת אבטחה" className="flex justify-center empty:hidden" />
                       {resetView === "sent" ? (
                         <div className="flex items-center gap-2 border border-green-200 bg-green-50 rounded-xl px-3 py-2">
                           <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#16a34a" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">

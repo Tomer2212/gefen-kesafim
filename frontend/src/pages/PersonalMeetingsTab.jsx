@@ -6,7 +6,7 @@ import { MeetingsTable } from "../components/meetings/MeetingsTable";
 import MeetingsExportButtons from "../components/meetings/MeetingsExportButtons";
 import { buildSchoolMeetingsTable } from "../components/meetings/meetingsExport";
 import { MeetingSummaryModal } from "../components/meetings/MeetingSummaryModal";
-import { SchoolPickerModal, SchoolPickerPopover, schoolLabel } from "../components/meetings/SchoolPickerCell";
+import { SchoolPickerModal, SchoolPickerPopover, meetingSchoolLabel } from "../components/meetings/SchoolPickerCell";
 import { StageScopeModal } from "../components/meetings/StageScopeModal";
 import { MEETING_STATUS_OPTIONS, formatMeetingDate } from "../components/meetings/constants";
 import { createPersonalMeeting } from "../components/meetings/newMeeting";
@@ -660,7 +660,7 @@ export default function PersonalMeetingsTab({ userId, role, canDeleteMeetings, u
             onRequestAccess={() => {}}
             canDeleteMeetings={canDeleteMeetings}
             showSchoolColumn
-            schoolLabelFor={m => schoolLabel({ name: m.school_name, symbol: m.school_symbol, city: m.school_city })}
+            schoolLabelFor={meetingSchoolLabel}
             onOpenSchoolPicker={id => setSchoolPickerFor(id)}
             selectable={selectable}
             selectedIds={selectedIds}

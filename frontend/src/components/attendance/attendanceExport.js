@@ -8,7 +8,9 @@ import {
   monthSummary,
 } from "./attendanceConstants";
 
-const HEADERS = ["עובד", "תאריך", "יום", "סוג", "שעת התחלה", "שעת סיום", "שעות עבודה", "הערות", "ק״מ"];
+const HEADERS = ["עובד", "תאריך", "יום", "סוג", "שעת התחלה", "שעת סיום", "שעות עבודה", "לשלם 100%", "לשלם 125%", "לשלם 150%", "לשלם 200%", "הערות", "ק״מ"];
+// Pay-rate columns are placeholders for now — left empty.
+const PAY_RATE_BLANKS = ["", "", "", ""];
 
 // ייצוא גיליון RTL אחד: בלוק שורות לכל עובד + שורת סיכום. משמש גם בניהול (כל העובדים)
 // וגם באזור האישי (עובד אחד). users = [{ name, entries }].
@@ -27,6 +29,7 @@ export function exportAttendanceXlsx({ month, users, filenamePrefix = "שעון_
         e.start_time || "",
         e.end_time || "",
         e.work_minutes != null ? formatMinutes(e.work_minutes) : "",
+        ...PAY_RATE_BLANKS,
         e.notes || "",
         e.km != null && e.km !== "" ? Number(e.km) : "",
       ]);
@@ -40,16 +43,18 @@ export function exportAttendanceXlsx({ month, users, filenamePrefix = "שעון_
       "",
       "סה״כ",
       formatMinutes(s.totalWorkMinutes),
+      ...PAY_RATE_BLANKS,
       `ימי עבודה: ${s.workDays} | מחלה: ${s.sickDays} | מילואים: ${s.reserveDays} | חופש: ${s.vacationDays} | ממוצע/יום: ${formatMinutes(s.avgMinutesPerDay)}`,
       s.totalKm,
     ]);
-    rows.push(["", "", "", "", "", "", "", "", ""]);
+    rows.push(HEADERS.map(() => ""));
   }
 
   const ws = XLSX.utils.aoa_to_sheet(rows);
   ws["!cols"] = [
     { wch: 22 }, { wch: 12 }, { wch: 8 }, { wch: 14 },
-    { wch: 11 }, { wch: 11 }, { wch: 12 }, { wch: 48 }, { wch: 9 },
+    { wch: 11 }, { wch: 11 }, { wch: 12 },
+    { wch: 11 }, { wch: 11 }, { wch: 11 }, { wch: 11 }, { wch: 48 }, { wch: 9 },
   ];
   ws["!views"] = [{ rightToLeft: true, workbookViewId: 0 }];
   const wb = XLSX.utils.book_new();

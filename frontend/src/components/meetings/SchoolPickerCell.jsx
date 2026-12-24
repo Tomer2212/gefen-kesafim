@@ -9,6 +9,13 @@ function schoolLabel(s) {
   return [s.name, s.symbol, s.city].filter(Boolean).join(" - ");
 }
 
+// A meeting row's "שם מוסד" label. Module-level on purpose: MeetingsTable memoizes its rows on
+// `schoolLabelFor`, so an inline arrow would re-sort the table on every render (and, with
+// onDisplayedMeetingsChange, loop forever — which starved route changes, 2026-12-24).
+function meetingSchoolLabel(m) {
+  return schoolLabel({ name: m.school_name, symbol: m.school_symbol, city: m.school_city });
+}
+
 // "מחוזות" / "בעלויות" tabs (includeClientEntities): the catalog with the org's clients first,
 // fetched once per type per page load.
 const entityCatalogPromises = {};
@@ -453,4 +460,4 @@ export function SchoolMultiPickerModal({ selectedIds, onChange, onClose }) {
   );
 }
 
-export { schoolLabel };
+export { schoolLabel, meetingSchoolLabel };

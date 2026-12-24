@@ -11,6 +11,7 @@ import Avatar from "./Avatar";
 import OverdueMeetingsPopup from "./meetings/OverdueMeetingsPopup";
 import AdvisorPendingPopup from "./AdvisorPendingPopup";
 import { startPolling } from "../hooks/usePolling";
+import { getCaptchaToken, isCaptchaError, CAPTCHA_ERROR_MESSAGE } from "../lib/turnstile";
 
 function readCachedAvatar() {
   try { return localStorage.getItem("avatar_url") || ""; } catch { return ""; }
@@ -91,6 +92,7 @@ function ProfileModal({ userName, userEmail, onClose, onNameSaved }) {
   const [resetLoading, setResetLoading] = useState(false);
   const [resetError, setResetError] = useState("");
   const nameInputRef = useRef(null);
+  const captchaRef = useRef(null);
 
   useEffect(() => {
     if (editingName) nameInputRef.current?.focus();
@@ -119,13 +121,23 @@ function ProfileModal({ userName, userEmail, onClose, onNameSaved }) {
     setResetLoading(true);
     setResetError("");
     try {
+      let captchaToken;
+      try {
+        captchaToken = await getCaptchaToken(captchaRef.current);
+      } catch {
+        setResetError(CAPTCHA_ERROR_MESSAGE);
+        return;
+      }
       const { error } = await supabase.auth.resetPasswordForEmail(userEmail, {
         redirectTo: window.location.origin + "/set-password",
+        captchaToken,
       });
       if (error) {
         console.error("Password reset error:", error);
         const msg = error.message || "";
-        if (error.status === 429 || msg.toLowerCase().includes("security purposes") || msg.toLowerCase().includes("rate limit")) {
+        if (isCaptchaError(error)) {
+          setResetError(CAPTCHA_ERROR_MESSAGE);
+        } else if (error.status === 429 || msg.toLowerCase().includes("security purposes") || msg.toLowerCase().includes("rate limit")) {
           setResetError("נשלח מייל לאחרונה — נסה שוב בעוד מספר דקות.");
         } else {
           setResetError(`שגיאה: ${msg || "נסה שנית."}`);
@@ -244,6 +256,7 @@ function ProfileModal({ userName, userEmail, onClose, onNameSaved }) {
               {/* Password reset */}
               <div className="flex flex-col gap-2">
                 <p className="text-xs text-slate-500">נשלח אליך קישור לאיפוס הסיסמה למייל שלך.</p>
+                <div ref={captchaRef} role="group" aria-label="בדיקת אבטחה" className="flex justify-center empty:hidden" />
                 {resetError && (
                   <p role="alert" className="text-xs text-red-600">{resetError}</p>
                 )}

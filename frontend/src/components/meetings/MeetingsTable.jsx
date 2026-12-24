@@ -260,7 +260,16 @@ export function MeetingsTable({
     .map(r => r.m), [rows, columnFilters, sortSpecs]);
 
   // The page's export buttons download exactly these rows (the header filters/sort live here).
-  useEffect(() => { onDisplayedMeetingsChange?.(sortedMeetings); }, [sortedMeetings, onDisplayedMeetingsChange]);
+  // Reported only when the list really changed: a new array with the same rows (e.g. an
+  // unstable prop re-running the memos) would make the page re-render us, and loop forever —
+  // which keeps React from ever committing a route change (the URL changes, the page doesn't).
+  const reportedMeetingsRef = useRef(null);
+  useEffect(() => {
+    const prev = reportedMeetingsRef.current;
+    if (prev && prev.length === sortedMeetings.length && prev.every((m, i) => m === sortedMeetings[i])) return;
+    reportedMeetingsRef.current = sortedMeetings;
+    onDisplayedMeetingsChange?.(sortedMeetings);
+  }, [sortedMeetings, onDisplayedMeetingsChange]);
 
   // Shared props for every header menu. Spread (not an inline wrapper component) so
   // MeetingColumnMenu keeps a stable identity across re-renders and its open/draft state
