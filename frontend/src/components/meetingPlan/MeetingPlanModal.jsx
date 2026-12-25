@@ -6,6 +6,25 @@ import {
 } from "../../constants/meetingPlan";
 import { EMPTY_RULE, cleanRule, firstMissing, ruleSummary } from "../../constants/meetingRules";
 import MeetingRulesEditor from "./MeetingRulesEditor";
+import { FIXED_ROLE_OPTIONS, PARTICIPANTS_KEY, normalizeParticipants, resolveExtra } from "../../constants/meetingParticipants";
+import { resolveMeetingCoordinatorForSlot, slotsForSchool } from "../meetings/meetingCoordinatorSlots";
+
+// One column per meeting type on a wide screen; a narrow one keeps them stacked.
+const MODAL_WIDTH = { 1: "max-w-3xl", 2: "max-w-6xl", 3: "max-w-[96rem]" };
+const SIDE_BY_SIDE = { 2: "lg:grid-cols-2", 3: "lg:grid-cols-3" };
+
+const itemId = item => (typeof item === "string" ? item : `extra:${item.name}`);
+
+// The card's name(s) behind a fixed participant, for the chip — "" when the card has none.
+function chipNames(school, item) {
+  if (!school || typeof item !== "string") return "";
+  const role = FIXED_ROLE_OPTIONS.find(o => o.value === item);
+  const main = school[role?.nameField];
+  const chativa = item === "finance_contact" ? school.finance_contact_chativa_name : school[`${item}_chativa_name`];
+  const sameField = item === "finance_contact" ? "finance_same_person" : `${item}_same_person`;
+  const both = school.stage === "sheshshnati" && !school[sameField] && chativa;
+  return [main, both ? chativa : null].filter(Boolean).join(" / ");
+}
 
 // "תוכנית עבודה" editor — per service type, how many meetings in each month of the academic
 // year, with one-click rhythms and "לפי ההקצאה". Used by the school card, the admin edit modal,
@@ -19,7 +38,12 @@ import MeetingRulesEditor from "./MeetingRulesEditor";
 // list, plus which types were changed at all (a bulk edit applies only those).
 // 🏫 under a chosen month = one of that month's meetings must be in person (plan.physical) — it only
 // informs the rounds, which pre-mark in-person schools for the manager to confirm; nothing is booked.
-export default function MeetingPlanModal({ types, plan, askSeparate, allocations = {}, title, academicYear, bulk = false, saving = false, error = "", saveLabel = "שמור", onSave, onClose }) {
+// "משתתפים קבועים" (plan.participants, constants/meetingParticipants.js) per type, at the top of its
+// section: who a booking link "לפי המשתתפים הקבועים בכרטיס" invites. school = the card's row (its
+// contacts, for names and extra contacts; none in bulk). inheritedParticipants / inheritedFromYear =
+// what the year carries from an earlier one when its plan has none — written for this year only when
+// changed ("participants:<type>" in touchedTypes).
+export default function MeetingPlanModal({ types, plan, askSeparate, allocations = {}, title, academicYear, bulk = false, saving = false, error = "", saveLabel = "שמור", school = null, inheritedParticipants = null, inheritedFromYear = null, onSave, onClose }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [draft, setDraft] = useState(() => {
     const out = {};
@@ -29,6 +53,15 @@ export default function MeetingPlanModal({ types, plan, askSeparate, allocations
   const [physical, setPhysical] = useState(() => {
     const out = {};
     for (const t of types) out[t] = new Set(plan?.physical?.[t] || []);
+    return out;
+  });
+  // The year's own participants, else what it inherits (shown with a note until changed).
+  const ownParticipants = plan?.[PARTICIPANTS_KEY];
+  const baseParticipants = ownParticipants || (bulk ? null : inheritedParticipants) || {};
+  const inherited = !bulk && !ownParticipants && !!inheritedParticipants && !!inheritedFromYear;
+  const [people, setPeople] = useState(() => {
+    const out = {};
+    for (const t of types) out[t] = [...(baseParticipants[t] || [])];
     return out;
   });
   const [fromAllocation, setFromAllocation] = useState(() => new Set());
@@ -53,6 +86,14 @@ export default function MeetingPlanModal({ types, plan, askSeparate, allocations
     setMonths(type, { ...draft[type], [month]: Math.min(Math.max(0, n), MAX_PER_MONTH) });
     if (n <= 0) setPhysical(p => { const s = new Set(p[type]); s.delete(month); return { ...p, [type]: s }; });
   }
+  function togglePerson(type, item) {
+    touch(`participants:${type}`);
+    setPeople(p => {
+      const list = p[type] || [];
+      const id = itemId(item);
+      return { ...p, [type]: list.some(i => itemId(i) === id) ? list.filter(i => itemId(i) !== id) : [...list, item] };
+    });
+  }
   function togglePhysical(type, month) {
     touch(type);
     setPhysical(p => {
@@ -73,13 +114,20 @@ export default function MeetingPlanModal({ types, plan, askSeparate, allocations
     }
     merged.rules = rules && touched.has("rules") ? cleanRule(rules) : rules;
     if (asksSeparate) merged[SEPARATE_KEY] = separate;
+    // Participants are written only when changed here — otherwise the year keeps inheriting.
+    const changedPeople = types.filter(t => touched.has(`participants:${t}`));
+    if (changedPeople.length) {
+      const next = { ...baseParticipants };
+      for (const t of changedPeople) next[t] = people[t];
+      merged[PARTICIPANTS_KEY] = normalizeParticipants(next);
+    }
     onSave(normalizePlan(merged), [...fromAllocation], [...new Set([...touched, ...fromAllocation])]);
   }
 
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 backdrop-blur-sm p-4" dir="rtl">
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="meeting-plan-title" onKeyDown={handleKeyDown}
-        className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl flex flex-col max-h-[90vh]">
+        className={`bg-white rounded-2xl shadow-2xl w-full ${MODAL_WIDTH[Math.min(types.length, 3)] || "max-w-3xl"} flex flex-col max-h-[90vh]`}>
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100">
           <h2 id="meeting-plan-title" className="font-bold text-slate-800">{title || "תוכנית עבודה"}{academicYear ? ` — ${academicYear}` : ""}</h2>
           <button type="button" onClick={onClose} aria-label="סגור" className="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>
@@ -94,6 +142,8 @@ export default function MeetingPlanModal({ types, plan, askSeparate, allocations
               עריכה של כמה בתי ספר יחד: רק סוג שירות ששינית כאן יוחלף בכל בתי הספר שנבחרו. סוגים שלא נגעת בהם יישארו כמו שהם.
             </p>
           )}
+          {/* Several meeting types sit side by side (wider window), so nothing needs scrolling. */}
+          <div className={`grid gap-4 items-start ${SIDE_BY_SIDE[Math.min(types.length, 3)] || ""}`}>
           {types.map(type => {
             const label = PLAN_TYPE_LABELS[type];
             const months = draft[type] || {};
@@ -102,8 +152,12 @@ export default function MeetingPlanModal({ types, plan, askSeparate, allocations
             const total = typeTotal({ [type]: months }, type);
             const gap = bulk ? null : allocationGap({ [type]: months }, type, allocation);
             return (
-              <fieldset key={type} className="border border-slate-200 rounded-xl p-3">
-                <legend className="px-1 font-semibold text-slate-700">{label}</legend>
+              <fieldset key={type} className="border border-black rounded-xl p-3">
+                <legend className="px-1 font-semibold text-slate-700 text-[21px]">{label}</legend>
+                <ParticipantsRow type={type} school={school} bulk={bulk} items={people[type] || []}
+                  touched={touched.has(`participants:${type}`)} inherited={inherited} inheritedFromYear={inheritedFromYear}
+                  academicYear={academicYear} onToggle={item => togglePerson(type, item)} />
+                <p className="text-lg font-semibold text-slate-700 mb-1.5">תדירות פגישות</p>
                 <div className="flex flex-wrap gap-1.5 mb-3">
                   {RHYTHMS.map(r => (
                     <button key={r.total} type="button" onClick={() => setMonths(type, spreadPlan(r.total))}
@@ -126,7 +180,7 @@ export default function MeetingPlanModal({ types, plan, askSeparate, allocations
                     לכל בית ספר תיפרס ההקצאה שלו ({label}) באופן שווה על פני השנה. בית ספר בלי הקצאה לא ישתנה.
                   </p>
                 ) : (
-                  <div className="grid grid-cols-12 gap-1">
+                  <div className={`grid gap-1 ${types.length > 1 ? "grid-cols-6" : "grid-cols-12"}`}>
                     {/* A month is a toggle (click = one meeting); "+" under a chosen month adds
                         another meeting to it, "−" takes one away (down to one — the toggle clears). */}
                     {ACADEMIC_MONTHS.map(m => {
@@ -184,6 +238,7 @@ export default function MeetingPlanModal({ types, plan, askSeparate, allocations
               </fieldset>
             );
           })}
+          </div>
           {asksSeparate && (
             <div className="border border-slate-200 rounded-xl p-3">
               <label htmlFor="plan-gefen-current-separate" className="flex items-start gap-2 cursor-pointer">
@@ -239,4 +294,92 @@ export default function MeetingPlanModal({ types, plan, askSeparate, allocations
       </div>
     </div>
   );
+}
+
+// "משתתפים קבועים מצד בית הספר" of one type — a chip per person on the card (name on top, role
+// under it). A role with nobody on the card isn't offered. The type's meeting coordinator has no
+// chip of its own: its person's chip carries a "מתאם/ת פגישות" tag (with the division when it
+// coordinates only one division of a six-year school).
+function ParticipantsRow({ type, school, bulk, items, touched, inherited, inheritedFromYear, academicYear, onToggle }) {
+  const selected = new Set(items.map(itemId));
+  const withCard = !bulk && !!school;
+  const extras = withCard ? (school.extra_contacts || [])
+    .map((c, i) => ({ extra: i, name: (c?.name || "").trim(), role: c?.role }))
+    .filter(c => c.name) : [];
+  // Saved before and no longer offered — shown so they can be removed: an extra contact that left
+  // the card, a role whose person left it, "מתאם/ת פגישות" saved as a role of its own.
+  const gone = items.filter(i => typeof i !== "string" && withCard && resolveExtra(school, i) == null);
+  const coordinatorTags = withCard ? coordinatorTagsFor(school, type) : {};
+  const fixedChips = FIXED_ROLE_OPTIONS
+    .filter(o => o.value !== "meeting_coordinator" || selected.has(o.value))
+    .map(o => {
+      const names = withCard && o.value !== "meeting_coordinator" ? chipNames(school, o.value) : "";
+      const missing = withCard && o.value !== "meeting_coordinator" && !names;
+      return {
+        item: o.value, warn: missing || o.value === "meeting_coordinator",
+        top: names || o.label, sub: names ? o.label : missing ? "⚠ אין שם בכרטיס" : "",
+        hidden: missing && !selected.has(o.value),
+      };
+    });
+  const chips = [
+    ...fixedChips.filter(c => !c.hidden),
+    ...extras.map(c => ({ item: { extra: c.extra, name: c.name }, top: c.name, sub: c.role || "איש קשר נוסף" })),
+    ...gone.map(i => ({ item: i, top: i.name, sub: "⚠ כבר לא בכרטיס", warn: true })),
+  ];
+  const headingId = `plan-people-${type}`;
+  return (
+    <div className="mb-6 pb-6 border-b border-slate-100" role="group" aria-labelledby={headingId}>
+      <p id={headingId} className="text-lg font-semibold text-slate-700 mb-1.5">
+        משתתפים קבועים מצד בית הספר
+        {bulk && !touched && <span className="font-normal text-slate-500"> (ללא שינוי)</span>}
+      </p>
+      {/* One line per option: checkbox, name, role, and the coordinator tag when there is one. */}
+      <ul className="flex flex-col gap-1">
+        {chips.map((c, i) => {
+          const id = itemId(c.item);
+          const on = selected.has(id);
+          const tag = coordinatorTags[id];
+          const inputId = `plan-people-${type}-${i}`;
+          return (
+            <li key={id}>
+              <label htmlFor={inputId} className={`flex items-center gap-2 text-sm cursor-pointer ${c.warn ? "text-amber-800" : "text-slate-700"}`}>
+                <input id={inputId} type="checkbox" checked={on} onChange={() => onToggle(c.item)} className="w-4 h-4 rounded accent-blue-600" />
+                <span className="font-medium">{c.top}</span>
+                {c.sub && <span className={`text-xs ${c.warn ? "text-amber-700" : "text-slate-500"}`}>{c.sub}</span>}
+                {tag && <span className="text-[10px] px-1.5 rounded-full bg-amber-100 text-amber-800">{tag}</span>}
+              </label>
+            </li>
+          );
+        })}
+      </ul>
+      {inherited && !touched && (
+        <p className="text-[11px] mt-1 text-blue-700">הועבר מ{inheritedFromYear}. שינוי כאן יחול מ{academicYear || "השנה הזו"} והלאה.</p>
+      )}
+    </div>
+  );
+}
+
+// {chip id: tag} — whose chip is the type's meeting coordinator ("מתאם/ת פגישות", plus the division
+// when that person coordinates only one division of a six-year school).
+function coordinatorTagsFor(school, type) {
+  const slots = slotsForSchool(school, type);
+  const byChip = {};
+  for (const slot of slots) {
+    const ref = school.meeting_coordinators?.[slot];
+    if (!ref || !resolveMeetingCoordinatorForSlot(school, slot)) continue;
+    let id;
+    if (ref.startsWith("extra:")) {
+      const ec = (school.extra_contacts || [])[Number.parseInt(ref.split(":")[1], 10)];
+      id = `extra:${(ec?.name || "").trim()}`;
+    } else {
+      id = ref.replace(/_chativa$/, "");
+    }
+    (byChip[id] ||= []).push(slot.endsWith("_tichon") ? "תיכון" : slot.endsWith("_beinayim") ? 'חט"ב' : null);
+  }
+  const out = {};
+  for (const [id, divisions] of Object.entries(byChip)) {
+    const partial = divisions.length < slots.length && divisions.every(Boolean);
+    out[id] = partial ? `מתאם/ת פגישות ${divisions.join(" + ")}` : "מתאם/ת פגישות";
+  }
+  return out;
 }

@@ -67,11 +67,14 @@ from meeting_labels import (
     resolve_participant_role_token,
 )
 from meeting_upload_logic import build_upload_checklist, get_or_create_upload_token, recipient_division_scope
+import admin_access
 import advisor_pending
 import advisor_pending_alerts
+import attendance_reminders
 import booking_lock
 import booking_requests
 import call_conversations
+import meeting_participants
 import meeting_plan
 import client_entities
 import contact_change_meetings
@@ -255,6 +258,27 @@ class OnboardingIn(BaseModel):
     client_status: str | None = None
     service_type: str | None = None
     typed_advisors: dict[str, list[str]] | None = None  # {gefen|current|district: [profile id]}
+    # Set once, while adding (decided 2026-12-25) — changing them later stays manager+.
+    meeting_allocation_gefen: float | None = None
+    meeting_allocation_current: float | None = None
+    meeting_allocation_district: float | None = None
+    meeting_duration_gefen: int | None = None
+    meeting_duration_current: int | None = None
+    meeting_duration_district: int | None = None
+
+    @field_validator("meeting_allocation_gefen", "meeting_allocation_current", "meeting_allocation_district")
+    @classmethod
+    def _check_allocation(cls, v):
+        if v is not None and not 0 <= v <= 1000:
+            raise ValueError("הקצאת פגישות לא תקינה")
+        return v
+
+    @field_validator("meeting_duration_gefen", "meeting_duration_current", "meeting_duration_district")
+    @classmethod
+    def _check_duration(cls, v):
+        if v is not None and not 1 <= v <= 24 * 60:
+            raise ValueError("זמן לפגישה לא תקין")
+        return v
 
 
 class SchoolIn(BaseModel):
@@ -730,6 +754,7 @@ class NotificationPreferencesIn(BaseModel):
     notify_voicenter_unknown_call: bool | None = None
     notify_voicenter_rep_unmapped: bool | None = None
     notify_round_capacity: bool | None = None  # round_capacity_daily: a round's advisors short of time
+    notify_attendance_reminder: bool | None = None  # attendance_reminders: the daily "שעון נוכחות" popup
 
 
 # ---------------------------------------------------------------------------
@@ -837,6 +862,10 @@ def _slots_for_school(school: dict, service_type: str | None) -> list[str]:
 # ---------------------------------------------------------------------------
 
 _ONBOARDING_CLIENT_STATUSES = {"active", "inactive", "in_progress", "former"}
+_ONBOARDING_PLAN_FIELDS = (
+    "meeting_allocation_gefen", "meeting_allocation_current", "meeting_allocation_district",
+    "meeting_duration_gefen", "meeting_duration_current", "meeting_duration_district",
+)
 _ONBOARDING_SERVICE_TYPES = {"gefen", "current", "district", "gefen_current", "takuma", "other"}
 MISSING_ADVISOR_MESSAGE = "יש לבחור לפחות יועץ מלווה אחד עבור כל סוג שירות פעיל (גפן/שוטף/מחוז), או לסמן \"טרם הוגדר\"."
 
@@ -879,9 +908,10 @@ def _require_onboarding_complete(school: dict, service_type: str | None, client_
 
 def _apply_onboarding(db, user: dict, school_id: str, onboarding: OnboardingIn, typed: dict[str, list[str]],
                       academic_year: str, source: str | None) -> None:
-    """Writes the year's client_status/service_type and the typed advisors (+ access rows),
-    logging both to school_activity and notifying newly assigned advisors."""
+    """Writes the year's client_status/service_type/allocation/meeting length and the typed advisors
+    (+ access rows), logging both to school_activity and notifying newly assigned advisors."""
     year_fields = {k: getattr(onboarding, k) for k in ("client_status", "service_type") if getattr(onboarding, k)}
+    year_fields.update({k: getattr(onboarding, k) for k in _ONBOARDING_PLAN_FIELDS if getattr(onboarding, k) is not None})
     if year_fields:
         old = (
             db.table("school_year_admin_data")
@@ -1126,7 +1156,11 @@ def list_schools(
     academic_year: str = DEFAULT_ACADEMIC_YEAR,
     lite: bool = False,
     ids: str | None = None,
+    scope: str | None = None,
 ):
+    # `scope="admin"`: ניהול → פגישות of an advisor granted that tab ("הרשאות ניהול") — every
+    # active school of the org, like a manager. Without it an advisor's own lists (home screen,
+    # pickers elsewhere) stay limited to their schools.
     # `ids` (comma-separated): only these schools, and then also the org's national-directory
     # copies (status 'directory') among them — the meetings screens fetch the schools of the
     # meetings they show this way. Without `ids`, directory copies are never listed.
@@ -1137,6 +1171,9 @@ def list_schools(
     is_advisor = user["role"] not in ("owner", "manager")
     if include_deleted and is_advisor:
         include_deleted = False
+    if is_advisor and scope == "admin":
+        admin_access.require_any_admin_access(get_admin_client(), user, list(admin_access.CARD_OPENING_KEYS))
+        is_advisor = False
     schools = []
     sel = "id, name, symbol, city, status" if lite else "*, gefen_accounts(*), advisor_schools(advisor_id)"
     id_filter = [i.strip() for i in (ids or "").split(",") if i.strip()][:500]
@@ -1537,13 +1574,19 @@ def create_school(
     existing = _find_existing_school_by_symbol(db, user["org_id"], body.symbol)
     if existing and existing["status"] == "directory" and body.use_directory_copy:
         # Excel import: the card the org already has for this symbol becomes the client — never a second card.
-        return _activate_directory_copy(db, user, existing["id"], body, x_client_surface)
+        activated = _activate_directory_copy(db, user, existing["id"], body, x_client_surface)
+        if body.onboarding:
+            _apply_onboarding(db, user, existing["id"], body.onboarding, onboarding_advisors,
+                              DEFAULT_ACADEMIC_YEAR, school_activity.client_surface(x_client_surface))
+        return activated
     if existing:
+        # An advisor who can't see that school learns only that it exists — never its name or id.
+        hidden = user["role"] not in ("owner", "manager") and not _advisor_has_school_access(db, user, existing["id"])
         raise HTTPException(status_code=409, detail={
             "code": "duplicate_symbol",
-            "message": "בית ספר עם סמל מוסד זה כבר קיים במערכת",
-            "existing_school_id": existing["id"],
-            "existing_school_name": existing["name"],
+            "message": "בית ספר עם סמל מוסד זה כבר קיים במערכת" + (" — פנו למנהל" if hidden else ""),
+            "existing_school_id": None if hidden else existing["id"],
+            "existing_school_name": None if hidden else existing["name"],
             "existing_school_status": existing["status"],
         })
     payload = body.model_dump(exclude_none=True, exclude=_NON_COLUMN_FIELDS)
@@ -1646,15 +1689,88 @@ class ImportPreviewIn(BaseModel):
     symbols: list[str]
 
 
+def _can_import_schools(db, user: dict) -> bool:
+    """"ייבוא מאקסל": the owner, or anyone allowed both to add schools and to import them."""
+    if user.get("role") == "owner":
+        return True
+    if user.get("role") not in ("manager", "advisor"):
+        return False
+    return _check_permission(db, user, "can_add_school") and _check_permission(db, user, "can_import_schools")
+
+
+def _require_can_import_schools(db, user: dict) -> None:
+    if not _can_import_schools(db, user):
+        raise HTTPException(status_code=403, detail="אין הרשאה לייבא בתי ספר מאקסל")
+
+
+# What the import compares for an existing school (the card now vs. the file).
+_IMPORT_YEAR_FIELDS = (
+    "service_type", "client_status",
+    "meeting_allocation_gefen", "meeting_allocation_current", "meeting_allocation_district",
+    "meeting_duration_gefen", "meeting_duration_current", "meeting_duration_district",
+)
+
+
+def _import_school_access(db, user: dict, rows: list[dict]) -> tuple[set[str], set[str]]:
+    """(the schools the caller may see, the schools they may edit directly) among `rows`.
+    Same rules as the card: _advisor_has_school_access / update_school."""
+    ids = [r["id"] for r in rows]
+    if user["role"] in ("owner", "manager"):
+        return set(ids), set(ids)
+    if not ids:
+        return set(), set()
+    assigned = {
+        r["school_id"] for r in (
+            db.table("advisor_schools").select("school_id").eq("advisor_id", user["id"]).in_("school_id", ids).execute().data or []
+        )
+    }
+    opens_all = admin_access.opens_every_school_card(db, user)
+    visible = {
+        r["id"] for r in rows
+        if r.get("restrict_access_to") is None or opens_all or user["id"] in (r.get("restrict_access_to") or [])
+        or r["id"] in assigned
+    }
+    editable = assigned & visible if _check_permission(db, user, "can_edit_school_directly") else set()
+    return visible, editable
+
+
+def _import_current_values(db, school_rows: list[dict]) -> dict[str, dict]:
+    """The card's current values of the schools the import may update: their SchoolIn columns,
+    the current year's "פרטי ליווי" (inherited) and the typed advisors."""
+    ids = [r["id"] for r in school_rows]
+    columns = set(SchoolIn.model_fields) - _NON_COLUMN_FIELDS
+    out = {r["id"]: {"school": {k: v for k, v in r.items() if k in columns}, "year": {}, "advisors": {}} for r in school_rows}
+    if not ids:
+        return out
+    try:
+        resolved = resolve_inherited_year_admin(db, ids, DEFAULT_ACADEMIC_YEAR)
+        for sid, row in resolved.items():
+            if sid in out:
+                out[sid]["year"] = {k: row.get(k) for k in _IMPORT_YEAR_FIELDS}
+    except Exception as exc:
+        logger.warning("import_preview year values failed (non-fatal): %s", exc)
+    for t, table in _TYPED_ADVISOR_TABLES.items():
+        try:
+            for r in db.table(table).select("advisor_id, school_id").in_("school_id", ids).execute().data or []:
+                out[r["school_id"]]["advisors"].setdefault(t, []).append(r["advisor_id"])
+        except Exception as exc:
+            logger.warning("import_preview %s failed (non-fatal): %s", table, exc)
+    return out
+
+
 @router.post("/import/preview")
 def import_preview(body: ImportPreviewIn, user: Annotated[dict, Depends(get_current_user)]):
     """Excel import: what the org and the national directory already know about each symbol.
     match = client (an active school) | recycle (in the recycle bin) | org_copy (the org's
     directory copy — the import makes it the client) | directory_only | not_in_directory.
     `directory` = the values "השלם מהמאגר" would fill (never a placeholder phone).
-    `contacts` = the contact names the org's card already has (to check a row's meeting coordinators)."""
-    if user["role"] not in ("owner", "manager"):
-        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+    `contacts` = the contact names the org's card already has (to check a row's meeting coordinators).
+    An existing school (client / recycle) also has `edit_mode` — direct | request (an update request
+    for approval) | null — and `current` = the card's values, for the comparison window. A school the
+    caller can't see is only `no_access`: nothing of it is returned (an advisor never sees the
+    recycle bin)."""
+    db = get_admin_client()
+    _require_can_import_schools(db, user)
     symbols = sorted({str(s or "").strip() for s in body.symbols if str(s or "").strip()})
     if len(symbols) > 5000:
         raise HTTPException(status_code=400, detail="יותר מדי שורות בקובץ")
@@ -1662,7 +1778,7 @@ def import_preview(body: ImportPreviewIn, user: Annotated[dict, Depends(get_curr
         try:
             db = get_admin_client()
             org_rows = (
-                db.table("schools").select("id, name, symbol, status, " + ", ".join(_IMPORT_CONTACT_NAME_FIELDS))
+                db.table("schools").select("*")
                 .eq("org_id", user["org_id"]).in_("symbol", symbols)
                 .in_("status", ["active", "pending_deletion", "directory"]).execute().data or []
             ) if symbols else []
@@ -1680,19 +1796,55 @@ def import_preview(body: ImportPreviewIn, user: Annotated[dict, Depends(get_curr
     by_symbol: dict[str, dict] = {}
     for r in sorted(org_rows, key=lambda r: rank.get(r["status"], 9)):
         by_symbol.setdefault((r.get("symbol") or "").strip(), r)
+    matched = list(by_symbol.values())
+    visible, editable = _import_school_access(db, user, matched)
+    is_staff = user["role"] in ("owner", "manager")
+    if not is_staff:  # the recycle bin is the owner's / managers'
+        visible -= {r["id"] for r in matched if r["status"] == "pending_deletion"}
+    may_request = is_staff or _check_permission(db, user, "can_request_school_update")
+    current = _import_current_values(db, [r for r in matched if r["id"] in visible and r["status"] != "directory"])
     match_for = {"active": "client", "pending_deletion": "recycle", "directory": "org_copy"}
     result = {}
     for sym in symbols:
         org = by_symbol.get(sym)
         entry = entries.get(sym)
-        result[sym] = {
+        seen = bool(org) and org["id"] in visible
+        item = {
             "match": match_for[org["status"]] if org else ("directory_only" if entry else "not_in_directory"),
-            "school_id": org["id"] if org else None,
-            "school_name": org["name"] if org else None,
+            "school_id": org["id"] if seen else None,
+            "school_name": org["name"] if seen else None,
             "directory": school_directory.fill_values(entry) if entry else None,
-            "contacts": {k: org[k] for k in _IMPORT_CONTACT_NAME_FIELDS if org and org.get(k)},
+            "contacts": {k: org[k] for k in _IMPORT_CONTACT_NAME_FIELDS if seen and org.get(k)},
         }
+        if org and not seen:
+            item["no_access"] = True
+        elif org and org["status"] != "directory":
+            item["edit_mode"] = "direct" if org["id"] in editable else ("request" if may_request else None)
+            item["current"] = current.get(org["id"])
+        result[sym] = item
     return {"symbols": result}
+
+
+@router.get("/import/users")
+def import_users(user: Annotated[dict, Depends(get_current_user)]):
+    """The org's users for matching the file's advisor cells (name / email / work phone) — for
+    whoever may import, also an advisor who can't open the users list."""
+    db = get_admin_client()
+    _require_can_import_schools(db, user)
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            return (
+                db.table("profiles").select("id, full_name, email, work_phone, role")
+                .eq("org_id", user["org_id"]).order("full_name").execute().data or []
+            )
+        except Exception as exc:
+            if attempt == 0:
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("import_users failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
 
 
 _PROFILE_BULK_FIELDS = {
@@ -2138,6 +2290,8 @@ def _advisor_has_school_access(db, user: dict, school_id: str) -> bool:
     restrict = school_row.data[0].get("restrict_access_to")
     if restrict is None:
         return True
+    if user.get("role") == "advisor" and admin_access.opens_every_school_card(db, user):
+        return True
     if user["id"] in restrict:
         return True
     assigned = (
@@ -2158,7 +2312,7 @@ def _require_school_in_org(db, user: dict, school_id: str) -> None:
     school_row = db.table("schools").select("id, restrict_access_to").eq("id", school_id).eq("org_id", user["org_id"]).execute()
     if not school_row.data:
         raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
-    if user["role"] not in ("owner", "manager") and not _advisor_has_access_to_school_row(db, user["id"], school_row.data[0]):
+    if not _caller_has_school_access(db, user, school_row.data[0]):
         raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
 
 
@@ -2205,7 +2359,8 @@ def list_year_admin_data(
     user: Annotated[dict, Depends(get_current_user)],
     academic_year: str = DEFAULT_ACADEMIC_YEAR,
 ):
-    _require_manager(user)
+    # Also an advisor granted ניהול → בתי ספר — then without any financial field (end of function).
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_schools")
     data = []
     for attempt in range(2):
         try:
@@ -2281,6 +2436,21 @@ def list_year_admin_data(
     except Exception as exc:
         logger.warning("list_year_admin_data control letters enrichment failed (non-fatal): %s", exc)
 
+    # "משתתפים קבועים" carried forward from an earlier year (meeting_participants) for schools whose
+    # plan of this year has none — the plan window shows them and a bulk edit keeps them. Non-fatal.
+    try:
+        need = [sid for sid, r in result.items()
+                if not isinstance((r.get("meeting_plan") or {}).get(meeting_participants.KEY), dict)]
+        if need and ACADEMIC_YEARS.index(academic_year) > 0:
+            for sid, eff in meeting_participants.effective_for_schools(db, need, academic_year).items():
+                result[sid]["meeting_participants_effective"] = eff["participants"]
+                result[sid]["meeting_participants_from_year"] = eff["from_year"]
+    except Exception as exc:
+        logger.warning("list_year_admin_data meeting participants enrichment failed (non-fatal): %s", exc)
+
+    if user["role"] == "advisor":
+        result = {sid: {k: v for k, v in row.items() if k in admin_access.SCHOOLS_TAB_YEAR_FIELDS}
+                  for sid, row in result.items()}
     return result
 
 
@@ -2309,9 +2479,40 @@ def get_year_admin_data(
     if not data:
         data = {"school_id": school_id, "academic_year": academic_year}
         _fill_inherited_year_admin(db, [data], academic_year)
-        return {k: v for k, v in data.items() if k in INHERITED_YEAR_ADMIN_FIELDS and v not in (None, "")}
+        out = {k: v for k, v in data.items() if k in INHERITED_YEAR_ADMIN_FIELDS and v not in (None, "")}
+        out.update(_effective_meeting_participants(db, school_id, academic_year))
+        return out
     _fill_inherited_year_admin(db, [data], academic_year)
+    data.update(_effective_meeting_participants(db, school_id, academic_year))
     return data
+
+
+def _effective_meeting_participants(db, school_id: str, academic_year: str) -> dict:
+    """"משתתפים קבועים" of the school as the year sees them (meeting_participants — carried forward
+    from an earlier year when this year's work plan has none). Non-fatal: {} on failure."""
+    try:
+        eff = meeting_participants.effective_for_schools(db, [school_id], academic_year).get(school_id)
+    except Exception as exc:
+        logger.warning("meeting participants lookup failed (non-fatal): %s", exc)
+        return {}
+    if not eff:
+        return {"meeting_participants_effective": None, "meeting_participants_from_year": None}
+    return {"meeting_participants_effective": eff["participants"], "meeting_participants_from_year": eff["from_year"]}
+
+
+@router.get("/{school_id}/meeting-participants")
+def get_meeting_participants(
+    school_id: str,
+    user: Annotated[dict, Depends(get_current_user)],
+    academic_year: str = DEFAULT_ACADEMIC_YEAR,
+):
+    """The school's fixed participants per meeting type for a year (raw roles / {extra, name}) —
+    used to pre-mark participants in direct coordination and in a new staff meeting."""
+    db = get_admin_client()
+    _require_school_in_org(db, user, school_id)
+    eff = _effective_meeting_participants(db, school_id, academic_year)
+    return {"participants": eff.get("meeting_participants_effective"),
+            "from_year": eff.get("meeting_participants_from_year")}
 
 
 # Advisors (non-manager) may only update the Gefen order amount and the "סגירת שנה" fields
@@ -4116,6 +4317,38 @@ def _advisor_has_access_to_school_row(db, advisor_id: str, school: dict) -> bool
     return bool(row)
 
 
+def _caller_has_school_access(db, user: dict, school: dict) -> bool:
+    """May the CALLER open this school's card? Owner/manager: always (org scope is checked by
+    the caller's query). An advisor: assigned / restrict_access_to as before, or holding the
+    "פגישות" or "משימות" tab of "הרשאות ניהול" (admin_access.CARD_OPENING_KEYS; decided
+    2026-12-24: such an advisor opens every school's card, at the advisor level of editing).
+    Never use it to ask whether ANOTHER advisor has
+    access — that stays _advisor_has_access_to_school_row (booking candidates, matrices)."""
+    if user["role"] in ("owner", "manager"):
+        return True
+    if _advisor_has_access_to_school_row(db, user["id"], school):
+        return True
+    return admin_access.opens_every_school_card(db, user)
+
+
+def _hide_granted_call_content(db, user: dict, school: dict, calls: list[dict]) -> list[dict]:
+    """What was SAID in a colleague's call (AI summary / transcript) needs "שמיעת הקלטות,
+    קריאת סיכומים ותמלולים". An advisor who reaches this school only through "הרשאות ניהול"
+    (פגישות / משימות open every card) gets those calls without their content; at their own schools
+    nothing changes, and their own calls always keep it. Same rule as calls_router.list_calls."""
+    if user["role"] != "advisor" or not calls:
+        return calls
+    if _advisor_has_access_to_school_row(db, user["id"], school):
+        return calls
+    if admin_access.has_admin_access(db, user, "admin_calls_recordings"):
+        return calls
+    return [
+        c if user["id"] in (c.get("advisor_id"), c.get("counterpart_user_id"))
+        else {**c, "ai_summary": None, "ai_transcript_available": False}
+        for c in calls
+    ]
+
+
 @router.get("/{school_id}/advisor-access")
 def check_advisor_access(
     school_id: str,
@@ -4124,7 +4357,7 @@ def check_advisor_access(
 ):
     """Round: advisor-access grant modal. advisor_ids is a comma-separated list; returns
     {advisor_id: bool} for whether each advisor currently has access to the school."""
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_meetings")
     db = get_admin_client()
     school_row = db.table("schools").select("id, restrict_access_to").eq("id", school_id).eq("org_id", user["org_id"]).execute()
     if not school_row.data:
@@ -4148,7 +4381,7 @@ def advisor_access_matrix(
     פגישות / אזור אישי), which render many schools' rows at once and need to know per-row
     which advisors lack access before the AdvisorCell picker can meaningfully flag them.
     Returns {school_id: {advisor_id: bool}}."""
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_meetings")
     db = get_admin_client()
     if not body.school_ids or not body.advisor_ids:
         return {}
@@ -4185,11 +4418,18 @@ def grant_temp_advisor_access(
     body: GrantTempAccessIn,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
     db = get_admin_client()
+    # Also an advisor allowed to schedule other advisors' meetings ("הרשאות ניהול") — the
+    # meetings tab offers temporary access when they pick an advisor without access.
+    # Permanent access (POST /{school_id}/advisors) stays manager-only.
+    if not _manages_others_meetings(db, user):
+        raise HTTPException(status_code=403, detail="אין הרשאה")
     school_check = db.table("schools").select("id").eq("id", school_id).eq("org_id", user["org_id"]).execute()
     if not school_check.data:
         raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
+    advisor_check = db.table("profiles").select("id").eq("id", advisor_id).eq("org_id", user["org_id"]).execute()
+    if not advisor_check.data:
+        raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
     now = datetime.now(timezone.utc)
     starts_at = datetime.fromisoformat(body.starts_at.replace("Z", "+00:00"))
     row = {
@@ -4707,6 +4947,10 @@ def submit_update_request(
 ):
     db = get_admin_client()
     _require_school_in_org(db, user, school_id)
+    # Only a school the caller may see — the saved request (returned below) holds the card's current
+    # values of the requested fields, so another school's request would reveal them.
+    if user["role"] not in ("owner", "manager") and not _advisor_has_school_access(db, user, school_id):
+        raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
     is_delete_action = body.proposed_changes.get("_action") == "delete_school"
     if not is_delete_action and not _check_permission(db, user, "can_edit_school_directly"):
         if not _check_permission(db, user, "can_request_school_update"):
@@ -5286,22 +5530,25 @@ def update_notification_preferences(
     user: Annotated[dict, Depends(get_current_user)],
 ):
     db = get_admin_client()
-    current = user.get("notification_preferences") or {"meeting_reminder": True, "meeting_reminder_minutes": 10}
-    new_prefs = dict(current)
-    if body.meeting_reminder is not None:
-        new_prefs["meeting_reminder"] = body.meeting_reminder
-    if body.meeting_reminder_minutes is not None:
-        new_prefs["meeting_reminder_minutes"] = body.meeting_reminder_minutes
-    if body.notify_call_contact_ambiguous is not None:
-        new_prefs["notify_call_contact_ambiguous"] = body.notify_call_contact_ambiguous
-    if body.notify_voicenter_unknown_call is not None:
-        new_prefs["notify_voicenter_unknown_call"] = body.notify_voicenter_unknown_call
-    if body.notify_voicenter_rep_unmapped is not None:
-        new_prefs["notify_voicenter_rep_unmapped"] = body.notify_voicenter_rep_unmapped
-    if body.notify_round_capacity is not None:
-        new_prefs["notify_round_capacity"] = body.notify_round_capacity
+    # Read fresh, never from the cached profile: a stale copy (or auth's fallback after a failed
+    # lookup) would overwrite the user's other choices.
+    try:
+        rows = db.table("profiles").select("notification_preferences").eq("id", user["id"]).execute().data or []
+    except Exception as exc:
+        logger.warning("update_notification_preferences read failed: %s", exc)
+        raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    current = (rows[0].get("notification_preferences") if rows else None) or {
+        "meeting_reminder": True, "meeting_reminder_minutes": 10}
+    # Every field of NotificationPreferencesIn is a key of the same name — each one sent is saved
+    # (only some were before, so most "התאמה אישית" toggles silently didn't stick).
+    new_prefs = {**current, **body.model_dump(exclude_none=True)}
     db.table("profiles").update({"notification_preferences": new_prefs}).eq("id", user["id"]).execute()
     invalidate_profile_cache(user["id"])
+    if body.notify_attendance_reminder is False:
+        try:
+            attendance_reminders.close_for_user(db, user["id"])
+        except Exception as exc:
+            logger.warning("attendance reminder close_for_user failed (non-fatal): %s", exc)
     return {"ok": True, "notification_preferences": new_prefs}
 
 
@@ -5410,7 +5657,7 @@ def list_all_meetings(
     academic_year: str | None = None,
 ):
     """Org-wide meetings list for the admin 'פגישות' tab. Owner/manager only."""
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_meetings")
     meetings: list = []
 
     for attempt in range(2):
@@ -5589,7 +5836,7 @@ def send_status_reminder(
 ):
     """Send a manual status-update reminder to the meeting's advisors."""
     from datetime import datetime, timezone, timedelta
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_meetings_manage_others")
 
     for attempt in range(2):
         try:
@@ -6959,7 +7206,7 @@ def get_meeting_reminder_status(
             if not m_res.data:
                 return {"reminders": []}
             school_row = m_res.data[0]["schools"]
-            if user["role"] not in ("owner", "manager") and not _advisor_has_access_to_school_row(db, user["id"], school_row):
+            if not _caller_has_school_access(db, user, school_row):
                 return {"reminders": []}
             res = (
                 db.table("meeting_reminders")
@@ -7073,7 +7320,7 @@ def get_school(
 
     # Access check for advisors
     is_advisor = user["role"] not in ("owner", "manager")
-    if is_advisor:
+    if is_advisor and not admin_access.opens_every_school_card(db, user):
         restrict = school_data.get("restrict_access_to")
         if restrict is not None and user["id"] not in (restrict or []):
             assigned = (
@@ -7198,6 +7445,7 @@ def get_me(user: Annotated[dict, Depends(get_current_user)]):
         db = get_admin_client()
         result["can_view_school_card"] = _check_permission(db, user, "can_view_school_card")
         result["can_add_school"] = _check_permission(db, user, "can_add_school")
+        result["can_import_schools"] = _can_import_schools(db, user)
         result["can_delete_schools"] = _check_permission(db, user, "can_delete_schools")
         result["can_edit_school_directly"] = _check_permission(db, user, "can_edit_school_directly")
         result["can_request_school_update"] = _check_permission(db, user, "can_request_school_update")
@@ -7210,6 +7458,8 @@ def get_me(user: Annotated[dict, Depends(get_current_user)]):
         result["can_remove_call_from_school"] = _check_permission(db, user, "can_remove_call_from_school")
         # Org settings are for owner/managers only — an advisor override can never open them.
         _is_staff = user.get("role") in ("owner", "manager")
+        result["can_change_user_role"] = _is_staff and _check_permission(db, user, "can_change_user_role")
+        result["can_view_billing"] = _is_staff and _check_permission(db, user, "can_view_billing")
         result["can_edit_org_settings"] = _is_staff and _check_permission(db, user, "can_edit_org_settings")
         result["can_view_org_settings"] = _is_staff and (
             result["can_edit_org_settings"] or _check_permission(db, user, "can_view_org_settings")
@@ -7230,6 +7480,8 @@ def get_me(user: Annotated[dict, Depends(get_current_user)]):
         _role = user.get("role")
         result["can_view_school_card"] = _role == "owner" or PERMISSION_DEFAULTS["can_view_school_card"].get(_role, False)
         result["can_add_school"] = _role == "owner" or PERMISSION_DEFAULTS["can_add_school"].get(_role, False)
+        result["can_import_schools"] = _role == "owner" or (
+            PERMISSION_DEFAULTS["can_add_school"].get(_role, False) and PERMISSION_DEFAULTS["can_import_schools"].get(_role, False))
         result["can_delete_schools"] = _role == "owner"
         result["can_edit_school_directly"] = _role in ("owner", "manager")
         result["can_request_school_update"] = _role == "owner" or PERMISSION_DEFAULTS["can_request_school_update"].get(_role, False)
@@ -7244,6 +7496,19 @@ def get_me(user: Annotated[dict, Depends(get_current_user)]):
         result["can_edit_org_settings"] = user.get("role") == "owner"
         result["can_edit_own_work_phone"] = user.get("role") != "advisor"
         result["can_edit_own_knowledge_areas"] = user.get("role") != "advisor"
+        result["can_change_user_role"] = user.get("role") == "owner"
+        result["can_view_billing"] = user.get("role") == "owner"
+
+    # "הרשאות ניהול" — the ניהול tabs/actions an advisor was granted (owner/manager: []).
+    # Fail-closed inside admin_access (a failed lookup = no tabs).
+    try:
+        db = get_admin_client()
+        result["admin_tabs"] = admin_access.admin_tabs_for(db, user)
+        result["admin_actions"] = admin_access.admin_actions_for(db, user)
+    except Exception as exc:
+        logger.warning("get_me admin access lookup failed (non-fatal): %s", exc)
+        result["admin_tabs"] = []
+        result["admin_actions"] = []
 
     return result
 
@@ -7667,7 +7932,11 @@ _TYPED_ADVISOR_COUNT_FIELDS = {
 
 @router.get("/users/all")
 def list_users(user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    # Also the user list of ניהול → פגישות / שיחות / ביצועים for an advisor granted one of them.
+    admin_access.require_any_admin_access(get_admin_client(), user,
+                                          ["admin_tab_meetings", "admin_tab_calls", "admin_tab_performance",
+                                           "admin_tab_tasks", "admin_tab_connections", "admin_tab_attendance",
+                                           "admin_tab_users", "admin_tab_schools"])
     profiles = None
     for attempt in range(2):
         try:
@@ -7709,6 +7978,13 @@ def list_users(user: Annotated[dict, Depends(get_current_user)]):
         except Exception as exc:
             logger.warning("list_users ligui count enrichment failed for %s (non-fatal): %s", table_name, exc)
 
+    # An advisor reaches this list only through "הרשאות ניהול" (meetings / calls / performance
+    # pickers) — the work fields only, never birth dates, preferences, MFA or table prefs.
+    if user["role"] == "advisor":
+        keep = {"id", "email", "full_name", "role", "status", "org_id", "control_domains",
+                "control_domain_levels", "work_phone", "gender", "avatar_storage_key",
+                *_TYPED_ADVISOR_COUNT_FIELDS.values()}
+        profiles = [{k: v for k, v in p.items() if k in keep} for p in profiles]
     return profiles
 
 
@@ -7717,10 +7993,22 @@ def invite_user(
     body: UserInviteIn,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
     db_pre = get_admin_client()
-    if not _check_permission(db_pre, user, "can_invite_users"):
-        raise HTTPException(status_code=403, detail="אין הרשאה להזמין משתמשים חדשים")
+    if user["role"] == "advisor":
+        # "הרשאות ניהול" → משתמשים → "הזמנת יועצים חדשים": advisors only.
+        admin_access.require_admin_access(db_pre, user, "admin_users_manage")
+        if body.role != "advisor":
+            raise HTTPException(status_code=403, detail="ניתן להזמין יועצים בלבד")
+    else:
+        _require_manager(user)
+        if not _check_permission(db_pre, user, "can_invite_users"):
+            raise HTTPException(status_code=403, detail="אין הרשאה להזמין משתמשים חדשים")
+    # The role was never validated — a manager could invite someone straight in as "owner",
+    # which update_role refuses. Same rules as update_role.
+    if body.role not in ("owner", "manager", "advisor"):
+        raise HTTPException(status_code=400, detail="תפקיד לא חוקי")
+    if body.role == "owner" and user["role"] != "owner":
+        raise HTTPException(status_code=403, detail="מנהל לא יכול להעניק תפקיד בעלים")
     work_phone = _validate_work_phone(body.work_phone)
     app_url = os.getenv("APP_URL", "https://gefenai.co.il")
     for attempt in range(2):
@@ -7816,7 +8104,7 @@ def resend_invite(
     user_id: str,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_users_manage")
     app_url = os.getenv("APP_URL", "http://localhost:5173")
     for attempt in range(2):
         try:
@@ -7824,6 +8112,7 @@ def resend_invite(
             target = db.table("profiles").select("email, org_id, full_name, role, status").eq("id", user_id).execute()
             if not target.data or target.data[0].get("org_id") != user["org_id"]:
                 raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
+            admin_access.require_may_act_on(user, {"id": user_id, "role": target.data[0].get("role")})
             profile = target.data[0]
             if profile.get("status") != "pending":
                 raise HTTPException(status_code=400, detail="המשתמש כבר פעיל — לא ניתן לשלוח הזמנה מחדש")
@@ -7914,6 +8203,14 @@ def update_role(
                         detail="לא ניתן לשנות את תפקיד הבעלים היחיד. יש להגדיר בעלים אחר לפני שינוי תפקיד זה."
                     )
             db.table("profiles").update({"role": body.role}).eq("id", user_id).execute()
+            # "הרשאות ניהול" belong to an advisor as one: a role change drops them, so a manager
+            # demoted later never silently gets back tabs granted long ago.
+            if body.role != current_role:
+                try:
+                    db.table("user_permission_overrides").delete().eq("user_id", user_id) \
+                        .in_("permission", sorted(admin_access.ALL_KEYS)).execute()
+                except Exception as exc:
+                    logger.warning("update_role admin access cleanup failed (non-fatal): %s", exc)
             # A new owner can also change whose role defaults _get_owner_id reads.
             invalidate_permission_cache()
             # Update user_metadata in Auth so the next JWT refresh reflects the new role
@@ -7986,8 +8283,12 @@ def update_user_profile(
     body: UserProfileUpdateIn,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
+    # Also an advisor with "הרשאות ניהול" → משתמשים → "עריכת פרטי יועצים": other advisors only,
+    # and never their birth date (personal data the users tab doesn't show them).
+    admin_access.require_admin_access(get_admin_client(), user, "admin_users_manage")
     provided = body.model_dump(exclude_unset=True)
+    if user["role"] == "advisor" and "birth_date" in provided:
+        raise HTTPException(status_code=403, detail="אין הרשאה לעדכן תאריך לידה")
     if "work_phone" in provided:
         provided["work_phone"] = _validate_work_phone(provided["work_phone"])
     if "control_domain_levels" in provided:
@@ -8004,9 +8305,10 @@ def update_user_profile(
     for attempt in range(2):
         try:
             db = get_admin_client()
-            target = db.table("profiles").select("org_id").eq("id", user_id).execute()
+            target = db.table("profiles").select("id, org_id, role").eq("id", user_id).execute()
             if not target.data or target.data[0].get("org_id") != user["org_id"]:
                 raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
+            admin_access.require_may_act_on(user, target.data[0])
             db.table("profiles").update(data).eq("id", user_id).execute()
             break
         except HTTPException:
@@ -9622,7 +9924,7 @@ def list_school_calls(
     if not school_row.data:
         raise HTTPException(status_code=404, detail="בית ספר לא נמצא")
     _ensure_can_view_school_card(db, user)
-    if user["role"] not in ("owner", "manager") and not _advisor_has_access_to_school_row(db, user["id"], school_row.data[0]):
+    if not _caller_has_school_access(db, user, school_row.data[0]):
         raise HTTPException(status_code=403, detail="אין הרשאה לצפות בבית ספר זה")
 
     start_date, end_date = get_academic_year_date_range(academic_year or DEFAULT_ACADEMIC_YEAR)
@@ -9632,6 +9934,7 @@ def list_school_calls(
     try:
         school_calls = _pull_school_calls(user["org_id"], school_id, date_from, date_to)
         calls = mark_school_unlinkable(collapse_school_calls(school_calls), school_calls, user, school_id)
+        calls = _hide_granted_call_content(db, user, school_row.data[0], calls)
     except HTTPException as exc:
         if exc.status_code == 400:
             # Calls integration not configured/enabled for this org — friendly empty state, not an error
@@ -10315,7 +10618,7 @@ def _require_school_access_for_meeting_activity(db, user: dict, school_id: str) 
     school_row = db.table("schools").select("id, restrict_access_to, client_type").eq("id", school_id).eq("org_id", user["org_id"]).execute()
     if not school_row.data:
         raise HTTPException(status_code=404, detail="בית ספר לא נמצא")
-    if user["role"] not in ("owner", "manager") and not _advisor_has_access_to_school_row(db, user["id"], school_row.data[0]):
+    if not _caller_has_school_access(db, user, school_row.data[0]):
         raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
     return school_row.data[0]
 
@@ -10366,7 +10669,7 @@ def get_meeting_actual_detail(school_id: str, meeting_id: str, user: Annotated[d
     from zoneinfo import ZoneInfo
 
     db = get_admin_client()
-    _require_school_access_for_meeting_activity(db, user, school_id)
+    detail_school = _require_school_access_for_meeting_activity(db, user, school_id)
 
     m_res = db.table("meetings").select("*").eq("id", meeting_id).eq("school_id", school_id).execute()
     if not m_res.data:
@@ -10473,7 +10776,7 @@ def get_meeting_actual_detail(school_id: str, meeting_id: str, user: Annotated[d
         "calls_duration_seconds": calls_seconds,
         "offline_duration_seconds": offline_seconds,
         "total_seconds": calls_seconds + offline_seconds,
-        "calls": calls_out,
+        "calls": _hide_granted_call_content(db, user, detail_school, calls_out),
         "offline_entries": offline_entries,
         "offline_blocks": offline_blocks,
         "other_meetings_same_day": other_meetings_same_day,
@@ -10976,6 +11279,15 @@ def list_meetings(school_id: str, user: Annotated[dict, Depends(get_current_user
     return meetings
 
 
+def _manages_others_meetings(db, user: dict) -> bool:
+    """Owner/manager, or an advisor granted פגישות → "קביעה, עריכה ומחיקה של פגישות של יועצים
+    אחרים" (admin_access). The one rule for every meeting write that an advisor may otherwise
+    do only on meetings they perform."""
+    if user["role"] in ("owner", "manager"):
+        return True
+    return admin_access.has_admin_access(db, user, "admin_meetings_manage_others")
+
+
 def _enforce_advisor_ids_for_role(db, user: dict, requested_ids: list[str] | None, context: str) -> list[str]:
     """An advisor-role user may never be assigned as anyone but themselves on a meeting —
     only owner/manager may set advisor_ids to someone else. Coerces silently (defense-in-depth;
@@ -10985,8 +11297,11 @@ def _enforce_advisor_ids_for_role(db, user: dict, requested_ids: list[str] | Non
     For owner/manager, also drops any requested id that isn't a profile in the caller's own
     org — without this, an owner/manager could assign a cross-org user_id as the meeting's
     advisor, which later lets graph_client resolve that other org's advisor's mailbox for
-    the Outlook sync (same missing-org-check bug class as the rest of this audit)."""
-    if user["role"] in ("owner", "manager"):
+    the Outlook sync (same missing-org-check bug class as the rest of this audit).
+
+    An advisor granted "הרשאות ניהול" → פגישות → "קביעה, עריכה ומחיקה של פגישות של יועצים
+    אחרים" is treated like a manager here (`_manages_others_meetings`)."""
+    if _manages_others_meetings(db, user):
         ids = requested_ids if requested_ids is not None else []
         if not ids:
             return ids
@@ -12392,8 +12707,10 @@ def send_direct_coordination_request(
     each with its own service type / advisors' availability / participants chosen up front
     by the manager. Mirrors the AI-agent bulk booking-link flow's building blocks
     (booking_token_logic.py / booking_logic.py / meeting_booking_router.py) but always mints
-    a fresh token (no reuse) since this is a one-off targeted action, not a recurring batch."""
-    _require_manager(user)
+    a fresh token (no reuse) since this is a one-off targeted action, not a recurring batch.
+    Also an advisor allowed to schedule other advisors' meetings ("הרשאות ניהול")."""
+    if not _manages_others_meetings(get_admin_client(), user):
+        raise HTTPException(status_code=403, detail="אין הרשאה")
     if not body.ranges:
         raise HTTPException(status_code=400, detail="יש להוסיף לפחות טווח תאריכים אחד")
 
@@ -12629,7 +12946,7 @@ def update_meeting(school_id: str, meeting_id: str, body: MeetingIn, user: Annot
         raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
     if client_entities.is_entity(school_check.data[0]) and "meeting_service_type" in body.model_fields_set:
         client_entities.check_meeting_service_type(body.meeting_service_type)
-    is_manager = user["role"] in ("owner", "manager")
+    is_manager = _manages_others_meetings(db, user)
     existing_advisor_ids: list[str] = []
     if not is_manager:
         # NOT .single() — that raises PGRST116 on zero matches (e.g. a nonexistent or
@@ -12938,7 +13255,7 @@ def patch_meeting(school_id: str, meeting_id: str, body: MeetingStatusPatchIn, u
         raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
     if client_entities.is_entity(school_check.data[0]) and "meeting_service_type" in body.model_fields_set:
         client_entities.check_meeting_service_type(body.meeting_service_type)
-    if user["role"] not in ("owner", "manager"):
+    if not _manages_others_meetings(db, user):
         # NOT .single() — that raises PGRST116 on zero matches (e.g. a nonexistent or
         # cross-school meeting_id, which is the normal/expected case here, not an error),
         # which would be misreported as a 503 instead of the intended 404.
@@ -12988,7 +13305,7 @@ def move_meeting_academic_year(school_id: str, meeting_id: str, body: MeetingMov
     meeting = rows[0] if rows else None
     if not meeting:
         raise HTTPException(status_code=404, detail="פגישה לא נמצאה")
-    if user["role"] not in ("owner", "manager"):
+    if not _manages_others_meetings(db, user):
         existing_advisor_ids = meeting.get("advisor_ids") or ([meeting["advisor_id"]] if meeting.get("advisor_id") else [])
         if user["id"] not in existing_advisor_ids:
             raise HTTPException(status_code=403, detail="אין לך הרשאה לערוך פגישה זו — הפגישה משויכת ליועץ אחר")
@@ -13342,7 +13659,7 @@ def delete_meeting(school_id: str, meeting_id: str, user: Annotated[dict, Depend
         raise HTTPException(status_code=404, detail="פגישה לא נמצאה")
     advisors = shared_meetings.org_advisors(db, user["org_id"], existing[0])
     advisor_ids = [a["id"] for a in advisors]
-    is_manager = user["role"] in ("owner", "manager")
+    is_manager = _manages_others_meetings(db, user)
     if not is_manager and advisor_ids and user["id"] not in advisor_ids:
         raise HTTPException(status_code=403, detail="אין לך הרשאה למחוק פגישה זו — הפגישה משויכת ליועץ אחר")
     is_draft = (
@@ -13373,7 +13690,7 @@ def reassign_meeting_school(meeting_id: str, body: MeetingReassignSchoolIn, user
     the new school), which is worse than just showing the school name until participants
     are re-selected for the new school.
     """
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_meetings_manage_others")
     db = None
     meeting = None
     for attempt in range(2):
@@ -14040,6 +14357,8 @@ PERMISSION_DEFAULTS: dict[str, dict[str, bool]] = {
     "can_change_user_role":         {"manager": False, "advisor": False},
     "can_delete_schools":           {"manager": False, "advisor": False},
     "can_add_school":               {"manager": True,  "advisor": False},
+    # Excel import of many schools at once — needs can_add_school too. Granted by the owner only.
+    "can_import_schools":           {"manager": True,  "advisor": False},
     "can_edit_school_directly":     {"manager": True,  "advisor": False},
     "can_request_school_update":    {"manager": True,  "advisor": True},
     "can_delete_own_meetings":      {"manager": True,  "advisor": True},
@@ -14066,7 +14385,7 @@ PERMISSION_DEFAULTS: dict[str, dict[str, bool]] = {
 # Permission keys only the owner may grant or revoke (role default or per-user override) —
 # a manager holding can_manage_*_permissions must not be able to grant them to themselves
 # through another manager or the role default.
-OWNER_ONLY_GRANT_PERMISSIONS = {"can_view_org_settings", "can_edit_org_settings"}
+OWNER_ONLY_GRANT_PERMISSIONS = {"can_view_org_settings", "can_edit_org_settings", "can_import_schools"}
 
 # Permission keys that are not applicable to managers (manager/owner always edit their
 # own profile directly, so these gates only ever apply to advisors).
@@ -14080,6 +14399,7 @@ PERMISSION_LABELS: dict[str, str] = {
     "can_change_user_role":         "לשנות תפקיד של משתמש",
     "can_delete_schools":           "למחוק בית ספר קיים",
     "can_add_school":               "להוסיף בית ספר חדש",
+    "can_import_schools":           "לייבא בתי ספר מקובץ אקסל (הוספה ועדכון של הרבה בתי ספר בבת אחת)",
     "can_edit_school_directly":     "לערוך בית ספר קיים ישירות (מבלי להגיש בקשה לעריכת פרטים)",
     "can_request_school_update":    "להגיש בקשה לעריכת פרטי בית ספר",
     "can_delete_own_meetings":      "למחוק נתוני פגישה של בית ספר",
@@ -14145,6 +14465,7 @@ def invalidate_permission_cache() -> None:
     with _permission_cache_lock:
         _permission_cache.clear()
         _permission_cache_gen += 1
+    admin_access.clear_cache()
 
 
 def _check_permission(db, user: dict, permission: str) -> bool:
@@ -14510,9 +14831,11 @@ def report_meeting_end(school_id: str, meeting_id: str, body: EndReportIn, user:
 # bell notifications / popups, and the status update from them.
 
 @router.get("/meetings/overdue-status/popup-due")
-def get_overdue_popup_due(user: Annotated[dict, Depends(get_current_user)], include_advisor_pending: bool = False):
+def get_overdue_popup_due(user: Annotated[dict, Depends(get_current_user)], include_advisor_pending: bool = False,
+                          include_attendance: bool = False):
     """Polled every minute by the sidebar — one small query, never raises (§9). The daily
-    "יועץ מלווה טרם הוגדר" popup is checked only when asked (the sidebar asks every 5 minutes)."""
+    "יועץ מלווה טרם הוגדר" and "שעון נוכחות" popups are checked only when asked (the sidebar asks
+    every 5 minutes)."""
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -14522,14 +14845,28 @@ def get_overdue_popup_due(user: Annotated[dict, Depends(get_current_user)], incl
             return {"popup_due": overdue_status_alerts.KIND_PERSONAL in due,
                     "summary_popup_due": is_manager and overdue_status_alerts.KIND_SUMMARY in due,
                     "advisor_pending_popup_due": bool(include_advisor_pending and is_manager
-                                                      and advisor_pending_alerts.popup_due(db, user["org_id"], user["id"]))}
+                                                      and advisor_pending_alerts.popup_due(db, user["org_id"], user["id"])),
+                    **_attendance_popup(db, user, include_attendance)}
         except Exception as exc:
             if attempt == 0:
                 reset_admin_client()
                 time.sleep(0.1)
             else:
                 logger.warning("get_overdue_popup_due failed after 2 attempts: %s", exc)
-    return {"popup_due": False, "summary_popup_due": False, "advisor_pending_popup_due": False}
+    return {"popup_due": False, "summary_popup_due": False, "advisor_pending_popup_due": False,
+            "attendance_popup_due": False, "attendance_popup_months": []}
+
+
+def _attendance_popup(db, user: dict, asked: bool) -> dict:
+    """The daily "שעון נוכחות" popup + the month it asks about (on the 1st: the previous month's
+    final reminder). Its own try: a failure here never hides the meetings popups of the same poll."""
+    months: list[str] = []
+    if asked:
+        try:
+            months = attendance_reminders.popup_due(db, user["org_id"], user["id"], attendance_reminders.il_now())
+        except Exception as exc:
+            logger.warning("attendance popup-due check failed (non-fatal): %s", exc)
+    return {"attendance_popup_due": bool(months), "attendance_popup_months": months}
 
 
 @router.get("/meetings/overdue-status/my")
@@ -14580,10 +14917,13 @@ class OverduePopupShownIn(BaseModel):
 
 @router.post("/meetings/overdue-status/popup-shown")
 def mark_overdue_popup_shown(body: OverduePopupShownIn, user: Annotated[dict, Depends(get_current_user)]):
-    if body.kind not in (overdue_status_alerts.KIND_PERSONAL, overdue_status_alerts.KIND_SUMMARY, "advisor_pending"):
+    if body.kind not in (overdue_status_alerts.KIND_PERSONAL, overdue_status_alerts.KIND_SUMMARY, "advisor_pending",
+                         attendance_reminders.POPUP_KIND):
         raise HTTPException(status_code=400, detail="סוג לא תקין")
     try:
-        if body.kind == "advisor_pending":
+        if body.kind == attendance_reminders.POPUP_KIND:
+            attendance_reminders.mark_popup_shown(get_admin_client(), user["org_id"], user["id"])
+        elif body.kind == "advisor_pending":
             advisor_pending_alerts.mark_popup_shown(get_admin_client(), user["org_id"], user["id"])
         else:
             overdue_status_alerts.mark_popup_shown(get_admin_client(), user["org_id"], user["id"], body.kind)
@@ -14742,8 +15082,10 @@ def get_override_counts(user: Annotated[dict, Depends(get_current_user)]):
             # Was unscoped — returned override counts for users in EVERY org. Scope to the
             # caller's org via profiles.
             org_user_ids = {p["id"] for p in (db.table("profiles").select("id").eq("org_id", user["org_id"]).execute().data or [])}
-            rows = db.table("user_permission_overrides").select("user_id").execute().data or []
+            rows = db.table("user_permission_overrides").select("user_id, permission").execute().data or []
             rows = [r for r in rows if r["user_id"] in org_user_ids]
+            # "הרשאות ניהול" have their own badge (GET /permissions/admin-access) — not counted here.
+            rows = [r for r in rows if r.get("permission") not in admin_access.ALL_KEYS]
             counts: dict[str, int] = {}
             for r in rows:
                 uid = r["user_id"]
@@ -14845,6 +15187,113 @@ def set_user_override(user_id: str, body: UserPermissionOverrideIn, user: Annota
             else:
                 logger.error("set_user_override failed: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב")
+
+
+# ---------------------------------------------------------------------------
+# "הרשאות ניהול" — ניהול tabs granted to one advisor (backend/admin_access.py)
+# ---------------------------------------------------------------------------
+
+class AdminAccessIn(BaseModel):
+    keys: list[str]
+
+
+def _require_can_grant_admin_access(db, user: dict) -> None:
+    """Owner, or a manager with "לערוך הרשאות של יועצים" (decided 2026-12-24)."""
+    if user["role"] == "owner":
+        return
+    if user["role"] == "manager" and _check_permission(db, user, "can_manage_user_permissions"):
+        return
+    raise HTTPException(status_code=403, detail="אין לך הרשאה להעניק הרשאות ניהול")
+
+
+@router.get("/permissions/admin-access")
+def get_admin_access_overview(user: Annotated[dict, Depends(get_current_user)]):
+    """The window's options + what every advisor of the org holds ({user_id: [keys]})."""
+    _require_manager(user)
+    db = get_admin_client()
+    can_edit = user["role"] == "owner" or _check_permission(db, user, "can_manage_user_permissions")
+    options = {
+        "tabs": [{"key": t["key"], "label": t["label"]} for t in admin_access.TABS if t["available"]],
+        "actions": [{"key": a["key"], "parent": a["parent"], "label": a["label"]}
+                    for a in admin_access.ACTIONS if a["parent"] in admin_access.AVAILABLE_TAB_KEYS],
+    }
+    granted: dict[str, list[str]] = {}
+    try:
+        advisor_ids = [p["id"] for p in (db.table("profiles").select("id").eq("org_id", user["org_id"])
+                                          .eq("role", "advisor").execute().data or [])]
+        if advisor_ids:
+            rows = db.table("user_permission_overrides").select("user_id, permission, allowed") \
+                .in_("user_id", advisor_ids).in_("permission", sorted(admin_access.ALL_KEYS)).execute().data or []
+            for r in rows:
+                if r.get("allowed") is True and r["permission"] in admin_access.GRANTABLE_KEYS:
+                    granted.setdefault(r["user_id"], []).append(r["permission"])
+    except Exception as exc:
+        logger.warning("get_admin_access_overview lookup failed (non-fatal): %s", exc)
+    return {"options": options, "granted": granted, "can_edit": can_edit}
+
+
+@router.put("/permissions/admin-access/{user_id}")
+def set_admin_access(user_id: str, body: AdminAccessIn, user: Annotated[dict, Depends(get_current_user)]):
+    """Replaces the advisor's "הרשאות ניהול" with exactly `keys` (what the window shows ticked)."""
+    db = get_admin_client()
+    _require_can_grant_admin_access(db, user)
+    if user_id == user["id"]:
+        raise HTTPException(status_code=403, detail="לא ניתן לשנות הרשאות ניהול של עצמך")
+    target = db.table("profiles").select("id, role, full_name, email").eq("id", user_id) \
+        .eq("org_id", user["org_id"]).execute().data or []
+    if not target:
+        raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
+    if target[0].get("role") != "advisor":
+        raise HTTPException(status_code=400, detail="הרשאות ניהול ניתנות ליועצים בלבד — למנהל יש כבר גישה לכל הטאבים")
+    wanted = admin_access.clean_requested_keys(body.keys)
+
+    existing = db.table("user_permission_overrides").select("permission, allowed").eq("user_id", user_id) \
+        .in_("permission", sorted(admin_access.ALL_KEYS)).execute().data or []
+    before = {r["permission"] for r in existing if r.get("allowed") is True}
+    # Rows of keys not offered right now (a tab not yet available) are left as they are.
+    to_remove = [r["permission"] for r in existing
+                 if r["permission"] in admin_access.GRANTABLE_KEYS and r["permission"] not in wanted]
+    to_add = sorted(wanted - before)
+    owner_id = _get_owner_id(db, user)
+    if to_remove:
+        db.table("user_permission_overrides").delete().eq("user_id", user_id).in_("permission", to_remove).execute()
+    if to_add:
+        db.table("user_permission_overrides").upsert(
+            [{"user_id": user_id, "owner_id": owner_id, "permission": k, "allowed": True} for k in to_add],
+            on_conflict="user_id,permission",
+        ).execute()
+    invalidate_permission_cache()
+
+    added_tabs = [admin_access.LABELS[k] for k in to_add if k in admin_access.TAB_KEYS]
+    removed_tabs = [admin_access.LABELS[k] for k in to_remove if k in admin_access.TAB_KEYS]
+    # Actions inside a tab the advisor kept (a removed tab already says its actions are gone).
+    added_actions = [admin_access.LABELS[k] for k in to_add if k in admin_access.ACTION_PARENT]
+    removed_actions = [admin_access.LABELS[k] for k in to_remove
+                       if k in admin_access.ACTION_PARENT and admin_access.ACTION_PARENT[k] not in to_remove]
+    logger.info("admin access for %s changed by %s: +%s -%s", user_id, user["id"], to_add, to_remove)
+    parts = []
+    if added_tabs:
+        parts.append("קיבלת גישה בניהול ל: " + ", ".join(added_tabs))
+    if added_actions:
+        parts.append("נוספה לך הרשאה: " + ", ".join(added_actions))
+    if removed_tabs:
+        parts.append("הוסרה הגישה שלך בניהול ל: " + ", ".join(removed_tabs))
+    if removed_actions:
+        parts.append("הוסרה ממך ההרשאה: " + ", ".join(removed_actions))
+    if parts:
+        _create_notifications(db, [{
+            "recipient_id": user_id,
+            "type": "admin_access_changed",
+            "data": {
+                "title": " · ".join(parts),
+                "changer_name": user.get("full_name") or user.get("email", ""),
+                "added": to_add,
+                "removed": to_remove,
+                # A click opens ניהול (nothing to open when access was only removed).
+                **({"deeplink": "/admin"} if (added_tabs or added_actions) else {}),
+            },
+        }], pref_key="notify_role_changed")
+    return {"ok": True, "keys": sorted(wanted)}
 
 
 # ---------------------------------------------------------------------------

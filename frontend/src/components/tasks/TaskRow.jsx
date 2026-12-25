@@ -41,7 +41,7 @@ function GenericCell({ col, task }) {
 // One row of the redesigned Tasks table. Clicking the row (outside the 3-dot menu / rename
 // input) toggles inline expansion via TaskRowExpandedDetail, matching TaskMeetingResolutionModal
 // .jsx's existing expand/collapse card pattern, just hosted inside a real <table> row.
-function TaskRow({ task, visibleColumns, expanded, onToggleExpand, onChanged, onTaskRefreshed, onRequestDelete, roundName }) {
+function TaskRow({ task, visibleColumns, expanded, onToggleExpand, onChanged, onTaskRefreshed, onRequestDelete, roundName, canManage = true }) {
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState(task.name || "");
   const [saving, setSaving] = useState(false);
@@ -130,9 +130,9 @@ function TaskRow({ task, visibleColumns, expanded, onToggleExpand, onChanged, on
         <td className="px-2 py-2" onClick={e => e.stopPropagation()}>
           <TaskRowMenu
             pinned={!!task.pinned_at}
-            onRename={() => setRenaming(true)}
+            onRename={canManage ? () => setRenaming(true) : undefined}
             onTogglePin={togglePin}
-            onDelete={() => onRequestDelete(task.id)}
+            onDelete={canManage ? () => onRequestDelete(task.id) : undefined}
           />
         </td>
       </tr>

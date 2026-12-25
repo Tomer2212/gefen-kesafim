@@ -4,6 +4,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import HourMinuteInput from "./HourMinuteInput";
 import { SLOT_LABELS } from "./meetings/meetingCoordinatorSlots";
 import { FOUNDED_YEAR_ERROR, foundedYearForApi, foundedYearInput, isValidFoundedYear } from "../constants/schoolProfileFields";
+import { compareItems } from "./schoolImport/existingSchoolCompare";
 
 // Interactive resolution modal for the school Excel import. Mirrors the UX of
 // MeetingImportProblemsModal: one card per problematic row, every problem must be
@@ -80,10 +81,12 @@ function AdvisorMultiPick({ idPrefix, label, value, candidates, allUsers, firstP
             {skipLabel}
           </button>
         )}
-        <button type="button" onClick={onToggleInvite}
-          className="text-xs px-2.5 py-1.5 rounded-lg font-medium text-blue-600 hover:bg-blue-50">
-          הזמן משתמש חדש
-        </button>
+        {onToggleInvite && (
+          <button type="button" onClick={onToggleInvite}
+            className="text-xs px-2.5 py-1.5 rounded-lg font-medium text-blue-600 hover:bg-blue-50">
+            הזמן משתמש חדש
+          </button>
+        )}
       </div>
       <p className="text-[11px] text-slate-500">אפשר לבחור יותר מיועץ אחד — למשל כשבתא נכתבו כמה יועצים יחד.</p>
     </div>
@@ -142,7 +145,9 @@ function InviteAdvisorForm({ onInvited, onCancel }) {
 // `slotsFor(row, serviceType, stage)` → {requiredSlots, coordinators}: re-derives the meeting
 // coordinator slots when the user picks a service type / accounts the file didn't give.
 // `onBack` (optional): "חזרה" to the column mapping (answers given here are not kept).
-export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slotsFor, autoConfirmDuplicates, onCommit, onClose, onBack }) {
+// `isStaff` (owner/manager): may update an existing school's "פרטי ליווי" and advisors too.
+// `canInviteUsers`: offers "הזמן משתמש חדש" next to an unrecognized advisor name.
+export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slotsFor, autoConfirmDuplicates, isStaff = true, canInviteUsers = true, onCommit, onClose, onBack }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [sessionUsers, setSessionUsers] = useState([]);
   const [excluded, setExcluded] = useState(new Set());
@@ -153,6 +158,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
   const [crossColumn, setCrossColumn] = useState({}); // advisor group key -> also apply in the other advisor columns
 
   const allUsers = useMemo(() => [...(users || []), ...sessionUsers], [users, sessionUsers]);
+  const compareCache = new Map(); // rowIndex -> compareItems(...), rebuilt on every render
   const reqFor = requiredTypesFor || (() => []);
   const problemRows = rows.filter(r => r.problems.length > 0);
   const okCount = rows.length - problemRows.length;
@@ -184,6 +190,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
       // symbol match can only be an existing reference school (an active-client match is
       // filtered out entirely before rows ever reach this modal — see confirmImport).
       confirmUpdateDuplicate: !!autoConfirmDuplicates,
+      updatePicks: {}, // compare item key -> bool (absent = the item's default)
     };
   }
   const getRes = (row) => res[row.rowIndex] || defaultRes(row);
@@ -327,7 +334,8 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
     const items = [];
     if (row.fileDuplicateRows && row.fileDuplicateRows.filter(m => !excluded.has(m.rowIndex)).length > 1) items.push("file_duplicate");
     if ((!row.name || !row.symbol) && !(r.name.trim() && r.symbol.trim())) items.push("identity");
-    if (row.duplicateSymbol && !r.confirmUpdateDuplicate) items.push("duplicate_symbol");
+    if (isLocked(row)) return ["duplicate_locked"];
+    if (row.duplicateSymbol && !r.confirmUpdateDuplicate && compareFor(row).length > 0) items.push("duplicate_symbol");
     for (const slot of missingCoordSlots(row)) {
       const d = r.coordDrafts[slot];
       if (!(d && d.role && d.name.trim())) items.push(`coordinator:${slot}`);
@@ -350,18 +358,21 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
   const includedCount = rows.length - excluded.size;
 
   const unresolvedDuplicateRows = problemRows.filter(row =>
-    !excluded.has(row.rowIndex) && row.duplicateSymbol && !getRes(row).confirmUpdateDuplicate
+    !excluded.has(row.rowIndex) && row.duplicateSymbol && !isLocked(row)
+    && !getRes(row).confirmUpdateDuplicate && compareFor(row).length > 0
   );
+  const lockedRows = problemRows.filter(row => !excluded.has(row.rowIndex) && isLocked(row));
   function confirmAllDuplicates() {
     unresolvedDuplicateRows.forEach(row => patchRes(row, { confirmUpdateDuplicate: true }));
   }
-  function excludeAllDuplicates() {
+  function excludeRows(list) {
     setExcluded(prev => {
       const next = new Set(prev);
-      unresolvedDuplicateRows.forEach(row => next.add(row.rowIndex));
+      list.forEach(row => next.add(row.rowIndex));
       return next;
     });
   }
+  const excludeAllDuplicates = () => excludeRows(unresolvedDuplicateRows);
 
   // A symbol repeated in the file: keep this row, remove the others with the same symbol.
   function keepOnlyThisRow(row) {
@@ -383,6 +394,97 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
     });
   }
 
+  // What the row would save, with every answer given in this window applied.
+  function buildFinal(row) {
+    const r = getRes(row);
+    const school = { ...row.school };
+    const yearAdmin = { ...row.yearAdmin };
+    if (!row.name || !row.symbol) { school.name = r.name.trim(); school.symbol = r.symbol.trim(); }
+    if (row.financeSoftwareIssue) {
+      school.finance_software = r.financeSoftware ?? "";
+      // "אחר" keeps the file's unrecognized text as the free-text software name.
+      if (school.finance_software === "other") school.finance_software_other_text = (row.financeSoftwareRaw || "").trim();
+    }
+    for (const fi of (row.fieldIssues || [])) {
+      const val = r.fields[fi.field];
+      if (val === undefined) continue;
+      (fi.target === "yearAdmin" ? yearAdmin : school)[fi.field] = val;
+    }
+    // Fill in any still-missing slots from this row's drafts, writing the manually-typed
+    // name into the corresponding contact field too (a slot resolved automatically from
+    // the file already has its name field populated — only manual drafts need this).
+    const info = slotInfo(row);
+    const coordinators = { ...(info.coordinators || {}) };
+    for (const slot of missingCoordSlots(row)) {
+      const d = r.coordDrafts[slot];
+      if (d?.role && d.name?.trim()) {
+        coordinators[slot] = d.role;
+        const nameField = COORDINATOR_NAME_FIELD[d.role];
+        if (nameField) school[nameField] = d.name.trim();
+      }
+    }
+    school.meeting_coordinators = coordinators;
+    school.meeting_coordinator = Object.values(coordinators).find(Boolean) || null;
+    const pendingTypes = (r.pending || []).filter(t => finalIds(row, t).length === 0);
+    if (pendingTypes.length) school.advisor_pending_types = pendingTypes;
+    return {
+      requiredSlots: info.requiredSlots,
+      final: {
+        school,
+        yearAdmin,
+        advisorIdsByType: {
+          gefen: finalIds(row, "gefen"),
+          current: finalIds(row, "current"),
+          district: finalIds(row, "district"),
+        },
+        generalNotes: row.generalNotes,
+      },
+    };
+  }
+
+  // ── A school that already exists: "עכשיו בכרטיס ↔ בקובץ" ──
+  function isLocked(row) {
+    return !!row.duplicateSymbol && (row.duplicateSymbol.noAccess || !row.duplicateSymbol.editMode);
+  }
+  function compareFor(row) {
+    const dup = row.duplicateSymbol;
+    if (!dup || isLocked(row)) return [];
+    if (!compareCache.has(row.rowIndex)) {
+      compareCache.set(row.rowIndex, compareItems(buildFinal(row).final, dup.current, { isStaff, editMode: dup.editMode, users: allUsers }));
+    }
+    return compareCache.get(row.rowIndex);
+  }
+  // Every field that differs in the not-yet-decided rows — ticked / unticked in all of them at once
+  // (e.g. a new principal phone in 300 schools), instead of row by row.
+  function bulkFields() {
+    const byKey = new Map();
+    for (const row of unresolvedDuplicateRows) {
+      for (const item of compareFor(row)) {
+        if (item.locked) continue;
+        if (!byKey.has(item.key)) byKey.set(item.key, { key: item.key, label: item.label, rows: [] });
+        byKey.get(item.key).rows.push({ row, item });
+      }
+    }
+    return [...byKey.values()];
+  }
+  function setPickedInRows(entries, on) {
+    setRes(prev => {
+      const next = { ...prev };
+      for (const { row, item } of entries) {
+        const cur = next[row.rowIndex] || defaultRes(row);
+        next[row.rowIndex] = { ...cur, updatePicks: { ...cur.updatePicks, [item.key]: on } };
+      }
+      return next;
+    });
+  }
+  function isPicked(row, item) {
+    const v = getRes(row).updatePicks?.[item.key];
+    return !item.locked && (v === undefined ? item.defaultOn : v);
+  }
+  function setPicked(row, key, on) {
+    patchRes(row, { updatePicks: { ...getRes(row).updatePicks, [key]: on } });
+  }
+
   function handleSubmit() {
     setSubmitting(true);
     setSubmitError(null);
@@ -390,51 +492,15 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
       const commitRows = rows
         .filter(row => !excluded.has(row.rowIndex))
         .map(row => {
-          const r = getRes(row);
-          const school = { ...row.school };
-          const yearAdmin = { ...row.yearAdmin };
-          if (!row.name || !row.symbol) { school.name = r.name.trim(); school.symbol = r.symbol.trim(); }
-          if (row.financeSoftwareIssue) {
-            school.finance_software = r.financeSoftware ?? "";
-            // "אחר" keeps the file's unrecognized text as the free-text software name.
-            if (school.finance_software === "other") school.finance_software_other_text = (row.financeSoftwareRaw || "").trim();
+          const built = buildFinal(row);
+          const dup = row.duplicateSymbol;
+          if (dup) {
+            Object.assign(built.final, {
+              existingSchoolId: dup.id, editMode: dup.editMode, current: dup.current,
+              updateItems: compareFor(row).filter(item => isPicked(row, item)).map(item => item.key),
+            });
           }
-          for (const fi of (row.fieldIssues || [])) {
-            const val = r.fields[fi.field];
-            if (val === undefined) continue;
-            (fi.target === "yearAdmin" ? yearAdmin : school)[fi.field] = val;
-          }
-          // Fill in any still-missing slots from this row's drafts, writing the manually-typed
-          // name into the corresponding contact field too (a slot resolved automatically from
-          // the file already has its name field populated — only manual drafts need this).
-          const info = slotInfo(row);
-          const coordinators = { ...(info.coordinators || {}) };
-          for (const slot of missingCoordSlots(row)) {
-            const d = r.coordDrafts[slot];
-            if (d?.role && d.name?.trim()) {
-              coordinators[slot] = d.role;
-              const nameField = COORDINATOR_NAME_FIELD[d.role];
-              if (nameField) school[nameField] = d.name.trim();
-            }
-          }
-          school.meeting_coordinators = coordinators;
-          school.meeting_coordinator = Object.values(coordinators).find(Boolean) || null;
-          const pendingTypes = (r.pending || []).filter(t => finalIds(row, t).length === 0);
-          if (pendingTypes.length) school.advisor_pending_types = pendingTypes;
-          return {
-            ...row,
-            requiredSlots: info.requiredSlots,
-            final: {
-              school,
-              yearAdmin,
-              advisorIdsByType: {
-                gefen: finalIds(row, "gefen"),
-                current: finalIds(row, "current"),
-                district: finalIds(row, "district"),
-              },
-              existingSchoolId: row.duplicateSymbol ? row.duplicateSymbol.id : undefined,
-            },
-          };
+          return { ...row, ...built };
         });
       onCommit(commitRows);
     } catch (e) {
@@ -461,15 +527,56 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
             <p className="text-slate-600">נותרו <b className="text-slate-800">{remainingRows.length}</b> שורות עם בעיות לטיפול.</p>
           )}
 
+          {lockedRows.length > 1 && (
+            <div className="border border-slate-200 bg-slate-50 rounded-xl p-3 space-y-2">
+              <p className="text-xs text-slate-700">
+                {lockedRows.length} שורות של בתי ספר שכבר קיימים במערכת, ואין לך אפשרות לעדכן אותם — אפשר להסיר את כולן בבת אחת:
+              </p>
+              <button type="button" onClick={() => excludeRows(lockedRows)}
+                className="text-xs px-2.5 py-1.5 rounded-lg font-medium border border-slate-300 text-slate-600 hover:bg-white">
+                הסר את כולן מהייבוא ({lockedRows.length})
+              </button>
+            </div>
+          )}
+
           {unresolvedDuplicateRows.length > 0 && (
             <div className="border border-amber-200 bg-amber-50/60 rounded-xl p-3 space-y-2">
               <p className="text-xs text-amber-800">
                 {unresolvedDuplicateRows.length} שורות עם סמל מוסד שכבר קיים במערכת — אפשר לטפל בכולן בבת אחת:
               </p>
+              {(() => {
+                const fields = bulkFields();
+                if (fields.length === 0) return null;
+                return (
+                  <fieldset className="bg-white/70 rounded-lg border border-amber-100 p-2.5">
+                    <legend className="text-xs text-slate-700 px-1">אילו פרטים לעדכן בכל בתי הספר האלה?</legend>
+                    <p className="text-[11px] text-slate-500 mb-1.5">
+                      מסומן מראש רק שדה שריק בכרטיס. סימון כאן חל על כל השורות שבהן השדה שונה; אפשר עדיין לשנות שורה מסוימת למטה.
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1">
+                      {fields.map(f => {
+                        const pickedRows = f.rows.filter(({ row, item }) => isPicked(row, item)).length;
+                        const all = pickedRows === f.rows.length;
+                        const id = `imp-bulk-${f.key}`;
+                        return (
+                          <div key={f.key} className="flex items-center gap-2 text-xs">
+                            <input id={id} type="checkbox" checked={all} className="accent-blue-600"
+                              ref={el => { if (el) el.indeterminate = pickedRows > 0 && !all; }}
+                              onChange={() => setPickedInRows(f.rows, !all)} />
+                            <label htmlFor={id} className="text-slate-700">
+                              {f.label} <span className="text-slate-400">({pickedRows} מתוך {f.rows.length})</span>
+                            </label>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </fieldset>
+                );
+              })()}
               <div className="flex items-center gap-2 flex-wrap">
                 <button type="button" onClick={confirmAllDuplicates}
                   className="text-xs px-2.5 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700">
-                  עדכן את כל בתי הספר הקיימים ({unresolvedDuplicateRows.length})
+                  עדכן בכולם את השדות המסומנים ({unresolvedDuplicateRows.length})
                 </button>
                 <button type="button" onClick={excludeAllDuplicates}
                   className="text-xs px-2.5 py-1.5 rounded-lg font-medium border border-slate-300 text-slate-600 hover:bg-slate-50">
@@ -525,7 +632,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
                       firstPlaceholder={`שייך בכל ${members.length} השורות ל...`}
                       skipLabel="דלג על השיוך בכל השורות" skippedText={`דילוג על השיוך ב-${members.length} שורות`}
                       onChange={apply}
-                      onToggleInvite={() => setInviteOpenKey(inviteOpenKey === inviteKey ? null : inviteKey)}
+                      onToggleInvite={canInviteUsers ? () => setInviteOpenKey(inviteOpenKey === inviteKey ? null : inviteKey) : undefined}
                     />
                     {inviteOpenKey === inviteKey && value !== SKIP && (
                       <InviteAdvisorForm
@@ -597,7 +704,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
                       firstPlaceholder={`בחר יועץ — יחול על ${g.members.length} השורות...`}
                       skipLabel="טרם הוגדר — בכל השורות" skippedText={`סומן "טרם הוגדר" ב-${g.members.length} שורות`}
                       onChange={apply}
-                      onToggleInvite={() => setInviteOpenKey(inviteOpenKey === inviteKey ? null : inviteKey)}
+                      onToggleInvite={canInviteUsers ? () => setInviteOpenKey(inviteOpenKey === inviteKey ? null : inviteKey) : undefined}
                     />
                     {value === SKIP && (
                       <p className="text-[11px] text-orange-700">בתי הספר יישמרו בלי יועץ מלווה {typeLabel(g.type)}. עד שיוגדר יועץ הם לא יקבלו קישור לקביעת פגישה, והמנהלים יקבלו עליהם תזכורת יומית.</p>
@@ -731,28 +838,91 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
                       );
                     })()}
 
-                    {row.duplicateSymbol && (
-                      r.confirmUpdateDuplicate ? (
-                        <div className="flex items-center gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
-                          <span aria-hidden="true" className="text-emerald-600 text-xs font-bold">✓</span>
-                          <span className="text-xs text-emerald-800">יעדכן את בית הספר הקיים — טופל</span>
-                        </div>
-                      ) : (
-                        <div className="bg-white rounded-lg border border-amber-100 p-2.5 space-y-1.5">
-                          <p className="text-xs text-slate-700">
-                            <b>סמל מוסד זה כבר קיים במערכת</b> — <b>{row.duplicateSymbol.name}</b>
-                            {row.duplicateSymbol.status === "pending_deletion" ? " (בסל מחזור)" : row.duplicateSymbol.status === "directory" ? " (פתחו אותו בעבר ממאגר בתי הספר — בכרטיס שלו אפשר להוסיף אותו לרשימת הלקוחות)" : ""}
-                          </p>
-                          <p className="text-[11px] text-slate-500">
-                            "עדכן" יחליף בבית הספר הקיים את השדות שמלאים בקובץ (גם אם הם כבר מלאים בכרטיס). תא ריק בקובץ לא ימחק ערך שכבר שמור. לא ייווצר רישום כפול.
-                          </p>
-                          <button type="button" onClick={() => patchRes(row, { confirmUpdateDuplicate: true })}
-                            className="text-xs px-2.5 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700">
-                            עדכן את בית הספר הקיים
-                          </button>
-                        </div>
-                      )
+                    {row.duplicateSymbol && isLocked(row) && (
+                      <div role="alert" className="bg-white rounded-lg border border-slate-200 p-2.5 space-y-1.5">
+                        <p className="text-xs text-slate-700">
+                          {row.duplicateSymbol.noAccess
+                            ? <><b>בית הספר עם סמל {row.symbol} כבר קיים במערכת, ואין לך גישה אליו.</b> כדי לעדכן אותו — פנו למנהל.</>
+                            : <><b>בית הספר {row.duplicateSymbol.name} כבר קיים במערכת</b>, ואין לך הרשאה לעדכן או לבקש לעדכן בתי ספר קיימים.</>}
+                        </p>
+                        <button type="button" onClick={() => toggleExcluded(row.rowIndex)}
+                          className="text-xs px-2.5 py-1.5 rounded-lg font-medium border border-slate-300 text-slate-600 hover:bg-slate-50">
+                          הסר את השורה מהייבוא
+                        </button>
+                      </div>
                     )}
+
+                    {row.duplicateSymbol && !isLocked(row) && (() => {
+                      const dup = row.duplicateSymbol;
+                      const items = compareFor(row);
+                      const pickedCount = items.filter(item => isPicked(row, item)).length;
+                      const where = dup.status === "pending_deletion" ? " (בסל מחזור)" : "";
+                      if (items.length === 0) {
+                        return (
+                          <div className="flex items-center gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                            <span aria-hidden="true" className="text-emerald-600 text-xs font-bold">✓</span>
+                            <span className="text-xs text-emerald-800">{dup.name}{where} כבר קיים במערכת, וכל הפרטים בקובץ כבר זהים לכרטיס שלו — אין מה לעדכן.</span>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className={`rounded-lg border p-2.5 space-y-2 ${r.confirmUpdateDuplicate ? "bg-emerald-50/60 border-emerald-200" : "bg-white border-amber-100"}`}>
+                          <p className="text-xs text-slate-700">
+                            <b>בית הספר {dup.name}{where} כבר קיים במערכת.</b> סמנו אילו פרטים לעדכן לפי הקובץ — מה שלא מסומן נשאר כמו שהוא בכרטיס.
+                          </p>
+                          {dup.editMode === "request" && (
+                            <p className="text-[11px] text-slate-500">אין לך הרשאה לערוך את בית הספר ישירות, ולכן הפרטים המסומנים יישלחו כבקשת עדכון, ויתעדכנו רק אחרי שמנהל יאשר אותם.</p>
+                          )}
+                          <table className="w-full text-xs border-collapse">
+                            <caption className="sr-only">השוואה בין הכרטיס הקיים לבין הקובץ — {dup.name}</caption>
+                            <thead>
+                              <tr className="text-slate-500">
+                                <th scope="col" className="w-8 py-1 font-medium"><span className="sr-only">לעדכן?</span></th>
+                                <th scope="col" className="text-right py-1 font-medium">שדה</th>
+                                <th scope="col" className="text-right py-1 font-medium">עכשיו בכרטיס</th>
+                                <th scope="col" className="text-right py-1 font-medium">בקובץ</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {items.map(item => {
+                                const id = `imp-upd-${row.rowIndex}-${item.key}`;
+                                return (
+                                  <tr key={item.key} className="border-t border-slate-100 align-top" title={item.locked || undefined}>
+                                    <td className="py-1.5 text-center">
+                                      <input id={id} type="checkbox" checked={isPicked(row, item)} disabled={!!item.locked}
+                                        onChange={e => setPicked(row, item.key, e.target.checked)} className="accent-blue-600" />
+                                    </td>
+                                    <td className="py-1.5 pe-2">
+                                      <label htmlFor={id} className={item.locked ? "text-slate-400" : "text-slate-700"}>{item.label}</label>
+                                      {item.locked && <p className="text-[11px] text-slate-400">{item.locked}</p>}
+                                    </td>
+                                    <td className="py-1.5 pe-2 text-slate-500 break-words">{item.currentText || <span className="text-slate-300">ריק</span>}</td>
+                                    <td className="py-1.5 text-slate-800 break-words">{item.fileText}</td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                          {r.confirmUpdateDuplicate ? (
+                            <p className="text-xs text-emerald-800">
+                              ✓ {pickedCount === 0 ? "לא יעודכן כלום — בית הספר נשאר כמו שהוא" : `${dup.editMode === "request" ? "תישלח בקשת עדכון ל" : "יעודכנו "}${pickedCount} פרטים`}{" "}
+                              <button type="button" onClick={() => patchRes(row, { confirmUpdateDuplicate: false })} className="text-slate-400 hover:text-slate-700 underline">שנה</button>
+                            </p>
+                          ) : (
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <button type="button" onClick={() => patchRes(row, { confirmUpdateDuplicate: true })}
+                                className="text-xs px-2.5 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700">
+                                {pickedCount === 0 ? "אל תעדכן כלום" : `עדכן את ${pickedCount} הפרטים המסומנים`}
+                              </button>
+                              <button type="button" onClick={() => toggleExcluded(row.rowIndex)}
+                                className="text-xs px-2.5 py-1.5 rounded-lg font-medium border border-slate-300 text-slate-600 hover:bg-slate-50">
+                                הסר את השורה מהייבוא
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {needIdentity && (
                       <div className="bg-white rounded-lg border border-amber-100 p-2.5 space-y-1.5">
@@ -924,7 +1094,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
                             value={picked} candidates={candidates} allUsers={allUsers}
                             firstPlaceholder="בחר משתמש..." skipLabel="דלג על שיוך זה" skippedText="דילוג על שיוך זה"
                             onChange={v => setPick(row, p._key, v)}
-                            onToggleInvite={() => setInviteOpenKey(inviteOpenKey === `${row.rowIndex}:${p._key}` ? null : `${row.rowIndex}:${p._key}`)}
+                            onToggleInvite={canInviteUsers ? () => setInviteOpenKey(inviteOpenKey === `${row.rowIndex}:${p._key}` ? null : `${row.rowIndex}:${p._key}`) : undefined}
                           />
                           {inviteOpenKey === `${row.rowIndex}:${p._key}` && picked !== SKIP && (
                             <InviteAdvisorForm

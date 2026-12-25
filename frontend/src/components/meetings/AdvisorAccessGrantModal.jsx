@@ -25,9 +25,11 @@ function addDaysIso(dateStr, days) {
 // mode: {type:"range", startDate, endDate} — direct coordination / task-driven meetings, where
 //   only a scheduling *window* is known (the recipient picks the actual date later via a
 //   booking link) — temporary access simply spans that whole window automatically, no picker.
-export default function AdvisorAccessGrantModal({ schoolId, advisorId, advisorName, mode, onGranted, onCancel }) {
+// allowPermanent=false: an advisor with "הרשאות ניהול" may grant temporary access only — the
+// choice screen is skipped and the duration picker opens directly.
+export default function AdvisorAccessGrantModal({ schoolId, advisorId, advisorName, mode, onGranted, onCancel, allowPermanent = true }) {
   const { ref, handleKeyDown } = useFocusTrap(onCancel);
-  const [showDurationPicker, setShowDurationPicker] = useState(false);
+  const [showDurationPicker, setShowDurationPicker] = useState(!allowPermanent);
   const [selectedDuration, setSelectedDuration] = useState("day");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -112,7 +114,7 @@ export default function AdvisorAccessGrantModal({ schoolId, advisorId, advisorNa
               <button type="button" disabled={busy} onClick={confirmSingleDate} className="flex-1 btn-blue text-sm px-4 py-2">
                 {busy ? "מעניק..." : "אישור"}
               </button>
-              <button type="button" onClick={() => setShowDurationPicker(false)} className="btn-ghost text-sm px-4 py-2">חזרה</button>
+              <button type="button" onClick={() => (allowPermanent ? setShowDurationPicker(false) : onCancel())} className="btn-ghost text-sm px-4 py-2">{allowPermanent ? "חזרה" : "ביטול"}</button>
             </div>
           </div>
         ) : (
@@ -124,7 +126,7 @@ export default function AdvisorAccessGrantModal({ schoolId, advisorId, advisorNa
               <button type="button" disabled={busy} onClick={confirmRange} className="flex-1 btn-blue text-sm px-4 py-2">
                 {busy ? "מעניק..." : "אישור"}
               </button>
-              <button type="button" onClick={() => setShowDurationPicker(false)} className="btn-ghost text-sm px-4 py-2">חזרה</button>
+              <button type="button" onClick={() => (allowPermanent ? setShowDurationPicker(false) : onCancel())} className="btn-ghost text-sm px-4 py-2">{allowPermanent ? "חזרה" : "ביטול"}</button>
             </div>
           </div>
         )}

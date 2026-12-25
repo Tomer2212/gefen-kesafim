@@ -7,7 +7,10 @@ import { exportAttendanceXlsx } from "../components/attendance/attendanceExport"
 const STAFF_ROLES = new Set(["advisor", "manager"]);
 
 // טאב "שעון נוכחות" בניהול — מעבר על היומן של כל עובד, עריכה, נעילת חודש וייצוא לאקסל.
-export default function AdminAttendanceTab({ users = [], loadingUsers, loadUsers }) {
+// An advisor with "הרשאות ניהול" → שעון נוכחות (scopedAdvisor): views everyone; edits / locks only
+// other advisors' months, and only with canManage (the server enforces the same rule —
+// admin_access.require_may_act_on). Their own month is edited from אזור אישי.
+export default function AdminAttendanceTab({ users = [], loadingUsers, loadUsers, scopedAdvisor = false, canManage = true, actingUserId = null }) {
   const [monthKey, setMonthKey] = useState(() => currentMonthKey());
   const [userId, setUserId] = useState("");
   const [entries, setEntries] = useState([]);
@@ -29,6 +32,9 @@ export default function AdminAttendanceTab({ users = [], loadingUsers, loadUsers
         .sort((a, b) => (a.full_name || a.email || "").localeCompare(b.full_name || b.email || "", "he")),
     [users]
   );
+  const selectedStaff = staff.find(u => u.id === userId);
+  const canAct = !scopedAdvisor
+    || (canManage && selectedStaff?.role === "advisor" && selectedStaff.id !== actingUserId);
 
   useEffect(() => {
     if (!userId && staff.length) setUserId(staff[0].id);
@@ -165,7 +171,7 @@ export default function AdminAttendanceTab({ users = [], loadingUsers, loadUsers
         </select>
       </div>
 
-      <button
+      {canAct && <button
         type="button"
         onClick={toggleLock}
         disabled={busy || !userId}
@@ -176,7 +182,7 @@ export default function AdminAttendanceTab({ users = [], loadingUsers, loadUsers
         }`}
       >
         {lock.locked ? "שחרר חודש" : "נעל חודש"}
-      </button>
+      </button>}
 
       <button
         type="button"
@@ -210,6 +216,7 @@ export default function AdminAttendanceTab({ users = [], loadingUsers, loadUsers
           onDeleteFile={onDeleteFile}
           onDownloadFile={onDownloadFile}
           headerExtra={headerExtra}
+          readOnly={!canAct}
         />
       )}
     </div>

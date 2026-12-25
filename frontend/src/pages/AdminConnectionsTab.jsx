@@ -28,7 +28,8 @@ function formatLastSeen(iso) {
   return new Date(iso).toLocaleString("he-IL", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
-function UserConnectionsModal({ userRow, onClose, onCountsChanged }) {
+// canAct=false: view only (no "קבע כראשי" / "נתק") — see AdminConnectionsTab.
+function UserConnectionsModal({ userRow, onClose, onCountsChanged, canAct = true }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [sessions, setSessions] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -119,7 +120,7 @@ function UserConnectionsModal({ userRow, onClose, onCountsChanged }) {
                         {s.ip_address && <> · <span dir="ltr">IP {s.ip_address}</span></>}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    {canAct && <div className="flex items-center gap-2">
                       {s.is_primary ? (
                         <button
                           onClick={() => handleTogglePrimary(s.id, false)}
@@ -144,7 +145,7 @@ function UserConnectionsModal({ userRow, onClose, onCountsChanged }) {
                       >
                         נתק
                       </button>
-                    </div>
+                    </div>}
                   </div>
                 </li>
               ))}
@@ -171,7 +172,10 @@ function UserConnectionsModal({ userRow, onClose, onCountsChanged }) {
   );
 }
 
-export default function AdminConnectionsTab({ users, loadingUsers, loadUsers }) {
+// An advisor with "הרשאות ניהול" → חיבורים: viewOnly hides the org-wide automatic disconnection
+// (managers only); actingUserId + canManage = may set primary / disconnect, other advisors only
+// (the server enforces both: admin_access.require_may_act_on).
+export default function AdminConnectionsTab({ users, loadingUsers, loadUsers, scopedAdvisor = false, canManage = true, actingUserId = null }) {
   const [counts, setCounts] = useState({});
   const [primaryByUser, setPrimaryByUser] = useState({});
   const [loadingCounts, setLoadingCounts] = useState(true);
@@ -286,7 +290,7 @@ export default function AdminConnectionsTab({ users, loadingUsers, loadUsers }) 
 
   return (
     <div className="max-w-4xl mx-auto">
-      <div className="border border-slate-200 rounded-2xl p-5 bg-white shadow-sm mb-6">
+      {!scopedAdvisor && <div className="border border-slate-200 rounded-2xl p-5 bg-white shadow-sm mb-6">
         <h2 className="font-semibold text-slate-900 mb-1">ניתוק אוטומטי של חיבורים לא-ראשיים</h2>
         <p className="text-sm text-slate-500 mb-4">
           כל כמה זמן המערכת תנתק אוטומטית את כל החיבורים הפעילים בארגון שאינם מסומנים כ"חיבור ראשי" של המשתמש.
@@ -306,7 +310,7 @@ export default function AdminConnectionsTab({ users, loadingUsers, loadUsers }) 
           </select>
           {autoSaved && <span role="status" className="text-xs text-green-700">נשמר ✓</span>}
         </div>
-      </div>
+      </div>}
 
       <div className="border border-slate-200 rounded-2xl bg-white shadow-sm overflow-hidden">
         <table className="w-full text-sm">
@@ -386,6 +390,7 @@ export default function AdminConnectionsTab({ users, loadingUsers, loadUsers }) 
           userRow={selectedUser}
           onClose={() => setSelectedUser(null)}
           onCountsChanged={loadCounts}
+          canAct={!scopedAdvisor || (canManage && selectedUser.role === "advisor" && selectedUser.id !== actingUserId)}
         />
       )}
     </div>

@@ -41,7 +41,8 @@ function checkedText(iso) {
   return d.toDateString() === today.toDateString() ? `היום ב־${time}` : `${d.toLocaleDateString("he-IL")} ${time}`;
 }
 
-export default function RoundCapacitySection({ roundId, onShort, onChanged }) {
+// readOnly: view-only access to the round ("הרשאות ניהול") — no check / allow / "מה אם".
+export default function RoundCapacitySection({ roundId, onShort, onChanged, readOnly = false }) {
   const [data, setData] = useState(undefined); // undefined = loading
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -90,9 +91,9 @@ export default function RoundCapacitySection({ roundId, onShort, onChanged }) {
         <h3 id="round-capacity-title" className="font-bold text-slate-800 text-sm">שעות ליועצים</h3>
         <span className="flex items-center gap-3 text-sm">
           {data?.checked_at && <span className="text-slate-600">נבדק {checkedText(data.checked_at)}</span>}
-          <button type="button" onClick={refresh} disabled={busy} className="px-3 py-1.5 rounded-lg border border-blue-600 text-blue-700 bg-white hover:bg-blue-50 disabled:opacity-50">
+          {!readOnly && <button type="button" onClick={refresh} disabled={busy} className="px-3 py-1.5 rounded-lg border border-blue-600 text-blue-700 bg-white hover:bg-blue-50 disabled:opacity-50">
             {busy ? "בודק..." : "לבדוק עכשיו"}
-          </button>
+          </button>}
         </span>
       </div>
       <p className="text-xs text-slate-600">
@@ -103,8 +104,8 @@ export default function RoundCapacitySection({ roundId, onShort, onChanged }) {
       {data && !data.snapshot && !busy && <p className="text-sm text-slate-700">עוד לא נבדק. הבדיקה הראשונה תרוץ מחר בבוקר, או עכשיו בלחיצה על "לבדוק עכשיו".</p>}
       {data?.snapshot && (
         <CapacityStep snapshot={data.snapshot} onRetry={refresh} overrides={data.overrides || {}}
-          onOverride={(key, allow, name, month) => (allow ? setAsk({ key, name, month }) : saveOverride(key, false))}
-          onSimulate={(advisorId, name, month) => setSim({ advisorId, name, month })} />
+          onOverride={readOnly ? undefined : (key, allow, name, month) => (allow ? setAsk({ key, name, month }) : saveOverride(key, false))}
+          onSimulate={readOnly ? undefined : (advisorId, name, month) => setSim({ advisorId, name, month })} />
       )}
       {sim && (
         <CapacitySimulator roundId={roundId} advisorId={sim.advisorId} advisorName={sim.name} month={sim.month} onClose={() => setSim(null)}

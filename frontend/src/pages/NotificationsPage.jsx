@@ -14,6 +14,7 @@ import { DecisionCell } from "../components/SchoolActivityModal";
 import { formatUpdateDate } from "../components/SchoolNotesModal";
 import { NotificationMembershipPanel } from "../components/rounds/RoundMembershipAlerts";
 import OverdueMeetingsPanel from "../components/meetings/OverdueMeetingsPanel";
+import AttendanceMissingPanel from "../components/attendance/AttendanceMissingPanel";
 import AdvisorPendingPanel from "../components/AdvisorPendingPanel";
 import NotePreview, { noteReminderLink, noteReminderText, noteReminderTitle } from "../components/NotePreview";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
@@ -76,6 +77,7 @@ const TYPE_ICON = {
   platform_usage_alert:     "📊",
   unknown_report_code:      "🔢",
   personal_note_reminder:   "📝",
+  attendance_missing_daily: "🕒",
 };
 
 // Field labels / value formatting live in components/schoolFieldLabels.js (shared with the
@@ -216,6 +218,7 @@ function PrefToggle({ label, prefKey, prefs, saving, savePrefs }) {
 function SettingsModal({ onClose, role }) {
   const [prefs, setPrefs] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [prefsError, setPrefsError] = useState("");
   const [syncEmail, setSyncEmail] = useState(null);
   const [accountEmail, setAccountEmail] = useState(null);
   const [savingSyncEmail, setSavingSyncEmail] = useState(false);
@@ -232,12 +235,17 @@ function SettingsModal({ onClose, role }) {
   }, []);
 
   async function savePrefs(patch) {
+    const before = prefs;
     setPrefs(prev => ({ ...prev, ...patch }));
     setSaving(true);
+    setPrefsError("");
     try {
-      await axios.patch("/schools/users/me/notification-preferences", patch);
+      const res = await axios.patch("/schools/users/me/notification-preferences", patch);
+      if (res.data?.notification_preferences) setPrefs(res.data.notification_preferences);
     } catch {
-      // non-fatal
+      // Not saved — the toggle goes back, so it never shows a choice the server doesn't have.
+      setPrefs(before);
+      setPrefsError("השינוי לא נשמר — נסו שוב.");
     } finally {
       setSaving(false);
     }
@@ -316,6 +324,9 @@ function SettingsModal({ onClose, role }) {
         </div>
 
         <div className="px-6 py-5 flex flex-col gap-6">
+          {prefsError && (
+            <p role="alert" className="text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2">{prefsError}</p>
+          )}
           {/* Meeting reminders section */}
           <div className="flex flex-col gap-3">
             <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">🗓️ פגישות</h3>
@@ -343,6 +354,19 @@ function SettingsModal({ onClose, role }) {
                 </select>
               </div>
             )}
+          </div>
+
+          {/* The daily "שעון נוכחות" reminder (attendance_reminders.py) — this user only. */}
+          <div className="flex flex-col gap-1">
+            <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">🕒 שעון נוכחות</h3>
+            <PrefToggle
+              label="תזכורת יומית על ימים שלא מילאתי בשעון הנוכחות"
+              prefKey="notify_attendance_reminder"
+              prefs={prefs}
+              saving={saving}
+              savePrefs={savePrefs}
+            />
+            <p className="text-xs text-slate-500 leading-snug">קופצת בבוקר רק אם הארגון הפעיל אותה ורק כשחסרים ימים.</p>
           </div>
 
           {/* Calendar sync email override */}
@@ -601,7 +625,7 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
   // "פגישות שהתאריך שלהן עבר" — expands to the live list; marked read by the server once it empties.
   // Live lists the server marks read when they empty (overdue meetings, "יועץ מלווה טרם הוגדר").
   const isOverdue = notif.type === "meeting_overdue_status" || notif.type === "meeting_overdue_summary"
-    || notif.type === "advisor_pending_daily";
+    || notif.type === "advisor_pending_daily" || notif.type === "attendance_missing_daily";
 
   const [reviewNote, setReviewNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -853,6 +877,8 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
         <div className="px-4 pb-4 pt-3 border-t border-slate-100">
           {notif.type === "advisor_pending_daily"
             ? <AdvisorPendingPanel />
+            : notif.type === "attendance_missing_daily"
+            ? <AttendanceMissingPanel month={notif.data?.month} />
             : <OverdueMeetingsPanel mode={notif.type === "meeting_overdue_summary" ? "summary" : "personal"} />}
         </div>
       )}

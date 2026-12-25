@@ -496,3 +496,76 @@ def save_work_hours(body: WorkHoursIn, user: Annotated[dict, Depends(get_current
         raise HTTPException(status_code=422, detail="יש לבחור לפחות יום עבודה אחד")
     db.table("organizations").update({"work_hours": wh}).eq("id", user["org_id"]).execute()
     return {"work_hours": wh, "days": work_hours.org_week(wh), "summary": work_hours.summary(wh)}
+
+
+# ---------------------------------------------------------------------------
+# "תזכורת יומית למילוי שעון נוכחות" (attendance_reminders.py) — owner only: on/off, the hour and
+# who gets it (everyone / by role / chosen users).
+# ---------------------------------------------------------------------------
+
+class AttendanceReminderIn(BaseModel):
+    enabled: bool
+    hour: int | None = None
+    audience: dict | None = None
+
+
+def _require_owner(user: dict) -> None:
+    if user.get("role") != "owner":
+        raise HTTPException(status_code=403, detail="רק הבעלים יכול לשנות את התזכורת לשעון הנוכחות")
+
+
+def _attendance_reminder_payload(db, org_id: str, row: dict) -> dict:
+    import attendance_reminders
+    users = (db.table("profiles").select("id, full_name, email, role").eq("org_id", org_id).execute().data or [])
+    return {
+        "enabled": bool(row.get("attendance_reminder_enabled")),
+        "hour": attendance_reminders.clean_hour(row.get("attendance_reminder_hour")) or attendance_reminders.DEFAULT_HOUR,
+        "audience": attendance_reminders.clean_audience(row.get("attendance_reminder_audience"), [u["id"] for u in users]),
+        "users": sorted(({"id": u["id"], "name": u.get("full_name") or u.get("email") or "", "role": u.get("role")}
+                         for u in users), key=lambda u: u["name"]),
+    }
+
+
+@router.get("/attendance-reminder")
+def get_attendance_reminder(user: Annotated[dict, Depends(get_current_user)]):
+    _require_owner(user)
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            rows = (db.table("organizations")
+                    .select("attendance_reminder_enabled, attendance_reminder_hour, attendance_reminder_audience")
+                    .eq("id", user["org_id"]).execute().data or [{}])
+            return _attendance_reminder_payload(db, user["org_id"], rows[0])
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("get_attendance_reminder attempt 1 failed: %s — resetting and retrying", exc)
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("get_attendance_reminder failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail=_TEMP_ERROR)
+
+
+@router.put("/attendance-reminder")
+def put_attendance_reminder(body: AttendanceReminderIn, user: Annotated[dict, Depends(get_current_user)]):
+    import attendance_reminders
+    _require_owner(user)
+    db = get_admin_client()
+    hour = attendance_reminders.clean_hour(body.hour) if body.hour is not None else attendance_reminders.DEFAULT_HOUR
+    if hour is None:
+        raise HTTPException(status_code=422, detail="שעה לא תקינה")
+    org_user_ids = [u["id"] for u in (db.table("profiles").select("id").eq("org_id", user["org_id"]).execute().data or [])]
+    audience = attendance_reminders.clean_audience(body.audience, org_user_ids)
+    if body.enabled and audience["mode"] == "roles" and not audience["roles"]:
+        raise HTTPException(status_code=422, detail="יש לבחור לפחות תפקיד אחד")
+    if body.enabled and audience["mode"] == "users" and not audience["user_ids"]:
+        raise HTTPException(status_code=422, detail="יש לבחור לפחות משתמש אחד")
+    row = {"attendance_reminder_enabled": bool(body.enabled), "attendance_reminder_hour": hour,
+           "attendance_reminder_audience": audience}
+    db.table("organizations").update(row).eq("id", user["org_id"]).execute()
+    if not body.enabled:
+        try:
+            attendance_reminders.close_pending(db, user["org_id"])
+        except Exception as exc:
+            logger.warning("attendance reminder close_pending failed (non-fatal): %s", exc)
+    return _attendance_reminder_payload(db, user["org_id"], row)

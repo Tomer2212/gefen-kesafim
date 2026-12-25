@@ -174,6 +174,13 @@ class ClientListIn(BaseModel):
     # a missing service_type keeps the year's current one; typed_advisors are added to any already set).
     service_type: str | None = None
     typed_advisors: dict[str, list[str]] | None = None
+    # Allocation / meeting length per type, set while adding (as in a manual add).
+    meeting_allocation_gefen: float | None = None
+    meeting_allocation_current: float | None = None
+    meeting_allocation_district: float | None = None
+    meeting_duration_gefen: int | None = None
+    meeting_duration_current: int | None = None
+    meeting_duration_district: int | None = None
     academic_year: str = DEFAULT_ACADEMIC_YEAR
 
 
@@ -201,9 +208,13 @@ def change_client_list(school_id: str, body: ClientListIn, user: Annotated[dict,
             raise HTTPException(status_code=400, detail="בית הספר כבר ברשימת הלקוחות")
         if not body.client_status:
             raise HTTPException(status_code=400, detail="יש לבחור סטטוס לקוח")
-        onboarding = schools_router.OnboardingIn(
-            client_status=body.client_status, service_type=body.service_type, typed_advisors=body.typed_advisors,
-        )
+        try:
+            onboarding = schools_router.OnboardingIn(
+                client_status=body.client_status, service_type=body.service_type, typed_advisors=body.typed_advisors,
+                **{k: getattr(body, k) for k in schools_router._ONBOARDING_PLAN_FIELDS},
+            )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="הקצאת פגישות או זמן לפגישה לא תקינים")
         typed = schools_router._clean_onboarding_advisors(db, user, onboarding)
         service_type = body.service_type or _year_service_type(db, school_id, body.academic_year)
         advisors = {

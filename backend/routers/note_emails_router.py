@@ -15,13 +15,13 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 from pydantic import BaseModel
 
-import graph_client
+import mail_providers
 import meeting_activity
 import note_emails
 import school_activity
 import school_directory
 from auth import get_current_user
-from booking_logic import get_org_mailbox_capability
+from meeting_labels import MEETING_SERVICE_TYPE_LABELS
 from rich_html import sanitize_rich_html
 from routers.schools_router import _require_school_access_for_meeting_activity
 from supabase_client import get_admin_client, reset_admin_client
@@ -42,7 +42,7 @@ def _load_context(db, user: dict, school_id: str, meeting_id: str) -> tuple[dict
     school = (db.table("schools").select("*").eq("id", school_id).eq("org_id", user["org_id"]).execute().data or [None])[0]
     if not school:
         raise HTTPException(status_code=404, detail="בית ספר לא נמצא")
-    meeting = (db.table("meetings").select("id, school_id, meeting_date, participants")
+    meeting = (db.table("meetings").select("id, school_id, meeting_date, participants, meeting_service_type")
                .eq("id", meeting_id).eq("school_id", school_id).execute().data or [None])[0]
     if not meeting:
         raise HTTPException(status_code=404, detail="הפגישה לא נמצאה")
@@ -59,12 +59,38 @@ def _load_own_note(db, user: dict, school_id: str, meeting_id: str, note_id: str
     return note
 
 
-def _require_mailbox(org_id: str) -> None:
-    if not get_org_mailbox_capability(org_id).get("connected"):
-        raise HTTPException(status_code=409, detail={
-            "code": "no_mailbox",
-            "message": "הארגון אינו מחובר ל-Microsoft, ולכן לא ניתן לשלוח מייל מהמערכת.",
-        })
+def _require_mailbox(org_id: str):
+    """The org's mail provider (mail_providers) — 409 when it has none we can send through."""
+    provider = mail_providers.for_org(org_id)
+    if provider is None:
+        raise HTTPException(status_code=409, detail={"code": "no_mailbox", "message": mail_providers.NOT_CONNECTED_MESSAGE})
+    return provider
+
+
+def _email_settings(db, user_id: str) -> dict:
+    """The caller's subject template + signature (profiles). Non-fatal: defaults on failure."""
+    try:
+        return (db.table("profiles").select("email_subject_template, email_signature_html, email_signature_auto")
+                .eq("id", user_id).execute().data or [{}])[0]
+    except Exception as exc:
+        logger.warning("email settings read failed (non-fatal): %s", exc)
+        return {}
+
+
+def _signature_view(provider, settings: dict) -> dict:
+    """Where the email's signature comes from. Microsoft has no API for Outlook signatures, so
+    its users keep one here (source "app"); a provider that can read its own (Gmail) will return
+    it from the provider instead."""
+    p = provider or mail_providers.DEFAULT
+    return {
+        "source": p.signature_source,
+        "html": settings.get("email_signature_html") or None,
+        "auto": settings.get("email_signature_auto") is not False,
+    }
+
+
+def _limits_view(provider) -> dict:
+    return {**mail_providers.limits(provider), "extensions": sorted(note_emails.ALLOWED_EXTENSIONS)}
 
 
 def _draft_of(db, note_id: str, user_id: str) -> dict | None:
@@ -165,11 +191,12 @@ def get_note_email_options(school_id: str, meeting_id: str, note_id: str, user: 
             db = get_admin_client()
             school, meeting = _load_context(db, user, school_id, meeting_id)
             note = _load_own_note(db, user, school_id, meeting_id, note_id)
-            available = bool(get_org_mailbox_capability(user["org_id"]).get("connected"))
-            sender_email = graph_client._resolve_advisor_email(db, user["org_id"], user["id"])
+            provider = mail_providers.for_org(user["org_id"])
+            sender_email = (provider or mail_providers.DEFAULT).sender_email(db, user["org_id"], user["id"])
             contacts = _school_contacts(school, meeting)
             users = _org_users(db, user["org_id"])
             draft = _draft_of(db, note_id, user["id"])
+            settings = _email_settings(db, user["id"])
             break
         except HTTPException:
             raise
@@ -181,24 +208,30 @@ def get_note_email_options(school_id: str, meeting_id: str, note_id: str, user: 
             else:
                 logger.error("get_note_email_options failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
-    official = school_directory.official_name(db, user["org_id"], school)
-    date_label = _date_label(meeting.get("meeting_date"))
-    subject = f"סיכום פגישה – {official}" + (f" – {date_label}" if date_label else "")
+    subject_values = {
+        "meeting_type": MEETING_SERVICE_TYPE_LABELS.get(meeting.get("meeting_service_type") or "", ""),
+        "meeting_date": _date_label(meeting.get("meeting_date")),
+        "school_name": school_directory.official_name(db, user["org_id"], school),
+        "school_symbol": school.get("symbol") or "",
+        "city": school.get("city") or "",
+        "sender_name": user.get("full_name") or "",
+    }
+    subject_template = settings.get("email_subject_template") or None
     return {
-        "available": available,
+        "available": provider is not None,
+        "provider": provider.key if provider else None,
         "sender": {"name": user.get("full_name") or "", "email": sender_email},
         "contacts": contacts,
         "users": users,
-        "default_subject": subject,
+        "default_subject": note_emails.render_subject(subject_template, subject_values),
+        "subject_template": subject_template,
+        "default_subject_template": note_emails.DEFAULT_SUBJECT_TEMPLATE,
+        "subject_values": subject_values,
+        "signature": _signature_view(provider, settings),
         "note_html": note.get("content_html"),
         "note_text": note.get("content"),
         "draft": _public_draft(draft),
-        "limits": {
-            "max_recipients": note_emails.MAX_RECIPIENTS,
-            "max_attachments_bytes": note_emails.MAX_ATTACHMENTS_BYTES,
-            "max_attachments": note_emails.MAX_ATTACHMENTS,
-            "extensions": sorted(note_emails.ALLOWED_EXTENSIONS),
-        },
+        "limits": _limits_view(provider),
     }
 
 
@@ -217,14 +250,15 @@ class NoteEmailIn(BaseModel):
     body_html: str | None = None
 
 
-def _clean_payload(body: NoteEmailIn, *, for_send: bool) -> dict:
+def _clean_payload(body: NoteEmailIn, *, for_send: bool, provider=None) -> dict:
+    max_recipients = (provider or mail_providers.DEFAULT).max_recipients
     try:
         to = note_emails.clean_recipients([r.model_dump() for r in body.to])
         cc = note_emails.drop_cc_duplicates(to, note_emails.clean_recipients([r.model_dump() for r in body.cc]))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    if len(to) + len(cc) > note_emails.MAX_RECIPIENTS:
-        raise HTTPException(status_code=400, detail=f"ניתן לשלוח לעד {note_emails.MAX_RECIPIENTS} נמענים")
+    if len(to) + len(cc) > max_recipients:
+        raise HTTPException(status_code=400, detail=f"ניתן לשלוח לעד {max_recipients} נמענים")
     subject = (body.subject or "").strip()
     if len(subject) > note_emails.SUBJECT_MAX:
         raise HTTPException(status_code=400, detail="הנושא ארוך מדי")
@@ -242,12 +276,14 @@ def _clean_payload(body: NoteEmailIn, *, for_send: bool) -> dict:
 # ---------------------------------------------------------------------------
 
 def _attach(db, user: dict, draft: dict, filename: str, content: bytes, content_type: str | None) -> dict:
+    lim = mail_providers.limits(mail_providers.for_org(user["org_id"]))
     attachments = list(draft.get("attachments") or [])
-    if len(attachments) >= note_emails.MAX_ATTACHMENTS:
-        raise HTTPException(status_code=400, detail=f"ניתן לצרף עד {note_emails.MAX_ATTACHMENTS} קבצים")
+    if len(attachments) >= lim["max_attachments"]:
+        raise HTTPException(status_code=400, detail=f"ניתן לצרף עד {lim['max_attachments']} קבצים")
     total = sum(int(a.get("size") or 0) for a in attachments) + len(content)
-    if total > note_emails.MAX_ATTACHMENTS_BYTES:
-        raise HTTPException(status_code=400, detail="הקבצים גדולים מדי לשליחה במייל (עד 2.8MB בסך הכול)")
+    if total > lim["max_attachments_bytes"]:
+        mb = f"{lim['max_attachments_bytes'] / 1_000_000:.1f}".rstrip("0").rstrip(".")
+        raise HTTPException(status_code=400, detail=f"הקבצים גדולים מדי לשליחה במייל (עד {mb}MB בסך הכול)")
     ext = note_emails.extension_of(filename)
     key = f"note-emails/{user['org_id']}/{draft['id']}/{uuid.uuid4().hex}{ext}"
     db.storage.from_(note_emails.BUCKET).upload(key, content, {"content-type": content_type or "application/octet-stream"})
@@ -282,12 +318,11 @@ def _detach(db, draft: dict | None, key: str) -> None:
 
 
 def _claim_and_send(db, user: dict, draft: dict, fields: dict, *, school_id: str, origin: str,
-                    meeting_id: str | None, surface: str | None) -> dict:
-    """Sends from the caller's own mailbox (Graph) — never Resend. Always through the one draft
+                    meeting_id: str | None, surface: str | None, provider) -> dict:
+    """Sends from the caller's own mailbox through the org's mail provider — never Resend. Always through the one draft
     row, claimed draft→sending, so two sends at the same instant can't both go out; a failed
     send goes back to being that draft, with the reason, so nothing typed is lost. A sent email
     is logged in the card's "תיעוד פעולות" (school_activity `email_sent`) whatever its origin."""
-    from routers.tasks_router import _outlook_daily_count_ok_and_increment
     claimed = (db.table(TABLE).update({**fields, "status": "sending", "error": None, "updated_at": _now_iso()})
                .eq("id", draft["id"]).eq("status", "draft").execute().data or [])
     if not claimed:
@@ -302,7 +337,7 @@ def _claim_and_send(db, user: dict, draft: dict, fields: dict, *, school_id: str
             logger.warning("note email %s: back to draft failed: %s", row["id"], exc)
         raise HTTPException(status_code=422, detail={"code": code, "message": message, "draft_id": row["id"]})
 
-    sender_email = graph_client._resolve_advisor_email(db, user["org_id"], user["id"])
+    sender_email = provider.sender_email(db, user["org_id"], user["id"])
     try:
         attachments = []
         for a in row.get("attachments") or []:
@@ -312,24 +347,25 @@ def _claim_and_send(db, user: dict, draft: dict, fields: dict, *, school_id: str
         logger.warning("note email %s: attachment read failed: %s", row["id"], exc)
         back_to_draft("attachment_missing", "לא ניתן היה לקרוא את אחד הקבצים המצורפים — יש להסיר ולצרף אותו מחדש.")
 
-    if not _outlook_daily_count_ok_and_increment(user["org_id"]):
+    if not provider.daily_quota_ok(user["org_id"]):
         back_to_draft("daily_limit", "הגעתם למגבלת השליחה היומית של הארגון. המייל נשמר כטיוטה — ניתן לשלוח מחר.")
 
     try:
-        graph_client.send_mail_as_advisor(
-            db, user["org_id"], user["id"], fields["subject"], note_emails.email_body_html(fields["body_html"] or ""),
-            [r["email"] for r in fields["to_recipients"]], attachments=attachments or None,
-            cc_emails=[r["email"] for r in fields["cc_recipients"]] or None,
+        provider.send(
+            db, user["org_id"], user["id"], subject=fields["subject"],
+            html=note_emails.email_body_html(fields["body_html"] or ""),
+            to=[r["email"] for r in fields["to_recipients"]], cc=[r["email"] for r in fields["cc_recipients"]],
+            attachments=attachments,
         )
     except Exception as exc:
         logger.warning("note email %s send failed: %s", row["id"], exc)
-        code, message = note_emails.send_error_message(exc, sender_email)
+        code, message = provider.error_message(exc, sender_email)
         back_to_draft(code, message)
 
     sent_at = _now_iso()
     try:
         db.table(TABLE).update({
-            "status": "sent", "sent_at": sent_at, "sender_email": sender_email, "error": None,
+            "status": "sent", "sent_at": sent_at, "sender_email": sender_email, "error": None, "provider": provider.key,
             "bounce_check_status": "pending", "updated_at": sent_at,
         }).eq("id", row["id"]).execute()
     except Exception as exc:
@@ -415,14 +451,14 @@ def remove_note_email_attachment(school_id: str, meeting_id: str, note_id: str, 
 @router.post("/{school_id}/meetings/{meeting_id}/note-email/send")
 def send_note_email(school_id: str, meeting_id: str, body: NoteEmailIn, user: Annotated[dict, Depends(get_current_user)],
                     x_client_surface: Annotated[str | None, Header()] = None):
-    fields = _clean_payload(body, for_send=True)
     db = get_admin_client()
     _load_context(db, user, school_id, meeting_id)
     _load_own_note(db, user, school_id, meeting_id, body.note_id)
-    _require_mailbox(user["org_id"])
+    provider = _require_mailbox(user["org_id"])
+    fields = _clean_payload(body, for_send=True, provider=provider)
     draft = _get_or_create_draft(db, user, school_id, meeting_id, body.note_id)
     result = _claim_and_send(db, user, draft, fields, school_id=school_id, origin="note", meeting_id=meeting_id,
-                             surface=school_activity.client_surface(x_client_surface))
+                             surface=school_activity.client_surface(x_client_surface), provider=provider)
     meeting_activity.log_meeting_activity(
         db, meeting_id=meeting_id, school_id=school_id, org_id=user["org_id"],
         actor_id=user["id"], actor_type="user", source=None, action="note_emailed",
@@ -490,9 +526,9 @@ class SchoolEmailIn(BaseModel):
     draft_id: str | None = None
 
 
-def _clean_school_payload(body: SchoolEmailIn, *, for_send: bool) -> dict:
+def _clean_school_payload(body: SchoolEmailIn, *, for_send: bool, provider=None) -> dict:
     return _clean_payload(NoteEmailIn(note_id="", to=body.to, cc=body.cc, subject=body.subject, body_html=body.body_html),
-                          for_send=for_send)
+                          for_send=for_send, provider=provider)
 
 
 @router.get("/{school_id}/school-email/options")
@@ -501,8 +537,9 @@ def get_school_email_options(school_id: str, user: Annotated[dict, Depends(get_c
         try:
             db = get_admin_client()
             school = _load_card(db, user, school_id)
-            available = bool(get_org_mailbox_capability(user["org_id"]).get("connected"))
-            sender_email = graph_client._resolve_advisor_email(db, user["org_id"], user["id"])
+            provider = mail_providers.for_org(user["org_id"])
+            sender_email = (provider or mail_providers.DEFAULT).sender_email(db, user["org_id"], user["id"])
+            settings = _email_settings(db, user["id"])
             contacts = _school_contacts(school, {})
             users = _org_users(db, user["org_id"])
             drafts = (db.table(TABLE).select("id, subject, to_recipients, updated_at, attachments")
@@ -520,18 +557,15 @@ def get_school_email_options(school_id: str, user: Annotated[dict, Depends(get_c
                 logger.error("get_school_email_options failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
     return {
-        "available": available,
+        "available": provider is not None,
+        "provider": provider.key if provider else None,
         "sender": {"name": user.get("full_name") or "", "email": sender_email},
         "contacts": contacts,
         "users": users,
         "official_name": school_directory.official_name(db, user["org_id"], school),
         "drafts": [_draft_summary(d) for d in drafts],
-        "limits": {
-            "max_recipients": note_emails.MAX_RECIPIENTS,
-            "max_attachments_bytes": note_emails.MAX_ATTACHMENTS_BYTES,
-            "max_attachments": note_emails.MAX_ATTACHMENTS,
-            "extensions": sorted(note_emails.ALLOWED_EXTENSIONS),
-        },
+        "signature": _signature_view(provider, settings),
+        "limits": _limits_view(provider),
     }
 
 
@@ -597,13 +631,13 @@ def remove_school_email_attachment(school_id: str, draft_id: str, key: str, user
 @router.post("/{school_id}/school-email/send")
 def send_school_email(school_id: str, body: SchoolEmailIn, user: Annotated[dict, Depends(get_current_user)],
                       x_client_surface: Annotated[str | None, Header()] = None):
-    fields = _clean_school_payload(body, for_send=True)
     db = get_admin_client()
     _load_card(db, user, school_id)
-    _require_mailbox(user["org_id"])
+    provider = _require_mailbox(user["org_id"])
+    fields = _clean_school_payload(body, for_send=True, provider=provider)
     draft = _school_draft(db, user, school_id, body.draft_id) if body.draft_id else _new_school_draft(db, user, school_id)
     result = _claim_and_send(db, user, draft, fields, school_id=school_id, origin="card", meeting_id=None,
-                             surface=school_activity.client_surface(x_client_surface))
+                             surface=school_activity.client_surface(x_client_surface), provider=provider)
     return {k: result[k] for k in ("ok", "id", "sent_at", "sender_email")}
 
 

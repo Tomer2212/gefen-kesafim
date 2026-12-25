@@ -11,6 +11,7 @@ export default function AttendanceTable({
   onDeleteDay,
   onOpenNotes,
   onOpenFiles,
+  doneDates = null, // Set of dates to mark ✓ (the "ימים שטרם מולאו" popup)
 }) {
   const rows = typeFilter
     ? days.filter((d) => entriesByDate[d.date]?.day_type === typeFilter)
@@ -64,6 +65,7 @@ export default function AttendanceTable({
                 onDeleteDay={onDeleteDay}
                 onOpenNotes={onOpenNotes}
                 onOpenFiles={onOpenFiles}
+                done={doneDates?.has(day.date) || false}
               />
             ))
           )}

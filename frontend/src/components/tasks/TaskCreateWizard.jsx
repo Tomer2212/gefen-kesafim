@@ -2,7 +2,8 @@ import { marksPerMeeting } from "../rounds/roundsShared";
 import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
-import ConditionGroupsEditor, { newConditionGroup, isMeetingRequirementComplete, needsStageScope, BY_SERVICE, GEFEN_CURRENT_SPLIT_OPTIONS, MeetingBookingQuestions } from "./ConditionGroupsEditor";
+import ConditionGroupsEditor, { newConditionGroup, isMeetingRequirementComplete, needsStageScope, BY_SERVICE, GEFEN_CURRENT_SPLIT_OPTIONS, MeetingBookingQuestions, participantSource } from "./ConditionGroupsEditor";
+import ParticipantsFallbackNotice from "./ParticipantsFallbackNotice";
 import StageScopeCustomizeModal from "./StageScopeCustomizeModal";
 import StageScopeSummaryModal from "./StageScopeSummaryModal";
 import ScheduleCriteriaModal from "./ScheduleCriteriaModal";
@@ -428,6 +429,8 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
   // org's default (undefined until AdvisorExclusionsEditor loads it).
   const [advisorExclusions, setAdvisorExclusions] = useState(roundContext ? (roundContext.round.advisor_exclusions || {}) : undefined);
   const [selfScheduledNotice, setSelfScheduledNotice] = useState(null); // [{school_id, school_name}] before creating
+  // "לפי המשתתפים הקבועים בכרטיס": the meetings check's participants_fallback, shown before creating.
+  const [participantsFallbackNotice, setParticipantsFallbackNotice] = useState(null);
   // A round's task whose list differs from the round's: the round would keep counting the excluded
   // advisor's meetings as missing ("טרם טופלו"), so creating the task offers to update the round too.
   const roundExclusionsDiffer = !!roundContext && isMeetingTask && advisorExclusions !== undefined
@@ -607,7 +610,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
         });
       }).catch(() => {});
     axios.get("/tasks/templates").then(r => setTemplates(r.data || [])).catch(() => {});
-    axios.get("/schools/").then(r => setAllSchools(r.data || [])).catch(() => {});
+    axios.get("/schools/", { params: { scope: "admin" } }).then(r => setAllSchools(r.data || [])).catch(() => {});
     axios.get("/schools/users/all").then(r => setOrgUsers(r.data || [])).catch(() => {});
     axios.get("/tasks/audiences").then(r => setAudiences(r.data || [])).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -971,6 +974,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
         advisor_mode: c.advisor_mode || "default", advisor_ids: c.advisor_ids || [],
         duration_mode: c.duration_mode || "default", duration_minutes: c.duration_minutes,
         participant_roles: c.participant_roles || [],
+        participant_source: participantSource(c) || "roles",
         ...stageScopePayload(c),
         gefen_current_split: c.meeting_service_type === BY_SERVICE ? c.gefen_current_split || null : null,
         use_field_days: !!c.use_field_days,
@@ -1007,8 +1011,12 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
         setShowMeetingResolutionModal(true);  // it lists the self-scheduled schools too
         return;
       }
-      if (res.data?.self_scheduled?.length) {
-        setSelfScheduledNotice(res.data.self_scheduled);
+      // Informational windows, one after the other, before creating.
+      const selfScheduled = res.data?.self_scheduled?.length ? res.data.self_scheduled : null;
+      const fallback = res.data?.participants_fallback?.length ? res.data : null;
+      if (selfScheduled || fallback) {
+        setSelfScheduledNotice(selfScheduled);
+        setParticipantsFallbackNotice(fallback);
         return;
       }
     } catch {
@@ -1149,6 +1157,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
   const wholeRoundGaps = wholeRound && meetingRequirementGroups.some(g => g.conditions.some(c =>
     !isMeetingRequirementComplete({
       ...c, participant_roles: c.participant_roles?.length ? c.participant_roles : ["principal"],
+      participant_source: participantSource(c) || "roles",
       allow_time_range_search: false, min_free_window_minutes: 0, start_grid_minutes: 30,
     }, asksStageScope)));
 
@@ -1917,11 +1926,19 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
           }} />
       )}
 
+      {participantsFallbackNotice && !selfScheduledNotice && (
+        <ParticipantsFallbackNotice
+          result={participantsFallbackNotice}
+          onCancel={() => setParticipantsFallbackNotice(null)}
+          onConfirm={() => { setParticipantsFallbackNotice(null); attemptCreate(); }}
+        />
+      )}
+
       {selfScheduledNotice && (
         <SelfScheduledNotice
           schools={selfScheduledNotice}
-          onCancel={() => setSelfScheduledNotice(null)}
-          onConfirm={() => { setSelfScheduledNotice(null); attemptCreate(); }}
+          onCancel={() => { setSelfScheduledNotice(null); setParticipantsFallbackNotice(null); }}
+          onConfirm={() => { setSelfScheduledNotice(null); if (!participantsFallbackNotice) attemptCreate(); }}
         />
       )}
 

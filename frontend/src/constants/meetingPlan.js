@@ -1,8 +1,11 @@
 // תוכנית עבודה — how many meetings a school needs in each month of the year, per service type.
 // Mirrors backend/meeting_plan.py (stored as school_year_admin_data.meeting_plan =
 // {gefen: {"09": 1, ...}, current: {...}, district: {...}, physical: {gefen: ["12"]}}) — keep the
-// two in sync. `physical` = months in which one of that type's meetings must be in person —
+// two in sync. `participants` = the school's fixed participants per type (constants/meetingParticipants.js).
+// `physical` = months in which one of that type's meetings must be in person —
 // information for the rounds (pre-marks in-person schools for the manager), never booked from.
+
+import { PARTICIPANTS_KEY, normalizeParticipants, participantsSummary } from "./meetingParticipants";
 
 export const PLAN_TYPES = ["gefen", "current", "district"];
 export const PLAN_TYPE_LABELS = { gefen: "גפן", current: "שוטף", district: "מחוז" };
@@ -25,9 +28,9 @@ export function planTypesForCard(serviceType, advisorTypes = [], fallback = null
   if (serviceType === "gefen_current") { wanted.add("gefen"); wanted.add("current"); }
   else if (PLAN_TYPES.includes(serviceType)) wanted.add(serviceType);
   if (fallback) wanted.add(fallback);
-  const types = PLAN_TYPES.filter(t => wanted.has(t));
-  // The type whose button was pressed comes first.
-  return fallback && types.includes(fallback) ? [fallback, ...types.filter(t => t !== fallback)] : types;
+  // Always in the card's fixed order (גפן, שוטף, מחוז) — the window shows them side by side, and
+  // the type whose button was pressed never moves to another place.
+  return PLAN_TYPES.filter(t => wanted.has(t));
 }
 
 // `total` meetings spread evenly over the year from September: 12 → every month, 6 → every
@@ -66,6 +69,9 @@ export function normalizePlan(plan) {
   // One saved in an older shape is dropped (the server ignores it, and refuses to save it again).
   if (plan.rules?.count_by) out.rules = plan.rules;
   if (plan[SEPARATE_KEY] === true) out[SEPARATE_KEY] = true;
+  // Kept even when {} (the year's own answer); missing = inherits the previous year's.
+  const participants = normalizeParticipants(plan[PARTICIPANTS_KEY]);
+  if (participants) out[PARTICIPANTS_KEY] = participants;
   return Object.keys(out).length ? out : null;
 }
 
@@ -95,6 +101,12 @@ export function rhythmLabel(months) {
 
 // One line for a cell/tile: "כל רבעון · 4" or "ספט׳, דצמ׳ (2)·…". "" when the type has no plan.
 export function planTypeSummary(plan, type) {
+  const people = participantsSummary(plan?.[PARTICIPANTS_KEY], type);
+  const base = planMonthsSummary(plan, type);
+  return [base, people && `משתתפים קבועים: ${people}`].filter(Boolean).join(" · ");
+}
+
+function planMonthsSummary(plan, type) {
   const months = plan?.[type];
   const total = typeTotal(plan, type);
   if (!total) return "";
@@ -109,7 +121,7 @@ export function planTypeSummary(plan, type) {
 // All types in one line (tables): "גפן: כל רבעון · 4 בשנה | שוטף: …".
 export function planSummary(plan) {
   return [
-    ...PLAN_TYPES.filter(t => typeTotal(plan, t)).map(t => `${PLAN_TYPE_LABELS[t]}: ${planTypeSummary(plan, t)}`),
+    ...PLAN_TYPES.filter(t => planTypeSummary(plan, t)).map(t => `${PLAN_TYPE_LABELS[t]}: ${planTypeSummary(plan, t)}`),
     ...(plan?.[SEPARATE_KEY] ? [SEPARATE_LABEL] : []),
   ].join(" | ");
 }
@@ -120,4 +132,11 @@ export function allocationGap(plan, type, allocation) {
   const total = typeTotal(plan, type);
   if (!total) return null;
   return total - Math.round(Number(allocation) || 0);
+}
+
+// A year's plan as the card shows it: its own fixed participants, else the ones carried forward
+// from an earlier year (year-admin-data's meeting_participants_effective).
+export function withEffectiveParticipants(plan, effective) {
+  if (plan?.[PARTICIPANTS_KEY] || !effective) return plan;
+  return { ...(plan || {}), [PARTICIPANTS_KEY]: effective };
 }

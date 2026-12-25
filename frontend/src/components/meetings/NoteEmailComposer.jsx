@@ -6,13 +6,21 @@ import RecipientChipsInput, { chipText, isValidEmail } from "./RecipientChipsInp
 import { plainTextToHtml, RichNoteView } from "./RichNoteView";
 import { EditorBoundary, formatTime } from "./noteDialogs";
 import { findNewSchoolEmailBackups, noteEmailBackupKey, readNoteEmailBackup, removeDraft, writeNoteEmailBackup } from "./meetingNoteDrafts";
+import { EmailSettingsDialog } from "./EmailSettings";
+import {
+  SIGNATURE_EXTENSIONS, addSignatureToEditor, hasSignatureBlock, removeSignatureFromEditor, withSignature,
+} from "./emailSignature";
+import { renderSubject } from "../../constants/emailSubject";
 
 // A Gmail-like "new email" window, docked at the bottom of the screen and mounted app-wide
 // (App.jsx), so it stays open (or minimized) while moving between pages. Sent ONLY from the
-// caller's own mailbox through the org's Microsoft connection (routers/note_emails_router.py) —
-// the window shows that address as "מאת". Two contexts:
+// caller's own mailbox through the org's mail provider (today Microsoft — backend/mail_providers.py,
+// routers/note_emails_router.py) — the window shows that address as "מאת". Two contexts:
 // - "note": "✉ שלח מייל" of a meeting note — starts from the note's text, one draft per note;
 // - "school": ✉ of a card's "אנשי קשר" — starts empty, any number of drafts (`draftId`).
+// The user's own settings (EmailSettings.jsx): a subject template (note emails), a signature added
+// to a NEW email (a block the "הוסף חתימה" checkbox removes / restores) and text templates
+// inserted at the cursor ("תבניות").
 
 const RichNoteEditor = lazy(() => import("./RichNoteEditor").then(m => ({ default: m.RichNoteEditor })));
 
@@ -46,6 +54,10 @@ function initialRect(slot) {
 const PILL_WIDTH = 280;
 const BACKUP_DELAY = 500;
 const SENT_CLOSE_DELAY = 1800;
+
+function mbLabel(bytes) {
+  return `${(bytes / 1_000_000).toFixed(1).replace(/\.0$/, "")}MB`;
+}
 
 function formatBytes(n) {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}MB`;
@@ -116,6 +128,12 @@ function NoteEmailComposer({ win, slot }) {
   const [ask, setAsk] = useState(null); // "close" | "delete"
   const [dragOver, setDragOver] = useState(false);
   const [missingField, setMissingField] = useState(null); // see `shownBlock`
+  const [sigOn, setSigOn] = useState(false); // the body has the signature block
+  const [settingsDialog, setSettingsDialog] = useState(null); // section id of EmailSettingsDialog
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [templates, setTemplates] = useState(null);
+  const [templatesError, setTemplatesError] = useState("");
+  const editorRef = useRef(null);
   const createdHereRef = useRef(false); // the server draft exists only because a file was attached here
   const addedKeysRef = useRef([]); // files attached in this window since the draft was last saved
   const sendingRef = useRef(false); // a second click / Ctrl+Enter before the first send re-renders
@@ -190,7 +208,11 @@ function NoteEmailComposer({ win, slot }) {
         }
       }
       const d = data.draft;
-      const startHtml = isSchool ? "" : (win.noteHtml || data.note_html || plainTextToHtml(data.note_text || ""));
+      const sig = data.signature;
+      // A NEW email gets the user's signature (when they asked for it); a draft / a restored backup
+      // keeps what it has.
+      const baseHtml = isSchool ? "" : (win.noteHtml || data.note_html || plainTextToHtml(data.note_text || ""));
+      const startHtml = sig?.html && sig.auto ? withSignature(baseHtml, sig.html) : baseHtml;
       const startSubject = isSchool ? "" : data.default_subject;
       let start = d
         ? { to: d.to, cc: d.cc, subject: d.subject ?? startSubject, html: d.body_html ?? startHtml }
@@ -205,6 +227,7 @@ function NoteEmailComposer({ win, slot }) {
       setCc(start.cc);
       setSubject(start.subject || "");
       setHtml(start.html || "");
+      setSigOn(hasSignatureBlock(start.html));
       setEditorInit({ key: Date.now(), html: start.html || "" });
       setAttachments(d?.attachments || []);
       setHasServerDraft(!!d);
@@ -260,7 +283,7 @@ function NoteEmailComposer({ win, slot }) {
     }
     : !subject.trim() ? { field: "subject", text: "יש למלא נושא" }
     : to.length + cc.length > (limits.max_recipients || 30) ? { field: "to", text: `ניתן לשלוח לעד ${limits.max_recipients || 30} נמענים` }
-    : totalBytes > limits.max_attachments_bytes ? { field: "general", text: "הקבצים גדולים מדי לשליחה במייל (עד 2.8MB בסך הכול) — יש להסיר קובץ" }
+    : totalBytes > limits.max_attachments_bytes ? { field: "general", text: `הקבצים גדולים מדי לשליחה במייל (עד ${mbLabel(limits.max_attachments_bytes)} בסך הכול) — יש להסיר קובץ` }
     : null;
   const blockReason = uploading ? "ממתין לסיום העלאת הקבצים…" : (block?.text || "");
   // The field marked after a blocked send — cleared by itself once that field is fixed.
@@ -351,7 +374,7 @@ function NoteEmailComposer({ win, slot }) {
         break;
       }
       if (running + file.size > limits.max_attachments_bytes) {
-        setError(`לא ניתן לצרף את "${file.name}" — הקבצים יחד גדולים מ-2.8MB. אפשר לשלוח קישור לקובץ במקום`);
+        setError(`לא ניתן לצרף את "${file.name}" — הקבצים יחד גדולים מ-${mbLabel(limits.max_attachments_bytes)}. אפשר לשלוח קישור לקובץ במקום`);
         continue;
       }
       running += file.size;
@@ -425,11 +448,65 @@ function NoteEmailComposer({ win, slot }) {
   }
 
   function restartFromNote() {
-    const noteHtml = win.noteHtml || options?.note_html || plainTextToHtml(options?.note_text || "");
+    const fromNote = win.noteHtml || options?.note_html || plainTextToHtml(options?.note_text || "");
+    const noteHtml = sigOn && options?.signature?.html ? withSignature(fromNote, options.signature.html) : fromNote;
     setHtml(noteHtml);
     setEditorInit({ key: Date.now(), html: noteHtml });
     setNotice(null);
     changed({ html: noteHtml });
+  }
+
+  function toggleSignature(on) {
+    const sigHtml = options?.signature?.html;
+    if (!editorRef.current || (on && !sigHtml)) return;
+    if (on) addSignatureToEditor(editorRef.current, sigHtml);
+    else removeSignatureFromEditor(editorRef.current);
+    setSigOn(on);
+  }
+
+  // After "הגדרות המייל שלי": a new signature replaces the one in the body; a new subject template
+  // replaces the subject only while the user hasn't changed it.
+  function settingsSaved(data) {
+    if (!options) return;
+    const next = { ...options, signature: { ...(options.signature || {}), html: data.signature_html, auto: data.signature_auto } };
+    if (!isSchool && options.subject_values) {
+      const newSubject = renderSubject(data.subject_template, options.subject_values);
+      if (subject === options.default_subject && newSubject !== subject) {
+        setSubject(newSubject);
+        changed({ subject: newSubject });
+      }
+      next.default_subject = newSubject;
+      next.subject_template = data.subject_template;
+    }
+    setOptions(next);
+    // Only a CHANGED signature touches the body — saving the subject (or "add automatically")
+    // must never overwrite what the user edited in this email's signature.
+    if ((data.signature_html || null) === (options.signature?.html || null)) return;
+    if (sigOn) {
+      if (data.signature_html) addSignatureToEditor(editorRef.current, data.signature_html);
+      else { removeSignatureFromEditor(editorRef.current); setSigOn(false); }
+    } else if (data.signature_html && !options.signature?.html) {
+      // The first signature, set up from this window: the user expects to see it here.
+      addSignatureToEditor(editorRef.current, data.signature_html);
+      setSigOn(true);
+    }
+  }
+
+  function loadTemplates() {
+    setTemplatesError("");
+    axios.get("/personal/email-templates").then(({ data }) => setTemplates(data.templates || []))
+      .catch(err => setTemplatesError(apiMessage(err, "טעינת התבניות נכשלה")));
+  }
+
+  function openTemplates() {
+    setTemplatesOpen(o => !o);
+    if (!templates) loadTemplates();
+  }
+
+  // At the cursor (the editor keeps its last selection while the menu has focus).
+  function insertTemplate(t) {
+    setTemplatesOpen(false);
+    editorRef.current?.chain().focus().insertContent(t.body_html).run();
   }
 
   function toggleContact(c) {
@@ -641,6 +718,13 @@ function NoteEmailComposer({ win, slot }) {
               aria-describedby={shownBlock?.field === "subject" ? `note-email-subject-error-${id}` : undefined}
               onChange={e => { setSubject(e.target.value); changed({ subject: e.target.value }); }}
               className="flex-1 min-w-0 text-sm outline-none py-1 bg-transparent" />
+            {!isSchool && (
+              <button type="button" onClick={() => setSettingsDialog("subject")} disabled={busy}
+                title="קביעת נוסח קבוע לנושא של כל מייל מהערת פגישה (שם המוסד, סמל, סוג הפגישה, תאריך…)"
+                className="text-[11px] text-blue-600 hover:underline flex-shrink-0 disabled:opacity-50">
+                התאמת נוסח
+              </button>
+            )}
           </div>
           {shownBlock?.field === "subject" && (
             <p id={`note-email-subject-error-${id}`} role="alert" className="text-[11px] text-red-600 mt-0.5">{shownBlock.text}</p>
@@ -654,7 +738,9 @@ function NoteEmailComposer({ win, slot }) {
                   id={`note-email-body-${id}`}
                   ariaLabel="תוכן המייל"
                   value={editorInit.html}
-                  onChange={({ html: h }) => { setHtml(h); changed({ html: h }); }}
+                  extraExtensions={SIGNATURE_EXTENSIONS}
+                  onReady={ed => { editorRef.current = ed; }}
+                  onChange={({ html: h }) => { setHtml(h); setSigOn(hasSignatureBlock(h)); changed({ html: h }); }}
                   users={[]}
                   enableMentions={false}
                   contentClassName="rich-note-email"
@@ -678,7 +764,7 @@ function NoteEmailComposer({ win, slot }) {
               ))}
               {uploading > 0 && <span role="status" className="text-xs text-slate-500">מעלה קובץ…</span>}
               <span className={`text-[11px] ${totalBytes > limits.max_attachments_bytes ? "text-red-600" : "text-slate-400"}`}>
-                {formatBytes(totalBytes)} מתוך 2.8MB
+                {formatBytes(totalBytes)} מתוך {mbLabel(limits.max_attachments_bytes)}
               </span>
             </div>
           )}
@@ -705,6 +791,36 @@ function NoteEmailComposer({ win, slot }) {
           <input ref={fileInputRef} type="file" multiple className="hidden" aria-label="בחירת קבצים לצירוף"
             accept={limits.extensions.join(",")}
             onChange={e => { uploadFiles(e.target.files); e.target.value = ""; }} />
+          {options.signature?.html ? (
+            <label className="flex items-center gap-1 text-xs text-slate-600 cursor-pointer" title="החתימה שלך בסוף המייל">
+              <input type="checkbox" checked={sigOn} disabled={busy} onChange={e => toggleSignature(e.target.checked)} />
+              חתימה
+              <button type="button" onClick={() => setSettingsDialog("signature")} disabled={busy}
+                aria-label="עריכת החתימה" title="עריכת החתימה" className="text-blue-600 hover:underline mr-0.5">✎</button>
+            </label>
+          ) : options.signature?.source === "app" ? (
+            <button type="button" onClick={() => setSettingsDialog("signature")} disabled={busy}
+              title="חתימה שתתווסף לכל מייל חדש — שומרים אותה פעם אחת"
+              className="text-xs text-blue-600 hover:underline">
+              + הגדרת חתימה
+            </button>
+          ) : null}
+          <div className="relative">
+            {/* Its mousedown never reaches the menu's "click outside" listener — otherwise a click
+                here would close the open menu and the same click would open it again. */}
+            <button type="button" onClick={openTemplates} disabled={busy} aria-expanded={templatesOpen} aria-haspopup="menu"
+              onMouseDown={e => e.stopPropagation()}
+              title="הכנסת טקסט שמור במקום הסמן"
+              className="text-xs px-3 py-1.5 rounded-full border border-slate-300 hover:border-slate-400 text-slate-600 font-semibold disabled:opacity-50">
+              תבניות ▾
+            </button>
+            {templatesOpen && (
+              <TemplatesMenu templates={templates} error={templatesError}
+                onPick={insertTemplate}
+                onManage={() => { setTemplatesOpen(false); setSettingsDialog("templates"); }}
+                onClose={() => setTemplatesOpen(false)} />
+            )}
+          </div>
           <button type="button" onClick={saveDraft} disabled={busy || !dirty}
             className="text-xs px-3 py-1.5 rounded-full border border-slate-300 hover:border-slate-400 text-slate-600 font-semibold disabled:opacity-50">
             {savingDraft ? "שומר…" : "שמירת טיוטה"}
@@ -741,6 +857,10 @@ function NoteEmailComposer({ win, slot }) {
             { label: "חזרה למייל", onClick: () => setAsk(null) },
           ]} onCancel={() => setAsk(null)} />
       )}
+      {settingsDialog && (
+        <EmailSettingsDialog section={settingsDialog} subjectValues={isSchool ? null : options?.subject_values}
+          onClose={() => setSettingsDialog(null)} onSaved={settingsSaved} onTemplatesChanged={() => setTemplates(null)} />
+      )}
       {ask === "delete" && (
         <ConfirmDialog title="למחוק את הטיוטה?" text="הטיוטה והקבצים שצורפו אליה יימחקו."
           buttons={[
@@ -748,6 +868,62 @@ function NoteEmailComposer({ win, slot }) {
             { label: "כן, למחוק", onClick: deleteDraft, danger: true },
           ]} onCancel={() => setAsk(null)} />
       )}
+    </div>
+  );
+}
+
+// "תבניות ▾": the user's templates (inserted at the cursor) — hovering one shows its full text
+// beside the menu — and "ניהול תבניות" (written / edited / deleted there).
+function TemplatesMenu({ templates, error, onPick, onManage, onClose }) {
+  const ref = useRef(null);
+  const [preview, setPreview] = useState(null);
+  useEffect(() => {
+    function onDown(e) { if (ref.current && !ref.current.contains(e.target)) onClose(); }
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [onClose]);
+  return (
+    <div ref={ref} dir="rtl" className="absolute bottom-full mb-1 right-0 z-20"
+      onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } }}>
+      <div className="w-80 bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden">
+      {/* Above the list: the menu grows upward, so the rows never move under the mouse. */}
+      {preview && (
+        <div id="email-template-preview" role="tooltip" className="max-h-40 overflow-y-auto bg-slate-50 border-b border-slate-200 p-3">
+          <div className="text-[11px] text-slate-400 mb-1">{preview.name}</div>
+          <RichNoteView html={preview.body_html} className="rich-note-email" />
+        </div>
+      )}
+      <div role="menu" aria-label="תבניות טקסט">
+        {error && <div role="alert" className="px-3 py-2 text-xs text-red-600">{error}</div>}
+        {!templates && !error && <div role="status" aria-label="טוען תבניות" className="px-3 py-2 text-xs text-slate-400">טוען…</div>}
+        {templates && templates.length === 0 && (
+          <div className="px-3 py-2 text-xs text-slate-500">עדיין אין תבניות — אפשר להוסיף ב"ניהול תבניות".</div>
+        )}
+        {templates?.length > 0 && (
+          <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+            {templates.map(t => (
+              <button key={t.id} type="button" role="menuitem" onMouseDown={e => e.preventDefault()} onClick={() => onPick(t)}
+                onMouseEnter={() => setPreview(t)} onMouseLeave={() => setPreview(p => (p?.id === t.id ? null : p))}
+                onFocus={() => setPreview(t)} onBlur={() => setPreview(p => (p?.id === t.id ? null : p))}
+                aria-describedby={preview?.id === t.id ? "email-template-preview" : undefined}
+                className="w-full text-right px-3 py-2 text-sm text-slate-700 hover:bg-blue-50 focus:bg-blue-50 outline-none truncate">
+                {t.name}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="border-t border-slate-200 px-3 py-2">
+          <button type="button" role="menuitem" onClick={onManage}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 hover:text-blue-800 underline underline-offset-2">
+            <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            ניהול תבניות
+          </button>
+        </div>
+      </div>
+      </div>
     </div>
   );
 }

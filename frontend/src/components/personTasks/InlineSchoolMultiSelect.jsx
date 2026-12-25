@@ -11,7 +11,7 @@ export default function InlineSchoolMultiSelect({ selectedIds, onChange }) {
   const [query, setQuery] = useState("");
 
   useEffect(() => {
-    axios.get("/schools/")
+    axios.get("/schools/", { params: { scope: "admin" } })
       .then(r => setSchools((Array.isArray(r.data) ? r.data : []).filter(s => s.status !== "deleted")))
       .catch(() => setSchools([]))
       .finally(() => setLoading(false));

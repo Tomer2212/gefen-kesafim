@@ -43,6 +43,31 @@ def test_email_body_keeps_formatting_and_flattens_tasks():
     assert "<br /></p>" in out
 
 
+def test_email_body_highlight_goes_out_as_span():
+    """Outlook / Exchange drop <mark> — a highlight must reach the email as a span with a hex
+    background (2026-12-25, גפני שלו: the yellow highlight vanished from the sent email)."""
+    html = ('<p><strong><mark data-color="#fef08a" style="background-color:rgb(254, 240, 138);color:inherit">חשוב</mark></strong>'
+            ' <mark>בלי צבע</mark> <span style="color: rgb(220, 38, 38)">אדום</span></p>')
+    out = note_emails.email_body_html(html)
+    assert "<mark" not in out and "</mark>" not in out
+    assert 'background-color:#fef08a' in out.replace(" ", "")
+    assert "rgb(" not in out and "inherit" not in out
+    assert "#dc2626" in out
+    assert out.count("<span") == out.count("</span>")
+
+
+def test_render_subject():
+    v = {"meeting_type": "גפן", "meeting_date": "22/12/2026", "school_name": "אולפנה", "school_symbol": "210690",
+         "city": "", "sender_name": "גל"}
+    assert note_emails.render_subject(None, v) == "סיכום פגישת גפן 22/12/2026 - אולפנה 210690"
+    assert note_emails.render_subject(None, {**v, "meeting_type": "", "school_symbol": ""}) == "סיכום פגישת 22/12/2026 - אולפנה"
+    assert note_emails.render_subject("{city} - {school_name} | {sender_name}", v) == "אולפנה | גל"
+    assert note_emails.render_subject("{school_name} {unknown}", v) == "אולפנה {unknown}"
+    assert note_emails.clean_subject_template("  " + note_emails.DEFAULT_SUBJECT_TEMPLATE + " ") is None
+    with pytest.raises(ValueError):
+        note_emails.clean_subject_template("x" * 300)
+
+
 def test_send_error_messages():
     class Resp:
         def __init__(self, status, text):
@@ -130,11 +155,11 @@ def sandbox_note(admin_db):
 
 @pytest.fixture
 def fake_mailbox(monkeypatch):
+    import booking_logic
     import graph_client
-    import routers.note_emails_router as r
     import routers.tasks_router as t
     sent = []
-    monkeypatch.setattr(r, "get_org_mailbox_capability", lambda org_id: {"connected": True, "provider": "microsoft"})
+    monkeypatch.setattr(booking_logic, "get_org_mailbox_capability", lambda org_id: {"connected": True, "provider": "microsoft"})
     monkeypatch.setattr(t, "_outlook_daily_count_ok_and_increment", lambda org_id: True)
     monkeypatch.setattr(graph_client, "send_mail_as_advisor", lambda *a, **kw: sent.append((a, kw)))
     return sent
@@ -147,7 +172,9 @@ def test_note_email_flow_same_org(org_b_client, org_b_manager_client, sandbox_no
     r = org_b_client.get(f"{base}/note-email/options", params={"note_id": note["id"]})
     assert r.status_code == 200, r.text
     opts = r.json()
-    assert "סיכום פגישה" in opts["default_subject"] and opts["draft"] is None
+    assert opts["default_subject"].startswith("סיכום פגישת ") and opts["draft"] is None
+    assert opts["provider"] == "microsoft" and opts["signature"]["source"] == "app"
+    assert opts["limits"]["max_attachments_bytes"] == note_emails.MAX_ATTACHMENTS_BYTES
     assert all("email" in c and "label" in c for c in opts["contacts"])
 
     # Only the note's author.
@@ -188,7 +215,7 @@ def test_note_email_flow_same_org(org_b_client, org_b_manager_client, sandbox_no
     assert "<strong>רינה</strong>" in args[4]
 
     row = admin_db.table("meeting_note_emails").select("*").eq("id", r.json()["id"]).execute().data[0]
-    assert row["status"] == "sent" and row["bounce_check_status"] == "pending"
+    assert row["status"] == "sent" and row["bounce_check_status"] == "pending" and row["provider"] == "microsoft"
     summary = org_b_client.get(f"{base}/notes").json()["note_email"]["by_note"][note["id"]]
     assert summary["draft"] is None and len(summary["sent"]) == 1
     view = org_b_manager_client.get(f"{base}/note-emails/{row['id']}")
@@ -213,9 +240,9 @@ def test_note_email_failed_send_becomes_draft(org_b_client, sandbox_note, fake_m
 
 
 def test_no_mailbox_is_refused(org_b_client, sandbox_note, monkeypatch):
-    import routers.note_emails_router as r
+    import booking_logic
     meeting, note = sandbox_note
-    monkeypatch.setattr(r, "get_org_mailbox_capability", lambda org_id: {"connected": False, "provider": None})
+    monkeypatch.setattr(booking_logic, "get_org_mailbox_capability", lambda org_id: {"connected": False, "provider": None})
     resp = org_b_client.post(f"/schools/{ORG_B_SCHOOL_ID}/meetings/{meeting['id']}/note-email/send", json={
         "note_id": note["id"], "to": [{"email": "a@b.co"}], "subject": "x", "body_html": "<p>x</p>"})
     assert resp.status_code == 409 and resp.json()["detail"]["code"] == "no_mailbox"
@@ -370,3 +397,54 @@ def test_cleanup_removes_only_empty_old_drafts(card_cleanup, admin_db):
     note_emails.cleanup_stale_drafts(admin_db)
     left = {r["id"] for r in admin_db.table("meeting_note_emails").select("id").in_("id", [empty, written]).execute().data}
     assert left == {written}
+
+
+
+# ---------------------------------------------------------------------------
+# אזור אישי — email settings (subject template, signature) + text templates
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def email_prefs_cleanup(admin_db):
+    before = admin_db.table("profiles").select("email_subject_template, email_signature_html, email_signature_auto") \
+        .eq("id", ORG_B_OWNER_ID).execute().data[0]
+    yield
+    admin_db.table("profiles").update(before).eq("id", ORG_B_OWNER_ID).execute()
+    admin_db.table("user_email_templates").delete().in_("user_id", [ORG_B_OWNER_ID, ORG_B_MANAGER_ID]).execute()
+
+
+def test_email_settings_and_templates_own_only(org_b_client, org_b_manager_client, org_a_client, email_prefs_cleanup,
+                                               sandbox_note, fake_mailbox):
+    r = org_b_client.put("/personal/email-settings", json={
+        "subject_template": "{school_name} {school_symbol} - {meeting_type}",
+        "signature_html": "<p><strong>גל</strong> יועצת</p><script>x</script>", "signature_auto": False})
+    assert r.status_code == 200, r.text
+    got = org_b_client.get("/personal/email-settings").json()
+    assert got["subject_template"] == "{school_name} {school_symbol} - {meeting_type}"
+    assert "<script" not in got["signature_html"] and got["signature_auto"] is False
+    # Only what was sent changes.
+    org_b_client.put("/personal/email-settings", json={"signature_auto": True})
+    assert org_b_client.get("/personal/email-settings").json()["subject_template"] == got["subject_template"]
+    # Another user never sees it.
+    assert org_b_manager_client.get("/personal/email-settings").json()["signature_html"] != got["signature_html"]
+
+    # The window uses the user's template and signature.
+    meeting, note = sandbox_note
+    opts = org_b_client.get(f"/schools/{ORG_B_SCHOOL_ID}/meetings/{meeting['id']}/note-email/options",
+                            params={"note_id": note["id"]}).json()
+    assert opts["subject_template"] == got["subject_template"] and "<strong>גל</strong>" in opts["signature"]["html"]
+
+    # Templates: own only — another user (same org) and another org get 404.
+    assert org_b_client.post("/personal/email-templates", json={"name": "ריקה", "body_html": "<p></p>"}).status_code == 400
+    t = org_b_client.post("/personal/email-templates", json={"name": "תודה", "body_html": "<p>תודה רבה</p>"})
+    assert t.status_code == 200, t.text
+    tid = t.json()["template"]["id"]
+    assert [x["id"] for x in org_b_client.get("/personal/email-templates").json()["templates"]] == [tid]
+    assert org_b_manager_client.get("/personal/email-templates").json()["templates"] == []
+    for client in (org_b_manager_client, org_a_client):
+        assert client.put(f"/personal/email-templates/{tid}", json={"name": "x", "body_html": "<p>x</p>"}).status_code == 404
+        assert client.delete(f"/personal/email-templates/{tid}").status_code == 404
+    r = org_b_client.put(f"/personal/email-templates/{tid}", json={"name": "תודה רבה", "body_html": "<p>תודה!</p>"})
+    assert r.status_code == 200 and r.json()["template"]["name"] == "תודה רבה"
+    assert org_b_client.delete(f"/personal/email-templates/{tid}").status_code == 200
+    assert org_b_client.get("/personal/email-templates").json()["templates"] == []

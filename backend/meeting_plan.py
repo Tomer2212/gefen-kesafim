@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from datetime import date
 
+import meeting_participants
 import meeting_rules
 from academic_years import get_academic_year_date_range
 
@@ -77,6 +78,11 @@ def normalize_plan(value) -> dict | None:
     # advisor does both (task_logic.expand_meeting_condition). Kept only when set.
     if value.get(SEPARATE_KEY) is True:
         out[SEPARATE_KEY] = True
+    # "משתתפים קבועים" per type (meeting_participants). Kept even when {} — that is the year's own
+    # answer; a missing key means the year inherits the previous year's.
+    participants = meeting_participants.normalize(value.get(meeting_participants.KEY))
+    if participants is not None:
+        out[meeting_participants.KEY] = participants
     return out or None
 
 

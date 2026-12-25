@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+import admin_access
 import booking_logic
 import graph_client
 from auth import get_current_user
@@ -88,7 +89,8 @@ class AdvisorFinderSearchIn(BaseModel):
 
 @router.post("/search")
 def search_advisors(body: AdvisorFinderSearchIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    # "איתור יועץ" lives in ניהול → פגישות.
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_meetings")
     if not body.control_domains or body.duration_minutes <= 0 or not body.date_from or not body.date_to:
         raise HTTPException(status_code=400, detail="נתונים חסרים")
 

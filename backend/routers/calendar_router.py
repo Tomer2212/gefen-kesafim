@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
 
+import admin_access
 import graph_client
 import planned_meetings
 from auth import get_current_user
@@ -211,7 +212,12 @@ def _busy_view_for(user: dict, advisor_id: str, blocks: list[dict]) -> list[dict
 
 
 def _sees_full_calendar(user: dict, advisor_id: str) -> bool:
-    return user.get("role") in ("owner", "manager") or advisor_id == user.get("id")
+    """Also an advisor granted ניהול → ביצועים ("הרשאות ניהול") — that tab shows every
+    advisor's planned day in full."""
+    if user.get("role") in ("owner", "manager") or advisor_id == user.get("id"):
+        return True
+    return user.get("role") == "advisor" and admin_access.has_admin_access(
+        get_admin_client(), user, "admin_tab_performance")
 
 
 def _with_meeting_status(db, org_id: str, advisor_id: str, blocks: list[dict], start: str, end: str) -> list[dict]:

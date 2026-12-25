@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from auth import clear_device_cache, get_current_user, invalidate_device_cache
+import admin_access
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
@@ -203,7 +204,7 @@ def list_all_session_counts(user: Annotated[dict, Depends(get_current_user)]):
     """Active-connection count + primary-device list per user in the org, for the
     admin table (manager+). Registered before /users/{user_id} — otherwise FastAPI
     would match "counts" as a user_id."""
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_connections")
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -238,7 +239,7 @@ def list_all_session_counts(user: Annotated[dict, Depends(get_current_user)]):
 
 @router.get("/users/{user_id}")
 def list_user_sessions(user_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_connections")
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -269,13 +270,14 @@ def list_user_sessions(user_id: str, user: Annotated[dict, Depends(get_current_u
 
 @router.delete("/users/{user_id}/{session_id}")
 def disconnect_user_session(user_id: str, session_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_connections_manage")
     for attempt in range(2):
         try:
             db = get_admin_client()
-            target = _fetch_one(db.table("profiles").select("id, org_id").eq("id", user_id))
+            target = _fetch_one(db.table("profiles").select("id, org_id, role").eq("id", user_id))
             if not target or target.get("org_id") != user["org_id"]:
                 raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
+            admin_access.require_may_act_on(user, target)
             row = _fetch_one(db.table("user_sessions").select("id, device_id").eq("id", session_id).eq("user_id", user_id))
             if not row:
                 raise HTTPException(status_code=404, detail="החיבור לא נמצא")
@@ -308,13 +310,14 @@ def set_primary_session(user_id: str, session_id: str, body: SetPrimaryIn, user:
     """Toggles is_primary on one connection (manager+). Up to MAX_PRIMARY_SESSIONS_PER_USER
     connections can be primary at once per user (e.g. a regular home + office computer) —
     this is NOT exclusive like it used to be, so turning one on no longer turns others off."""
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_connections_manage")
     for attempt in range(2):
         try:
             db = get_admin_client()
-            target = _fetch_one(db.table("profiles").select("id, org_id").eq("id", user_id))
+            target = _fetch_one(db.table("profiles").select("id, org_id, role").eq("id", user_id))
             if not target or target.get("org_id") != user["org_id"]:
                 raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
+            admin_access.require_may_act_on(user, target)
             row = _fetch_one(
                 db.table("user_sessions")
                 .select("id, is_primary")
@@ -363,7 +366,7 @@ class AutoDisconnectIn(BaseModel):
 
 @router.get("/automations")
 def get_session_automations(user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_connections")
     db = get_admin_client()
     org = (
         db.table("organizations")

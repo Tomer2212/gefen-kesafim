@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import axios from "axios";
 import AttendanceCalendar from "../components/attendance/AttendanceCalendar";
 import { currentMonthKey } from "../components/attendance/attendanceConstants";
 import { exportAttendanceXlsx } from "../components/attendance/attendanceExport";
+import useMyAttendance from "../components/attendance/useMyAttendance";
 
 const UI_KEY = "personal_attendance_ui_state";
 
@@ -19,12 +20,6 @@ function loadUi() {
 // טאב "שעון נוכחות" באזור האישי — המשתמש הנוכחי מדווח את הנוכחות שלו.
 export default function PersonalAttendanceTab({ userName = "" }) {
   const [monthKey, setMonthKey] = useState(() => loadUi().monthKey || currentMonthKey());
-  const [entries, setEntries] = useState([]);
-  const [lock, setLock] = useState({ locked: false });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const reqRef = useRef(0);
-
   useEffect(() => {
     try {
       sessionStorage.setItem(UI_KEY, JSON.stringify({ monthKey }));
@@ -33,81 +28,41 @@ export default function PersonalAttendanceTab({ userName = "" }) {
     }
   }, [monthKey]);
 
-  const load = useCallback(async (mk) => {
-    const rid = ++reqRef.current;
-    setLoading(true);
-    setError("");
-    try {
-      const res = await axios.get("/attendance/my", { params: { month: mk } });
-      if (rid !== reqRef.current) return;
-      setEntries(res.data.entries || []);
-      setLock(res.data.lock || { locked: false });
-    } catch (err) {
-      if (rid !== reqRef.current) return;
-      setError(err?.response?.data?.detail || "טעינת הנתונים נכשלה");
-    } finally {
-      if (rid === reqRef.current) setLoading(false);
-    }
-  }, []);
+  const { entries, lock, loading, error, onSaveDay, onDeleteDay, onUploadFile, onDeleteFile, onDownloadFile } =
+    useMyAttendance(monthKey);
 
+  // The user turned the daily reminder off for themselves (the popup's "אל תזכירו לי יותר") —
+  // this is where they come back to the attendance clock, so the way back on is offered here.
+  const [reminderOff, setReminderOff] = useState(false);
+  const [turningOn, setTurningOn] = useState(false);
   useEffect(() => {
-    load(monthKey);
-  }, [monthKey, load]);
-
-  function upsertLocal(entry) {
-    setEntries((prev) => {
-      const rest = prev.filter((e) => e.entry_date !== entry.entry_date);
-      return [...rest, entry].sort((a, b) => a.entry_date.localeCompare(b.entry_date));
-    });
+    axios.get("/schools/users/me")
+      .then((r) => setReminderOff(r.data?.notification_preferences?.notify_attendance_reminder === false))
+      .catch(() => {});
+  }, []);
+  async function turnReminderOn() {
+    setTurningOn(true);
+    try {
+      await axios.patch("/schools/users/me/notification-preferences", { notify_attendance_reminder: true });
+      setReminderOff(false);
+    } catch {
+      /* stays as is — the button is still there to try again */
+    } finally {
+      setTurningOn(false);
+    }
   }
 
-  const onSaveDay = useCallback(async (date, patch) => {
-    try {
-      const res = await axios.put(`/attendance/my/${date}`, patch);
-      upsertLocal(res.data);
-    } catch (err) {
-      setError(err?.response?.data?.detail || "השמירה נכשלה");
-      load(monthKey);
-    }
-  }, [monthKey, load]);
-
-  const onDeleteDay = useCallback(async (date) => {
-    try {
-      await axios.delete(`/attendance/my/${date}`);
-      setEntries((prev) => prev.filter((e) => e.entry_date !== date));
-    } catch (err) {
-      setError(err?.response?.data?.detail || "המחיקה נכשלה");
-      load(monthKey);
-    }
-  }, [monthKey, load]);
-
-  const onUploadFile = useCallback(async (date, file) => {
-    const fd = new FormData();
-    fd.append("file", file);
-    await axios.post(`/attendance/my/${date}/files`, fd);
-    await load(monthKey);
-  }, [monthKey, load]);
-
-  const onDeleteFile = useCallback(async (date, fileId) => {
-    await axios.delete(`/attendance/my/${date}/files/${fileId}`);
-    await load(monthKey);
-  }, [monthKey, load]);
-
-  const onDownloadFile = useCallback(async (date, fileRec) => {
-    const res = await axios.get(`/attendance/my/${date}/files/${fileRec.id}`, {
-      responseType: "blob",
-    });
-    const url = URL.createObjectURL(res.data);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fileRec.filename || "file";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  }, []);
-
   const headerExtra = (
+    <>
+    {reminderOff && (
+      <div className="flex items-center gap-2 text-sm text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
+        <span>🔕 התזכורת היומית לשעון הנוכחות כבויה עבורך</span>
+        <button type="button" onClick={turnReminderOn} disabled={turningOn}
+          className="text-blue-700 font-medium hover:underline disabled:opacity-50">
+          {turningOn ? "מדליק..." : "הדלק שוב"}
+        </button>
+      </div>
+    )}
     <button
       type="button"
       onClick={() =>
@@ -121,6 +76,7 @@ export default function PersonalAttendanceTab({ userName = "" }) {
     >
       ייצוא לאקסל — החודש הזה
     </button>
+    </>
   );
 
   return (

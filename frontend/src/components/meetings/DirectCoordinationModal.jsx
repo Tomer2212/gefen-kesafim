@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { SEPARATE_KEY } from "../../constants/meetingPlan";
+import { cardMeetingContacts } from "../../constants/meetingParticipants";
 import axios from "axios";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { buildSchoolContacts } from "./schoolContacts";
@@ -194,7 +195,8 @@ function dedupeParticipants(list) {
   });
 }
 
-export function DirectCoordinationModal({ school: initialSchool, advisors, onClose, onSent }) {
+// allowPermanentAccess=false: an advisor with "הרשאות ניהול" may grant temporary access only.
+export function DirectCoordinationModal({ school: initialSchool, advisors, onClose, onSent, allowPermanentAccess = true }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [school, setSchool] = useState(initialSchool);
   const [ranges, setRanges] = useState([newRange()]);
@@ -321,9 +323,37 @@ export function DirectCoordinationModal({ school: initialSchool, advisors, onClo
     setRanges(prev => prev.map(r => {
       if (r.localId !== localId) return r;
       const has = r.participantKeys.includes(key);
-      return { ...r, participantKeys: has ? r.participantKeys.filter(k => k !== key) : [...r.participantKeys, key] };
+      // A pick by hand ends the pre-marking from the card for this meeting.
+      return { ...r, participantsTouched: true, participantsFromCard: false,
+        participantKeys: has ? r.participantKeys.filter(k => k !== key) : [...r.participantKeys, key] };
     }));
   }
+
+  // "משתתפים קבועים" of the card (its work plan, per meeting type) pre-mark a meeting's participants
+  // until the manager picks by hand; they follow the type / division while untouched.
+  const prefillKey = ranges.map(r => `${r.localId}|${r.serviceType}|${r.stageScope}|${r.participantsTouched ? 1 : 0}`).join(",");
+  useEffect(() => {
+    const people = yearAdminData?.meeting_participants_effective;
+    if (!people) return;
+    setRanges(prev => {
+      let changed = false;
+      const next = prev.map(r => {
+        if (r.participantsTouched || !r.serviceType) return r;
+        const picked = cardMeetingContacts(school, people, r.serviceType, r.stageScope || null, { coordinatorKey: COORDINATOR_PARTICIPANT_KEY });
+        if (!picked) {
+          if (!r.participantsFromCard) return r;
+          changed = true;
+          return { ...r, participantKeys: [], participantsFromCard: false };
+        }
+        const keys = picked.map(c => c.key);
+        if (r.participantsFromCard && keys.length === r.participantKeys.length && keys.every(k => r.participantKeys.includes(k))) return r;
+        changed = true;
+        return { ...r, participantKeys: keys, participantsFromCard: true };
+      });
+      return changed ? next : prev;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [yearAdminData, school, prefillKey]);
 
   function removeRange(localId) {
     setRanges(prev => prev.length > 1 ? prev.filter(r => r.localId !== localId) : prev);
@@ -463,6 +493,7 @@ export function DirectCoordinationModal({ school: initialSchool, advisors, onClo
   if (advisorAccessModal) {
     return (
       <AdvisorAccessGrantModal
+        allowPermanent={allowPermanentAccess}
         schoolId={school.id}
         advisorId={advisorAccessModal.advisorId}
         advisorName={advisorAccessModal.advisorName}
@@ -810,6 +841,9 @@ export function DirectCoordinationModal({ school: initialSchool, advisors, onClo
 
                   <fieldset className="flex flex-col gap-1.5">
                     <legend className="text-xs font-medium text-slate-500">משתתפים מצד בית הספר</legend>
+                    {r.participantsFromCard && (
+                      <p className="text-xs text-blue-700">סומנו לפי המשתתפים הקבועים בכרטיס בית הספר (תוכנית העבודה). אפשר לשנות.</p>
+                    )}
                     {contacts.length === 0 ? (
                       <p className="text-xs text-slate-400">לא הוגדרו אנשי קשר לבית הספר</p>
                     ) : (

@@ -44,6 +44,7 @@ export default function AttendanceRow({
   onDeleteDay,
   onOpenNotes,
   onOpenFiles,
+  done = false,
 }) {
   const weekend = day.isWeekend;
   const rowRef = useRef(null);
@@ -103,6 +104,9 @@ export default function AttendanceRow({
         <span className={`mr-2 ${weekend ? "text-red-400 font-medium" : "text-slate-400"}`}>
           {day.weekday}
         </span>
+        {done && (
+          <span className="mr-2 text-green-600 font-bold" title="מולא" aria-label="מולא">✓</span>
+        )}
       </td>
 
       <td className={CELL}>

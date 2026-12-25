@@ -2128,6 +2128,60 @@ def test_advisor_pending_popup_poll_never_fails(org_b_manager_client):
 
 
 # ===========================================================================
+# תזכורת יומית לשעון נוכחות — /org-settings/attendance-reminder + /attendance/my/missing
+# ===========================================================================
+
+def test_attendance_reminder_settings_owner_only_and_own_org_users(org_b_client, org_b_manager_client, admin_db):
+    assert org_b_manager_client.get("/org-settings/attendance-reminder").status_code == 403
+    assert org_b_manager_client.put("/org-settings/attendance-reminder", json={"enabled": False}).status_code == 403
+    before = admin_db.table("organizations").select(
+        "attendance_reminder_enabled, attendance_reminder_hour, attendance_reminder_audience"
+    ).eq("id", ORG_B_ID).execute().data[0]
+    try:
+        # Another org's user id is dropped; the own org's stays.
+        resp = org_b_client.put("/org-settings/attendance-reminder", json={
+            "enabled": False, "hour": 9,
+            "audience": {"mode": "users", "user_ids": [ORG_A_MANAGER_ID, ORG_B_MANAGER_ID]},
+        })
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["audience"]["user_ids"] == [ORG_B_MANAGER_ID]
+        assert ORG_A_MANAGER_ID not in [u["id"] for u in body["users"]]
+    finally:
+        admin_db.table("organizations").update(before).eq("id", ORG_B_ID).execute()
+
+
+def test_attendance_missing_and_popup_poll(org_b_manager_client):
+    resp = org_b_manager_client.get("/attendance/my/missing")
+    assert resp.status_code == 200, resp.text
+    assert set(resp.json()) == {"month", "final", "days", "locked"}
+    # A month other than the current / previous one is never served.
+    assert org_b_manager_client.get("/attendance/my/missing", params={"month": "2020-01"}).json()["month"] != "2020-01"
+    poll = org_b_manager_client.get("/schools/meetings/overdue-status/popup-due", params={"include_attendance": "true"})
+    assert poll.status_code == 200 and "attendance_popup_due" in poll.json(), poll.text
+    assert isinstance(poll.json()["attendance_popup_months"], list)
+
+
+def test_notification_preferences_every_toggle_saved_own_row_only(org_b_manager_client, admin_db):
+    """Every "התאמה אישית" toggle is saved (most were silently dropped), on the caller's own
+    profile only, and the user's other choices are kept."""
+    def prefs(uid):
+        return admin_db.table("profiles").select("notification_preferences").eq("id", uid).execute().data[0]["notification_preferences"]
+    before, other_before = prefs(ORG_B_MANAGER_ID), prefs(ORG_A_MANAGER_ID)
+    try:
+        r1 = org_b_manager_client.patch("/schools/users/me/notification-preferences", json={"notify_mention": False})
+        r2 = org_b_manager_client.patch("/schools/users/me/notification-preferences",
+                                        json={"notify_school_created": False, "notify_attendance_reminder": False})
+        assert r1.status_code == 200 and r2.status_code == 200, r2.text
+        saved = prefs(ORG_B_MANAGER_ID)
+        assert saved["notify_mention"] is False and saved["notify_school_created"] is False
+        assert saved["notify_attendance_reminder"] is False
+        assert prefs(ORG_A_MANAGER_ID) == other_before
+    finally:
+        admin_db.table("profiles").update({"notification_preferences": before}).eq("id", ORG_B_MANAGER_ID).execute()
+
+
+# ===========================================================================
 # ניהול → "הגדרות" — /org-settings (org details + office phones)
 # ===========================================================================
 # Writes target Org B (sandbox) only. A manager has no org-settings permission by default,

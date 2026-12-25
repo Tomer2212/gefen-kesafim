@@ -208,7 +208,7 @@ export default function RoundSetupScreen({ initialAcademicYear, onClose, onCreat
 
   useEffect(() => {
     axios.get("/tasks/field-options").then(r => setFieldOptions(r.data?.fields || [])).catch(() => {});
-    axios.get("/schools/").then(r => setAllSchools(r.data || [])).catch(() => {});
+    axios.get("/schools/", { params: { scope: "admin" } }).then(r => setAllSchools(r.data || [])).catch(() => {});
     axios.get("/schools/users/all").then(r => setOrgUsers(r.data || [])).catch(() => {});
     axios.get("/schools/users/me").then(r => setMyRole(r.data?.role || null)).catch(() => {});
     if (!round) {

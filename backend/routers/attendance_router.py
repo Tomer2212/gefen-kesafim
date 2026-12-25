@@ -26,6 +26,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from auth import get_current_user
+import admin_access
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
@@ -290,6 +291,27 @@ def _get_entries_for_month(db, user_id: str, org_id: str, month: str) -> list[di
 
 
 # ── employee endpoints (/my) ──────────────────────────────────────────────────
+@router.get("/my/missing")
+def my_missing_days(user: Annotated[dict, Depends(get_current_user)], month: str | None = None):
+    """The caller's working days not filled yet — the daily reminder's popup
+    (attendance_reminders.missing_days, the same rule the reminder counts by). `month` = the month
+    the reminder asked about (the current one, or the previous one — the 1st's final reminder)."""
+    import attendance_reminders
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            return attendance_reminders.fetch_user_missing(
+                db, user["org_id"], user["id"], attendance_reminders.il_now().date(), month)
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("my_missing_days attempt 1 failed: %s — resetting and retrying", exc)
+                reset_admin_client()
+                time.sleep(0.3)
+            else:
+                logger.error("my_missing_days failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+
+
 @router.get("/my")
 def my_attendance(
     user: Annotated[dict, Depends(get_current_user)],
@@ -512,7 +534,7 @@ def admin_user_attendance(
     user_id: str,
     month: str,
 ):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_attendance")
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -541,7 +563,7 @@ def admin_all_attendance(
     user: Annotated[dict, Depends(get_current_user)],
     month: str,
 ):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_attendance")
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -607,10 +629,10 @@ def admin_upsert_day(
     body: AttendanceDayIn,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_attendance_manage")
     _parse_date(date_str)
     db = get_admin_client()
-    _assert_same_org_staff(db, user["org_id"], user_id)
+    admin_access.require_may_act_on(user, _assert_same_org_staff(db, user["org_id"], user_id))
     if _is_month_locked(db, user_id, date_str[:7]):
         raise HTTPException(status_code=403, detail="החודש נעול — יש לשחרר את הנעילה לפני עריכה")
     return _upsert_day(
@@ -625,10 +647,10 @@ def admin_delete_day(
     date_str: str,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_attendance_manage")
     _parse_date(date_str)
     db = get_admin_client()
-    _assert_same_org_staff(db, user["org_id"], user_id)
+    admin_access.require_may_act_on(user, _assert_same_org_staff(db, user["org_id"], user_id))
     if _is_month_locked(db, user_id, date_str[:7]):
         raise HTTPException(status_code=403, detail="החודש נעול — יש לשחרר את הנעילה לפני עריכה")
     old = _fetch_entry(db, user_id, user["org_id"], date_str)
@@ -649,10 +671,10 @@ async def admin_add_file(
     user: Annotated[dict, Depends(get_current_user)],
     file: UploadFile = File(...),
 ):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_attendance_manage")
     _parse_date(date_str)
     db = get_admin_client()
-    _assert_same_org_staff(db, user["org_id"], user_id)
+    admin_access.require_may_act_on(user, _assert_same_org_staff(db, user["org_id"], user_id))
     if _is_month_locked(db, user_id, date_str[:7]):
         raise HTTPException(status_code=403, detail="החודש נעול — יש לשחרר את הנעילה לפני עריכה")
     return await _add_file(
@@ -668,10 +690,10 @@ def admin_delete_file(
     file_id: str,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_attendance_manage")
     _parse_date(date_str)
     db = get_admin_client()
-    _assert_same_org_staff(db, user["org_id"], user_id)
+    admin_access.require_may_act_on(user, _assert_same_org_staff(db, user["org_id"], user_id))
     if _is_month_locked(db, user_id, date_str[:7]):
         raise HTTPException(status_code=403, detail="החודש נעול — יש לשחרר את הנעילה לפני עריכה")
     return _remove_file(
@@ -687,7 +709,7 @@ def admin_download_file(
     file_id: str,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_attendance")
     _parse_date(date_str)
     db = get_admin_client()
     _assert_same_org_staff(db, user["org_id"], user_id)
@@ -701,10 +723,10 @@ def lock_month(
     body: LockIn,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_attendance_manage")
     _parse_month(body.month)
     db = get_admin_client()
-    _assert_same_org_staff(db, user["org_id"], body.user_id)
+    admin_access.require_may_act_on(user, _assert_same_org_staff(db, user["org_id"], body.user_id))
     db.table("attendance_month_locks").upsert({
         "org_id": user["org_id"],
         "user_id": body.user_id,
@@ -724,9 +746,9 @@ def unlock_month(
     body: LockIn,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_attendance_manage")
     db = get_admin_client()
-    _assert_same_org_staff(db, user["org_id"], body.user_id)
+    admin_access.require_may_act_on(user, _assert_same_org_staff(db, user["org_id"], body.user_id))
     (
         db.table("attendance_month_locks")
         .delete()

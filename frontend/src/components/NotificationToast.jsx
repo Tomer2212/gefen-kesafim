@@ -20,6 +20,7 @@ const TYPE_ICONS = {
   round_meeting_reassigned: "🔁",
   unknown_report_code:      "🔢",
   personal_note_reminder:   "📝",
+  attendance_missing_daily: "🕒",
 };
 
 function Toast({ notif, onDismiss }) {

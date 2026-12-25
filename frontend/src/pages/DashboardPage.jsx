@@ -2,13 +2,15 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { advisorColumnNames } from "../constants/advisorPending";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { createPortal } from "react-dom";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import axios from "axios";
 import * as XLSX from "xlsx";
 import { supabase } from "../lib/supabase";
 import Sidebar from "../components/Sidebar";
 import OnboardingToast from "../components/OnboardingToast";
 import AddSchoolChooserModal from "../components/AddSchoolChooserModal";
+import AddSchoolMethodChooser from "../components/AddSchoolMethodChooser";
+import { useSchoolImport } from "../components/schoolImport/useSchoolImport";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { ACADEMIC_YEARS, DEFAULT_ACADEMIC_YEAR } from "../constants/academicYears";
 import { planSummary } from "../constants/meetingPlan";
@@ -1402,6 +1404,18 @@ export default function DashboardPage() {
   const navigate = useNavigate();
   const [schools, setSchools] = useState([]);
   const [addChooserOpen, setAddChooserOpen] = useState(false);
+  // "+ הוסף בית ספר": the same window as ניהול → בתי ספר (directory / manual / Excel). Reopened when
+  // the add page's "חזרה" brings the user back.
+  const location = useLocation();
+  const [addMethodOpen, setAddMethodOpen] = useState(() => !!location.state?.openAddSchoolMethod);
+  useEffect(() => {
+    // Consumed once — a refresh must not reopen the window.
+    if (location.state?.openAddSchoolMethod) navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // "ייבוא מאקסל" there: can_add_school + can_import_schools (owner always) — an advisor too, if granted.
+  const [canImportSchools, setCanImportSchools] = useState(false);
+  const [canInviteUsers, setCanInviteUsers] = useState(false);
   const [allOrgUsers, setAllOrgUsers] = useState([]);
   const [meetingsStats, setMeetingsStats] = useState({});
   const [loading, setLoading] = useState(true);
@@ -1409,6 +1423,12 @@ export default function DashboardPage() {
   const [slowLoading, setSlowLoading] = useState(false);
   const [error, setError] = useState("");
   const [role, setRole] = useState("");
+  const schoolImport = useSchoolImport({
+    isStaff: role === "owner" || role === "manager",
+    canInviteUsers,
+    onImported: () => loadSchools(),
+    onReopenChooser: () => setAddMethodOpen(true),
+  });
   const [searchQuery, setSearchQuery] = useState("");
   const [academicYear, setAcademicYear] = useState(DEFAULT_ACADEMIC_YEAR);
   // "סוג לקוח:" tab — always opens on schools (the main client type); not persisted.
@@ -1786,6 +1806,8 @@ export default function DashboardPage() {
         const confirmedRole = meRes.data?.role || roleValue;
         setRole(confirmedRole);
         setCanDelete(!!meRes.data?.can_delete_schools);
+        setCanImportSchools(confirmedRole === "owner" || !!meRes.data?.can_import_schools);
+        setCanInviteUsers(confirmedRole === "owner" || !!meRes.data?.can_invite_users);
         setCanEditSchools(!!meRes.data?.can_edit_school_directly);
         setCanOpenSchoolCard(meRes.data?.can_view_school_card !== false);
         confirmedIsManager = confirmedRole === "owner" || confirmedRole === "manager";
@@ -2126,12 +2148,14 @@ export default function DashboardPage() {
             </div>
             {clientTab === "school" && canAddSchool === true && (
               <button
-                onClick={() => setAddChooserOpen(true)}
+                onClick={schoolImport.importing ? undefined : () => setAddMethodOpen(true)}
+                disabled={schoolImport.importing}
                 className="btn-blue text-sm px-4 py-2"
-              >+ הוסף בית ספר</button>
+              >{schoolImport.importing ? (schoolImport.importProgressMsg || "מייבא...") : "+ הוסף בית ספר"}</button>
             )}
           </div>
 
+          {clientTab === "school" && schoolImport.resultCard}
           {clientTab !== "school" ? (
             <ClientEntitiesTable key={clientTab} type={clientTab} userId={userId}
               academicYear={academicYear} onAcademicYearChange={setAcademicYear} />
@@ -2386,7 +2410,7 @@ export default function DashboardPage() {
               <p className="text-slate-500 text-lg">אין בתי ספר משויכים לחשבונך</p>
               {canAddSchool === true && (
                 <button
-                  onClick={() => setAddChooserOpen(true)}
+                  onClick={() => setAddMethodOpen(true)}
                   className="btn-blue px-6 py-2 text-sm mt-4"
                 >הוסף בית ספר ראשון</button>
               )}
@@ -2661,11 +2685,22 @@ export default function DashboardPage() {
         />
       )}
 
+      {addMethodOpen && (
+        <AddSchoolMethodChooser
+          onClose={() => setAddMethodOpen(false)}
+          onFromDirectory={() => { setAddMethodOpen(false); setAddChooserOpen(true); }}
+          onManual={() => { setAddMethodOpen(false); navigate("/school/new", { state: { backTo: "/" } }); }}
+          onImport={canImportSchools ? () => { setAddMethodOpen(false); schoolImport.startImport(); } : undefined}
+          onDownloadTemplate={canImportSchools ? schoolImport.downloadTemplate : undefined}
+        />
+      )}
       {addChooserOpen && (
         <AddSchoolChooserModal schools={schools}
           onClose={() => setAddChooserOpen(false)}
-          onManualAdd={() => { setAddChooserOpen(false); navigate("/school/new"); }} />
+          onBack={() => { setAddChooserOpen(false); setAddMethodOpen(true); }}
+          onManualAdd={() => { setAddChooserOpen(false); navigate("/school/new", { state: { backTo: "/" } }); }} />
       )}
+      {schoolImport.elements}
 
       {isOwner && onboardingDismissed !== null && (
         <OnboardingToast

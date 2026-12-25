@@ -16,6 +16,10 @@ filtered by user_id + org_id, and a row of another user (or org) answers 404.
                        "בפועל" here and in ניהול → ביצועים (`/performance/office-work`).
 - Outlook events the user made directly in Outlook can be edited from here (title + time) unless
   recurring / with attendees / an event of one of our meetings (those change only through the meeting).
+- Email settings (the meeting-note / card email, NoteEmailComposer): the user's subject template
+  (`profiles.email_subject_template`, tags → note_emails.render_subject), signature
+  (`email_signature_html` / `email_signature_auto` — Microsoft has no API for Outlook signatures)
+  and text templates (`user_email_templates`, at most EMAIL_TEMPLATES_LIMIT) inserted into a body.
 """
 import logging
 import re
@@ -27,9 +31,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
 
 import graph_client
+import note_emails
 import planned_meetings
 from auth import get_current_user
 from booking_lock import booking_locks
+from rich_html import sanitize_rich_html
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
@@ -665,4 +671,140 @@ def delete_outlook_event(event_id: str, user: Annotated[dict, Depends(get_curren
         get_admin_client().table("personal_calendar_events").delete().eq("external_event_id", event_id).eq("user_id", user["id"]).execute()
     except Exception as exc:
         logger.warning("outlook event delete: local row cleanup failed (non-fatal): %s", exc)
+    return {"ok": True}
+
+
+
+# ---------------------------------------------------------------------------
+# Email settings + text templates (the meeting-note / card email window)
+# ---------------------------------------------------------------------------
+
+EMAIL_TEMPLATES_LIMIT = 50
+EMAIL_TEMPLATE_NAME_MAX = 80
+_TEMPLATE_COLUMNS = "id, name, body_html, sort_order, updated_at"
+
+
+def _email_settings_view(row: dict) -> dict:
+    return {
+        "subject_template": row.get("email_subject_template") or None,
+        "default_subject_template": note_emails.DEFAULT_SUBJECT_TEMPLATE,
+        "subject_tags": list(note_emails.SUBJECT_TAGS),
+        "signature_html": row.get("email_signature_html") or None,
+        "signature_auto": row.get("email_signature_auto") is not False,
+    }
+
+
+@router.get("/email-settings")
+def get_email_settings(user: Annotated[dict, Depends(get_current_user)]):
+    row = _db_call("get_email_settings", lambda db: (
+        db.table("profiles").select("email_subject_template, email_signature_html, email_signature_auto")
+        .eq("id", user["id"]).eq("org_id", user["org_id"]).execute().data or [{}])[0])
+    return _email_settings_view(row)
+
+
+class EmailSettingsIn(BaseModel):
+    # Only the fields sent are changed (the window saves the subject alone, אזור אישי all three).
+    subject_template: str | None = None
+    signature_html: str | None = None
+    signature_auto: bool | None = None
+
+
+@router.put("/email-settings")
+def update_email_settings(body: EmailSettingsIn, user: Annotated[dict, Depends(get_current_user)]):
+    sent = body.model_fields_set
+    patch = {}
+    if "subject_template" in sent:
+        try:
+            patch["email_subject_template"] = note_emails.clean_subject_template(body.subject_template)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    if "signature_html" in sent:
+        patch["email_signature_html"] = sanitize_rich_html(body.signature_html, too_long_detail="החתימה ארוכה מדי")
+    if "signature_auto" in sent and body.signature_auto is not None:
+        patch["email_signature_auto"] = body.signature_auto
+    if not patch:
+        return get_email_settings(user)
+    row = _db_call("update_email_settings", lambda db: (
+        db.table("profiles").update(patch).eq("id", user["id"]).eq("org_id", user["org_id"]).execute().data or [{}])[0])
+    return _email_settings_view(row)
+
+
+class EmailTemplateIn(BaseModel):
+    name: str
+    body_html: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v):
+        v = re.sub(r"\s+", " ", v or "").strip()
+        if not v:
+            raise ValueError("יש לתת שם לתבנית")
+        if len(v) > EMAIL_TEMPLATE_NAME_MAX:
+            raise ValueError("שם התבנית ארוך מדי")
+        return v
+
+
+def _clean_template_body(html: str | None) -> str:
+    body = sanitize_rich_html(html, too_long_detail="התבנית ארוכה מדי")
+    if not body or not re.sub(r"<[^>]*>|&nbsp;|\s", "", body):
+        raise HTTPException(status_code=400, detail="התבנית ריקה")
+    return body
+
+
+def _require_template(db, user: dict, template_id: str) -> dict:
+    rows = (db.table("user_email_templates").select(_TEMPLATE_COLUMNS)
+            .eq("id", template_id).eq("user_id", user["id"]).eq("org_id", user["org_id"]).execute().data)
+    if not rows:
+        raise HTTPException(status_code=404, detail="התבנית לא נמצאה")
+    return rows[0]
+
+
+@router.get("/email-templates")
+def list_email_templates(user: Annotated[dict, Depends(get_current_user)]):
+    rows = _db_call("list_email_templates", lambda db: (
+        db.table("user_email_templates").select(_TEMPLATE_COLUMNS)
+        .eq("user_id", user["id"]).eq("org_id", user["org_id"])
+        .order("sort_order").order("created_at").execute().data or []))
+    return {"templates": rows, "limit": EMAIL_TEMPLATES_LIMIT}
+
+
+@router.post("/email-templates")
+def create_email_template(body: EmailTemplateIn, user: Annotated[dict, Depends(get_current_user)]):
+    html = _clean_template_body(body.body_html)
+    with booking_locks([f"email_templates:{user['id']}"]):
+        def run(db):
+            rows = (db.table("user_email_templates").select("id, sort_order")
+                    .eq("user_id", user["id"]).eq("org_id", user["org_id"]).execute().data or [])
+            if len(rows) >= EMAIL_TEMPLATES_LIMIT:
+                raise HTTPException(status_code=409, detail={
+                    "code": "templates_limit",
+                    "message": f"אפשר לשמור עד {EMAIL_TEMPLATES_LIMIT} תבניות. מחקו תבנית שאינה בשימוש כדי להוסיף חדשה.",
+                })
+            last = max((r.get("sort_order") or 0 for r in rows), default=0) + 1
+            return db.table("user_email_templates").insert({
+                "org_id": user["org_id"], "user_id": user["id"], "name": body.name, "body_html": html, "sort_order": last,
+            }).execute().data[0]
+        row = _db_call("create_email_template", run)
+    return {"template": {k: row.get(k) for k in _TEMPLATE_COLUMNS.split(", ")}}
+
+
+@router.put("/email-templates/{template_id}")
+def update_email_template(template_id: str, body: EmailTemplateIn, user: Annotated[dict, Depends(get_current_user)]):
+    html = _clean_template_body(body.body_html)
+
+    def run(db):
+        _require_template(db, user, template_id)
+        return (db.table("user_email_templates").update({"name": body.name, "body_html": html, "updated_at": _now_iso()})
+                .eq("id", template_id).eq("user_id", user["id"]).eq("org_id", user["org_id"]).execute().data or [{}])[0]
+    row = _db_call("update_email_template", run)
+    return {"template": {k: row.get(k) for k in _TEMPLATE_COLUMNS.split(", ")}}
+
+
+@router.delete("/email-templates/{template_id}")
+def delete_email_template(template_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    def run(db):
+        _require_template(db, user, template_id)
+        db.table("user_email_templates").delete().eq("id", template_id).eq("user_id", user["id"]).eq("org_id", user["org_id"]).execute()
+        return True
+    _db_call("delete_email_template", run)
     return {"ok": True}

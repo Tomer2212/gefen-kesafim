@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import axios from "axios";
+import { useCanManageTasks } from "../../hooks/useCanManageTasks";
 import { metricDescription, STAGE_LABELS } from "./PersonTaskDetailContent";
 import ColumnFilterButton from "../tasks/ColumnFilterButton";
 import PersonTaskTableToolbar from "./PersonTaskTableToolbar";
@@ -138,6 +139,8 @@ function AssigneeSchoolsTable({ targets, subFilter, cols, onColFilter, onColSort
 // BOTH assignees' totals — that's the whole point of the shared-completion design, so grouping
 // by assignee naturally surfaces it without any extra bookkeeping.
 export default function PersonTaskAdminDetailContent({ taskId, onTaskChange }) {
+  // "שלח תזכורת" is an action ("הרשאות ניהול" → משימות → יצירה, שליחה ועריכה).
+  const canManage = useCanManageTasks();
   const [task, setTask] = useState(null);
   const [loading, setLoading] = useState(true);
   const [expandedAssignee, setExpandedAssignee] = useState(null);
@@ -284,7 +287,7 @@ export default function PersonTaskAdminDetailContent({ taskId, onTaskChange }) {
             <span className="text-2xl font-extrabold text-slate-800">השלימו את המשימה</span>
           </div>
           <div className="grid grid-cols-2 gap-4 items-start">
-            <div>{renderAssigneeGroup(pendingAssignees, { showReminder: true })}</div>
+            <div>{renderAssigneeGroup(pendingAssignees, { showReminder: canManage })}</div>
             <div>{renderAssigneeGroup(doneAssignees, { done: true })}</div>
           </div>
         </>

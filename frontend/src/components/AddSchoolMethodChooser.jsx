@@ -3,9 +3,10 @@ import { Database, PencilLine, FileSpreadsheet, Download } from "lucide-react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isDirectoryEnabled } from "./meetings/SchoolPickerCell";
 
-// ניהול → בתי ספר → "+ הוסף בית ספר": one window for every way of adding schools (like the task
-// type chooser) — from the directory, by hand (the full add page), or from an Excel file, plus
-// the import template. An org without the directory doesn't see the directory option.
+// "+ הוסף בית ספר" (ניהול → בתי ספר and the home screen): one window for every way of adding schools
+// (like the task type chooser) — from the directory, by hand (the full add page), or from an Excel
+// file, plus the import template. An org without the directory doesn't see the directory option;
+// without `onImport` (no can_import_schools) the Excel card and the template link are not shown.
 export default function AddSchoolMethodChooser({ onClose, onFromDirectory, onManual, onImport, onDownloadTemplate }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [directoryOn, setDirectoryOn] = useState(null);
@@ -16,6 +17,7 @@ export default function AddSchoolMethodChooser({ onClose, onFromDirectory, onMan
     return () => { cancelled = true; };
   }, []);
 
+  const cols = 1 + (directoryOn ? 1 : 0) + (onImport ? 1 : 0);
   const cardCls = "text-right border border-slate-200 rounded-xl p-4 hover:border-blue-400 hover:bg-blue-50/50 transition-colors flex flex-col gap-2";
 
   return (
@@ -28,7 +30,7 @@ export default function AddSchoolMethodChooser({ onClose, onFromDirectory, onMan
           <button type="button" onClick={onClose} aria-label="סגור" className="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>
         </div>
 
-        <div className={`p-6 grid gap-3 grid-cols-1 ${directoryOn ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}>
+        <div className={`p-6 grid gap-3 grid-cols-1 ${cols === 3 ? "sm:grid-cols-3" : cols === 2 ? "sm:grid-cols-2" : ""}`}>
           {directoryOn && (
             <button type="button" onClick={onFromDirectory} className={cardCls}>
               <Database aria-hidden="true" className="text-blue-500" size={28} strokeWidth={1.75} />
@@ -41,20 +43,24 @@ export default function AddSchoolMethodChooser({ onClose, onFromDirectory, onMan
             <div className="font-semibold text-slate-800">הוספה ידנית</div>
             <div className="text-sm text-slate-500">ממלאים בעצמכם את כל פרטי בית הספר בדף ההוספה.</div>
           </button>
-          <button type="button" onClick={onImport} className={cardCls}>
-            <FileSpreadsheet aria-hidden="true" className="text-blue-500" size={28} strokeWidth={1.75} />
-            <div className="font-semibold text-slate-800">ייבוא מאקסל</div>
-            <div className="text-sm text-slate-500">מוסיפים או מעדכנים הרבה בתי ספר בבת אחת מקובץ אקסל.</div>
-          </button>
+          {onImport && (
+            <button type="button" onClick={onImport} className={cardCls}>
+              <FileSpreadsheet aria-hidden="true" className="text-blue-500" size={28} strokeWidth={1.75} />
+              <div className="font-semibold text-slate-800">ייבוא מאקסל</div>
+              <div className="text-sm text-slate-500">מוסיפים או מעדכנים הרבה בתי ספר בבת אחת מקובץ אקסל.</div>
+            </button>
+          )}
         </div>
 
-        <div className="px-6 pb-5 -mt-1">
-          <button type="button" onClick={onDownloadTemplate}
-            className="inline-flex items-center gap-1.5 text-xs text-blue-600 hover:text-blue-800 hover:underline">
-            <Download aria-hidden="true" size={14} />
-            הורדת תבנית לייבוא בתי ספר (קובץ אקסל ריק עם הכותרות של כל השדות)
-          </button>
-        </div>
+        {onDownloadTemplate && (
+          <div className="px-6 pb-5 -mt-1">
+            <button type="button" onClick={onDownloadTemplate}
+              className="inline-flex items-center gap-1.5 text-xs text-blue-600 hover:text-blue-800 hover:underline">
+              <Download aria-hidden="true" size={14} />
+              הורדת תבנית לייבוא בתי ספר (קובץ אקסל ריק עם הכותרות של כל השדות)
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

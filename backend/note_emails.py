@@ -2,9 +2,9 @@
 (routers/note_emails_router.py): recipient validation, the email body, the per-note summary the
 notes window shows, the bounce check run by the 5-minute cron, and the daily draft cleanup.
 
-A meeting-note email is sent ONLY from the author's own mailbox through the org's Microsoft
-connection (graph_client.send_mail_as_advisor) — never through Resend: the school must see it
-coming from the advisor, and it lands in the advisor's Outlook "Sent Items".
+A meeting-note email is sent ONLY from the author's own mailbox through the org's mail
+integration (mail_providers.py — today Microsoft: graph_client.send_mail_as_advisor) — never
+through Resend: the school must see it coming from the advisor, and it lands in their "Sent Items".
 
 Rows live in meeting_note_emails (service_role only, deny-all RLS): one open `draft` per note +
 author (partial unique index), any number of `sent` rows. Attachments are stored in the
@@ -14,15 +14,16 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 
+import mail_providers
+
 logger = logging.getLogger(__name__)
 
 TABLE = "meeting_note_emails"
 BUCKET = "check-files"
-MAX_RECIPIENTS = 30
-# Graph's sendMail takes the whole message (attachments base64-encoded, +33%) in one request of
-# at most 4MB, so the files together may be at most ~2.8MB.
-MAX_ATTACHMENTS_BYTES = 2_800_000
-MAX_ATTACHMENTS = 10
+# The default provider's limits — the org's own come from mail_providers.limits(provider).
+MAX_RECIPIENTS = mail_providers.DEFAULT.max_recipients
+MAX_ATTACHMENTS_BYTES = mail_providers.DEFAULT.max_attachments_bytes
+MAX_ATTACHMENTS = mail_providers.DEFAULT.max_attachments
 ALLOWED_EXTENSIONS = {
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx", ".csv", ".txt", ".rtf",
     ".odt", ".ods", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".zip",
@@ -35,6 +36,36 @@ BOUNCE_BATCH = 30
 NOTIFICATION_TYPE = "note_email_bounced"
 
 _EMAIL_RE = re.compile(r"^[^@\s<>\"',;]+@[^@\s<>\"',;]+\.[A-Za-z]{2,}$")
+
+
+# "נושא המייל" of a meeting-note email: the user's own template (profiles.email_subject_template)
+# or this default. Tags are {key}; the frontend mirror is constants/emailSubject.js — keep in sync.
+DEFAULT_SUBJECT_TEMPLATE = "סיכום פגישת {meeting_type} {meeting_date} - {school_name} {school_symbol}"
+SUBJECT_TAGS = ("meeting_type", "meeting_date", "school_name", "school_symbol", "city", "sender_name")
+SUBJECT_TEMPLATE_MAX = 250
+_SUBJECT_TAG_RE = re.compile(r"\{(" + "|".join(SUBJECT_TAGS) + r")\}")
+_SEP = r"[-–—|,:]"
+
+
+def render_subject(template: str | None, values: dict) -> str:
+    """The template with its tags filled. A tag with no value (a meeting with no type, a
+    district card with no symbol) disappears together with the separator / spaces it leaves
+    behind; an unknown {tag} stays as typed."""
+    out = _SUBJECT_TAG_RE.sub(lambda m: str(values.get(m.group(1)) or "").strip(),
+                              (template or "").strip() or DEFAULT_SUBJECT_TEMPLATE)
+    out = re.sub(r"\s+", " ", out)
+    out = re.sub(rf"(?:\s*{_SEP}\s*){{2,}}", lambda m: " " + m.group(0).strip()[0] + " ", out)
+    out = re.sub(rf"^\s*{_SEP}\s*|\s*{_SEP}\s*$", "", out).strip()
+    return out[:SUBJECT_MAX]
+
+
+def clean_subject_template(value: str | None) -> str | None:
+    v = re.sub(r"\s+", " ", (value or "")).strip()
+    if not v or v == DEFAULT_SUBJECT_TEMPLATE:
+        return None
+    if len(v) > SUBJECT_TEMPLATE_MAX:
+        raise ValueError("נוסח הנושא ארוך מדי")
+    return v
 
 
 def valid_email(value: str | None) -> bool:
@@ -87,29 +118,9 @@ def email_body_html(body_html: str) -> str:
     return _email_shell(out, branded=False)
 
 
-def send_error_message(exc: Exception, mailbox: str | None) -> tuple[str, str]:
-    """(code, Hebrew message) for a failed Graph send — what the advisor should do about it."""
-    text = str(exc)
-    resp = getattr(exc, "response", None)
-    status = getattr(resp, "status_code", None)
-    try:
-        text += " " + (resp.text if resp is not None else "")
-    except Exception:
-        pass
-    low = text.lower()
-    if "no active org-level microsoft" in low:
-        return "no_mailbox", "הארגון אינו מחובר ל-Microsoft, ולכן לא ניתן לשלוח מייל מהמערכת."
-    if "could not resolve mailbox" in low:
-        return "no_mailbox", "לא נמצאה כתובת מייל למשתמש שלך — יש לעדכן אותה בפרופיל."
-    if any(m in low for m in ("5.7.705", "5.7.708", "exceeded threshold", "sending ban", "senddenied")):
-        return "tenant_blocked", "Microsoft חוסמת כרגע שליחת מיילים מחשבון הארגון. המייל נשמר כטיוטה — יש לפנות למנהל המערכת."
-    if any(m in low for m in ("errorinvaliduser", "mailboxnotenabledforrestapi", "resourcenotfound", "mailboxnotfound")) or status == 404:
-        return "mailbox_not_found", f"תיבת הדואר {mailbox or ''} לא נמצאה בחשבון ה-Microsoft של הארגון. המייל נשמר כטיוטה."
-    if any(m in low for m in ("errormessagesizeexceeded", "requestbodytoolarge", "toolarge")) or status == 413:
-        return "too_large", "המייל גדול מדי לשליחה — יש להסיר קבצים מצורפים. המייל נשמר כטיוטה."
-    if any(m in low for m in ("accessdenied", "authorization_requestdenied", "erroraccessdenied")) or status == 403:
-        return "no_permission", "לחיבור ה-Microsoft של הארגון אין הרשאה לשלוח מייל מהתיבה שלך — יש לפנות למנהל הארגון. המייל נשמר כטיוטה."
-    return "send_failed", "שליחת המייל נכשלה. המייל נשמר כטיוטה — נסו שוב בעוד כמה דקות."
+def send_error_message(exc: Exception, mailbox: str | None, provider_key: str | None = None) -> tuple[str, str]:
+    """(code, Hebrew message) for a failed send — worded by the provider that sent it."""
+    return mail_providers.for_key(provider_key).error_message(exc, mailbox)
 
 
 def recipients_label(row: dict) -> str:
@@ -124,10 +135,9 @@ def summary_for_meeting(db, org_id: str, meeting_id: str, school_id: str, user_i
     """What the notes window needs: whether email is available (an org Microsoft connection),
     and per note its sent emails (anyone sees them) and whether the caller has a draft.
     Never raises — a failure only hides the email lines."""
-    from booking_logic import get_org_mailbox_capability
     out = {"available": False, "by_note": {}}
     try:
-        out["available"] = bool(get_org_mailbox_capability(org_id).get("connected"))
+        out["available"] = mail_providers.for_org(org_id) is not None
         rows = (
             db.table(TABLE)
             .select("id, note_id, author_id, status, to_recipients, cc_recipients, subject, attachments, "
@@ -162,16 +172,15 @@ def _parse(ts: str) -> datetime:
 def run_bounce_checks(db, now: datetime | None = None) -> dict:
     """Inside the 5-minute tasks-recompute-progress cron: for each sent email 10–60 minutes old,
     looks in the sender's inbox for an "Undeliverable: <subject>" report
-    (graph_client.find_bounce_for_subject). Found → bounced + a bell notification to the author;
+    (the provider's find_bounce — Microsoft: graph_client.find_bounce_for_subject). Found → bounced + a bell notification to the author;
     none by 60 minutes → ok; the check itself failing until then → unknown (nothing shown).
     Microsoft names the subject, not the address — so when the same mailbox sent another email
     with the same subject within the hour, a bounce can't be told apart: unknown."""
-    import graph_client
     now = now or datetime.now(timezone.utc)
     counts = {"checked": 0, "bounced": 0, "ok": 0, "unknown": 0}
     due = (
         db.table(TABLE)
-        .select("id, org_id, school_id, meeting_id, note_id, author_id, subject, sent_at, sender_email")
+        .select("id, org_id, school_id, meeting_id, note_id, author_id, subject, sent_at, sender_email, provider")
         .eq("status", "sent").eq("bounce_check_status", "pending")
         .lte("sent_at", (now - BOUNCE_CHECK_AFTER).isoformat())
         .order("sent_at").limit(BOUNCE_BATCH).execute().data or []
@@ -193,7 +202,7 @@ def run_bounce_checks(db, now: datetime | None = None) -> dict:
                 _set_bounce(db, row["id"], "unknown", now)
                 counts["unknown"] += 1
                 continue
-            result = graph_client.find_bounce_for_subject(
+            result = mail_providers.for_key(row.get("provider")).find_bounce(
                 db, row["org_id"], row["author_id"], row["subject"] or "", sent_at.isoformat().replace("+00:00", "Z"))
         except Exception as exc:
             logger.warning("note email bounce check %s failed (non-fatal): %s", row["id"], exc)

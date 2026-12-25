@@ -4,6 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 
+import admin_access
 from auth import get_current_user
 from supabase_client import get_admin_client, reset_admin_client
 
@@ -29,7 +30,7 @@ def get_offline_work(
     across ALL schools in the org, within a date range — used by the "ביצועים" admin tab.
     Filtering happens entirely in Postgres via `get_offline_work_for_advisor` (unnests the
     JSONB array server-side) — never fetch every meeting into Python and filter here."""
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_performance")
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -60,7 +61,7 @@ def get_office_work(
     """"עבודה כללית" an advisor reported from אזור אישי → ראשי (`personal_calendar_events`,
     kind office_work) — the "בפועל" column of ביצועים. Scoped by the caller's org, so another
     org's advisor id just returns nothing."""
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_performance")
     for attempt in range(2):
         try:
             db = get_admin_client()

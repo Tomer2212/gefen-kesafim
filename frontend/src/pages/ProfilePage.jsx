@@ -10,6 +10,7 @@ import PersonalCallsTab from "./PersonalCallsTab";
 import PersonalAttendanceTab from "./PersonalAttendanceTab";
 import ConnectionsTab from "./ConnectionsTab";
 import PersonalSecurityTab from "../components/PersonalSecurityTab";
+import { EmailSettingsPanel } from "../components/meetings/EmailSettings";
 import { MultiSelectChips } from "../components/MultiSelectChips";
 import { DOMAIN_OPTIONS } from "../constants/domains";
 import Avatar from "../components/Avatar";
@@ -34,6 +35,7 @@ const BASE_TABS = [
   { id: "calls", label: "שיחות" },
   { id: "attendance", label: "שעון נוכחות" },
   { id: "connections", label: "חיבורים" },
+  { id: "email", label: "מייל" },
   { id: "personal", label: "פרטים אישיים" },
   { id: "security", label: "אבטחה" },
 ];
@@ -445,6 +447,17 @@ export default function ProfilePage() {
               {activeTab === "calls" && callsTabEnabled && <PersonalCallsTab userId={userId} />}
 
               {activeTab === "connections" && <ConnectionsTab />}
+
+              {activeTab === "email" && (
+                <section aria-labelledby="section-email" className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden"
+                  style={{ boxShadow: "0 2px 16px rgba(0,112,243,0.06)" }}>
+                  <div className="px-6 py-4 border-b border-slate-100">
+                    <h2 id="section-email" className="text-base font-semibold text-slate-800">הגדרות מייל</h2>
+                    <p className="text-xs text-slate-500 mt-1">למיילים שנשלחים מהמערכת מתיבת הדואר שלך (מהערת פגישה ומאנשי הקשר בכרטיס).</p>
+                  </div>
+                  <div className="px-6 py-5"><EmailSettingsPanel /></div>
+                </section>
+              )}
 
               {activeTab === "personal" && (
                 <section

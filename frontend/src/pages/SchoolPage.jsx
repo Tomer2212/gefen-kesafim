@@ -71,8 +71,9 @@ import SchoolDirectoryBanner from "../components/SchoolDirectoryBanner";
 import DirectoryOnboardingPanel from "../components/DirectoryOnboardingPanel";
 import { DISTRICT_OPTIONS, isEntityClientType } from "../constants/clientEntities";
 import MeetingPlanModal from "../components/meetingPlan/MeetingPlanModal";
+import { defaultPrimaryContactKey, withCardParticipants } from "../components/meetings/newMeeting";
 import GefenCurrentCoordinatorsPrompt, { shouldAskSeparateMeetings } from "../components/meetingPlan/GefenCurrentCoordinatorsPrompt";
-import { PLAN_TYPES, SEPARATE_KEY, planTypeSummary, planTypesForCard, allocationGap } from "../constants/meetingPlan";
+import { PLAN_TYPES, SEPARATE_KEY, planTypeSummary, planTypesForCard, allocationGap, withEffectiveParticipants } from "../constants/meetingPlan";
 import SchoolRemovedModal from "../components/SchoolRemovedModal";
 import CheckFileRequestModal from "../components/checkFileRequests/CheckFileRequestModal";
 import { UnknownReportCodeModal, unknownCodesOf, unknownCodesContactPrefill } from "../components/UnknownReportCodes";
@@ -3744,13 +3745,15 @@ export default function SchoolPage() {
       const c = contacts.find(x => x.key === "principal_chativa") || contacts.find(x => x.key === "principal");
       if (c) participants = [c];
     }
+    // The card's "משתתפים קבועים" of this type, when set, instead of the principal default.
+    ({ participants } = withCardParticipants(school, yearAdminData, meetingServiceType, stageScope, participants));
     const payload = {
       status: "scheduled",
       meeting_type: "remote",
       meeting_service_type: meetingServiceType,
       advisor_ids: defaultAdvisorIds,
       participants,
-      primary_contact_key: participants.length === 1 ? participants[0].key : null,
+      primary_contact_key: defaultPrimaryContactKey(participants),
       academic_year: academicYear,
       ...(stageScope === "tichon" || stageScope === "chativa" || stageScope === "both" ? { stage_scope: stageScope } : {}),
     };
@@ -4250,8 +4253,15 @@ export default function SchoolPage() {
             action: "add",
             client_status: onboarding.client_status,
             service_type: editServiceType || null,
-            // A manager's advisors were just saved by the typed calls above; an advisor's go here.
-            ...(managingAdvisors ? {} : { typed_advisors: draftTypedAdvisorIds }),
+            // A manager's advisors / allocation / meeting length were just saved by the calls above;
+            // an advisor's go here (set while adding only).
+            ...(managingAdvisors ? {} : {
+              typed_advisors: draftTypedAdvisorIds,
+              ...Object.fromEntries(["gefen", "current", "district"].flatMap(t => [
+                [`meeting_allocation_${t}`, onboarding[`meeting_allocation_${t}`] ?? null],
+                [`meeting_duration_${t}`, onboarding[`meeting_duration_${t}`] ?? null],
+              ])),
+            }),
             academic_year: academicYear,
           });
         } catch (err) {
@@ -5547,8 +5557,8 @@ export default function SchoolPage() {
                                 <div className="min-w-0">
                                   <span className={stackedLabelCls}>תוכנית עבודה:</span>
                                   <div className="flex items-center gap-2 min-w-0">
-                                    <span className="text-sm text-slate-700 truncate" title={planTypeSummary(meetingField("meeting_plan"), key) || undefined}>
-                                      {planTypeSummary(meetingField("meeting_plan"), key) || "—"}
+                                    <span className="text-sm text-slate-700 truncate" title={planTypeSummary(withEffectiveParticipants(meetingField("meeting_plan"), yearAdminData.meeting_participants_effective), key) || undefined}>
+                                      {planTypeSummary(withEffectiveParticipants(meetingField("meeting_plan"), yearAdminData.meeting_participants_effective), key) || "—"}
                                     </span>
                                     <button type="button" onClick={() => setPlanModalType(key)}
                                       className="shrink-0 text-xs px-2.5 py-1 rounded-lg border border-slate-300 hover:bg-slate-50"
@@ -5579,6 +5589,9 @@ export default function SchoolPage() {
                         PLAN_TYPES.filter(t => draftTypedAdvisorIds[t]?.length), planModalType)}
                       plan={meetingField("meeting_plan")}
                       allocations={Object.fromEntries(PLAN_TYPES.map(t => [t, meetingField(`meeting_allocation_${t}`)]))}
+                      school={editForm}
+                      inheritedParticipants={yearAdminData.meeting_participants_effective}
+                      inheritedFromYear={yearAdminData.meeting_participants_from_year}
                       saveLabel="אישור"
                       academicYear={academicYear}
                       onSave={plan => { setMeetingField("meeting_plan", plan); setPlanModalType(null); }}
@@ -5978,8 +5991,8 @@ export default function SchoolPage() {
                             </span>
 
                             <span className={labelCls}>תוכנית עבודה:</span>
-                            <span className={valCls(planTypeSummary(yearAdminData.meeting_plan, key))} style={valStyle(planTypeSummary(yearAdminData.meeting_plan, key))}>
-                              {planTypeSummary(yearAdminData.meeting_plan, key) || "—"}
+                            <span className={valCls(planTypeSummary(withEffectiveParticipants(yearAdminData.meeting_plan, yearAdminData.meeting_participants_effective), key))} style={valStyle(planTypeSummary(withEffectiveParticipants(yearAdminData.meeting_plan, yearAdminData.meeting_participants_effective), key))}>
+                              {planTypeSummary(withEffectiveParticipants(yearAdminData.meeting_plan, yearAdminData.meeting_participants_effective), key) || "—"}
                               {(allocationGap(yearAdminData.meeting_plan, key, yearAdminData[`meeting_allocation_${key}`]) || 0) !== 0 && (
                                 <span className="block text-xs text-amber-700">⚠ לא תואם להקצאה</span>
                               )}

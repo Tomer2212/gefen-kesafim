@@ -26,7 +26,7 @@ function DeleteDraftDialog({ draft, onDelete, onClose }) {
 // "סבבי פגישות" view of the school-tasks tab: one card per round (numbers from the round's
 // cached columns, refreshed every 5 minutes by the tasks-recompute-progress cron), opening into
 // its dashboard. Owners/managers only, like the rest of the tasks area.
-export default function RoundsView({ academicYear, openRoundId, setOpenRoundId, onRoundsChanged, guardRef = null }) {
+export default function RoundsView({ academicYear, openRoundId, setOpenRoundId, onRoundsChanged, guardRef = null, canManage = true }) {
   const [rounds, setRounds] = useState([]);
   const [loading, setLoading] = useState(true);
   const [setup, setSetup] = useState(null); // {draft} — the screen is open (draft = null for a new round)
@@ -81,7 +81,7 @@ export default function RoundsView({ academicYear, openRoundId, setOpenRoundId, 
         <p className="text-sm text-slate-500 max-w-2xl">
           סבב הוא מטרה לתקופה — למשל "פגישות דצמבר לכל בתי הספר הפעילים". הוא מראה מי כבר קבע, מי קיבל בקשה ומי עוד לא טופל, ומונע בקשות כפולות בין המשימות שבתוכו.
         </p>
-        <button type="button" onClick={() => setSetup({ draft: null })} className="btn-blue text-sm px-4 py-2">+ סבב פגישות חדש</button>
+        {canManage && <button type="button" onClick={() => setSetup({ draft: null })} className="btn-blue text-sm px-4 py-2">+ סבב פגישות חדש</button>}
       </div>
       {draftError && <p role="alert" className="text-sm text-red-700 bg-red-50 rounded-lg px-3 py-2">{draftError}</p>}
       {draftsFailed && <p role="alert" className="text-sm text-red-700 bg-red-50 rounded-lg px-3 py-2">טעינת הטיוטות נכשלה. הן לא נמחקו. <button type="button" onClick={load} className="underline font-medium">לנסות שוב</button></p>}
@@ -95,10 +95,10 @@ export default function RoundsView({ academicYear, openRoundId, setOpenRoundId, 
                   עוד לא נוצר סבב, ושום דבר לא נשלח. נשמרה ב־<bdi>{new Date(d.updated_at).toLocaleString("he-IL", { dateStyle: "short", timeStyle: "short" })}</bdi>{d.updated_by_name && ` על ידי ${d.updated_by_name}`}.
                 </span>
               </span>
-              <span className="flex gap-2">
+              {canManage && <span className="flex gap-2">
                 <button type="button" onClick={() => openDraft(d.id)} className="btn-blue text-sm px-4 py-2">להמשיך</button>
                 <button type="button" onClick={() => setDeleting(d)} aria-label={`מחיקת הטיוטה ${d.name || "סבב בלי שם"}`} className="text-sm px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50">למחוק</button>
-              </span>
+              </span>}
             </li>
           ))}
         </ul>

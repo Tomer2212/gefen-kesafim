@@ -1,4 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { defaultPrimaryContactKey, withCardParticipants } from "../components/meetings/newMeeting";
 import axios from "axios";
 import { DeleteMeetingModal } from "../components/meetings/DeleteMeetingModal";
 import { MeetingsTable } from "../components/meetings/MeetingsTable";
@@ -63,7 +64,7 @@ function saveState(state) {
   try { sessionStorage.setItem(SS_KEY, JSON.stringify(state)); } catch { /* ignore */ }
 }
 
-const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUsers, loadUsers, canDeleteMeetings, onIncompleteChange, myRole, myUserId, canEditAutomations }, ref) {
+const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUsers, loadUsers, canDeleteMeetings, onIncompleteChange, myRole, myUserId, canEditAutomations, manageOthers = true }, ref) {
   const saved = readSavedState();
 
   const [meetings, setMeetings] = useState([]);
@@ -258,7 +259,8 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
   async function loadOrgSchools() {
     setLoadingSchools(true);
     try {
-      const res = await axios.get("/schools/");
+      // An advisor granted this tab ("הרשאות ניהול") sees every school of the org here.
+      const res = await axios.get("/schools/", myRole === "advisor" ? { params: { scope: "admin" } } : undefined);
       setSchools(res.data || []);
     } catch {
       setSchools([]);
@@ -448,8 +450,10 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
     // (same convenience already used on the school card, SchoolPage.jsx) — resolved via the
     // meeting's default service type, which may pull in more than one advisor (gefen_current).
     let schoolServiceType = null;
+    let yearData = null;
     try {
       const yad = await axios.get(`/schools/${school.id}/year-admin-data`, { params: { academic_year: academicYear } });
+      yearData = yad.data || null;
       schoolServiceType = yad.data?.service_type || null;
     } catch {
       // non-fatal — meeting creation proceeds without a pre-filled service type
@@ -473,12 +477,14 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
       const c = contacts.find(x => x.key === "principal_chativa") || contacts.find(x => x.key === "principal");
       if (c) participants = [c];
     }
+    // The card's "משתתפים קבועים" of this type, when set, instead of the principal default.
+    ({ participants } = withCardParticipants(school, yearData, meetingServiceType, stageScope, participants));
     const payload = {
       status: "scheduled", meeting_type: "remote",
       meeting_service_type: meetingServiceType,
       advisor_ids: defaultAdvisorIds,
       participants,
-      primary_contact_key: participants.length === 1 ? participants[0].key : null,
+      primary_contact_key: defaultPrimaryContactKey(participants),
       academic_year: academicYear,
       ...(stageScope === "tichon" || stageScope === "chativa" || stageScope === "both" ? { stage_scope: stageScope } : {}),
     };
@@ -523,8 +529,10 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
 
   async function doCreateMeetingFromAdvisorFinder({ advisorId, meetingDate, startTime, endTime, school, advisorFullName }) {
     let schoolServiceType = null;
+    let yearData = null;
     try {
       const yad = await axios.get(`/schools/${school.id}/year-admin-data`, { params: { academic_year: academicYear } });
+      yearData = yad.data || null;
       schoolServiceType = yad.data?.service_type || null;
     } catch {
       // non-fatal — meeting creation proceeds without a pre-filled service type
@@ -532,14 +540,14 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
     const meetingServiceType = defaultMeetingServiceType(schoolServiceType);
     const contacts = buildSchoolContacts(school);
     const principal = contacts.find(c => c.key === "principal");
-    const participants = principal ? [principal] : [];
+    const { participants } = withCardParticipants(school, yearData, meetingServiceType, null, principal ? [principal] : []);
     const payload = {
       status: "scheduled", meeting_type: "remote",
       meeting_service_type: meetingServiceType,
       meeting_date: meetingDate, start_time: startTime, end_time: endTime,
       advisor_ids: [advisorId],
       participants,
-      primary_contact_key: participants.length === 1 ? participants[0].key : null,
+      primary_contact_key: defaultPrimaryContactKey(participants),
       academic_year: academicYear,
     };
     try {
@@ -801,7 +809,7 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
       )}
 
       {directCoordSchool && (
-        <DirectCoordinationModal school={directCoordSchool} advisors={advisors}
+        <DirectCoordinationModal school={directCoordSchool} advisors={advisors} allowPermanentAccess={myRole !== "advisor"}
           onClose={() => setDirectCoordSchool(null)}
           onSent={() => {}} />
       )}
@@ -811,6 +819,7 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
           schoolId={advisorAccessModal.schoolId}
           advisorId={advisorAccessModal.advisorId}
           advisorName={advisorAccessModal.advisorName}
+          allowPermanent={myRole !== "advisor"}
           mode={{ type: "single_date", meetingDate: advisorAccessModal.meetingDate || new Date().toISOString().slice(0, 10) }}
           onGranted={() => {
             const { schoolId: sid, resumeMeeting } = advisorAccessModal;
@@ -875,12 +884,14 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
               <span aria-hidden="true">+</span> הוסף פגישה
             </button>
           </div>
+          {manageOthers && (
           <div className="relative">
             <button type="button" onClick={() => setSchoolPickerFor("direct")}
               className="btn-ghost flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-xl font-medium">
               <span aria-hidden="true">🔗</span> תיאום עצמי
             </button>
           </div>
+          )}
           {showAutomationsButton && (
             <div className="relative">
               <button type="button" onClick={() => setAdvisorFinderOpen(true)}
@@ -1007,14 +1018,14 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
               onStart: () => { setSelectable(true); setSelectedIds({}); },
               onStop: () => { setSelectedIds({}); setSelectable(false); },
             }}
-            leadingActions={
+            leadingActions={manageOthers &&
               <button type="button" onClick={sendBulkStatusReminders}
                 className="text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors"
                 style={{ background: "#0284c7" }}>
                 שלח תזכורת לעדכון סטטוס
               </button>
             }
-            trailingActions={canDeleteMeetings && (
+            trailingActions={canDeleteMeetings && manageOthers && (
               <button type="button" onClick={() => setBulkDeleteConfirm(true)}
                 className="text-xs px-3 py-1.5 rounded-xl font-semibold text-white transition-colors"
                 style={{ background: "#dc2626" }}>
@@ -1079,7 +1090,10 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
             onSave={updateMeeting}
             onMeetingPatched={(id, patch) => setMeetings(prev => prev.map(m => m.id === id ? { ...m, ...patch } : m))}
             onDelete={deleteMeeting}
-            currentUserRole={myRole}
+            // The table acts as a manager's for an advisor allowed to manage other advisors'
+            // meetings, and as an advisor's (other advisors' rows read-only) otherwise. The
+            // server enforces the same rule (schools_router._manages_others_meetings).
+            currentUserRole={myRole === "advisor" && manageOthers ? "manager" : myRole}
             currentUserId={myUserId}
             onMeetingMovedYear={meetingId => {
               setMeetings(prev => prev.filter(x => x.id !== meetingId));
@@ -1095,7 +1109,7 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
             selectedIds={selectedIds}
             onToggleSelect={toggleSelect}
             onToggleSelectAll={toggleSelectAll}
-            onSendStatusReminder={sendStatusReminder}
+            onSendStatusReminder={manageOthers ? sendStatusReminder : undefined}
             showCalendarColumn={showCalendarColumn}
             onOpenSummary={setSummaryModalFor}
             aiSummaryEnabled={aiSummaryEnabled}

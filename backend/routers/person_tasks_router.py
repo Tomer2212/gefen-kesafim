@@ -32,6 +32,7 @@ import task_logic
 from academic_years import DEFAULT_ACADEMIC_YEAR, resolve_inherited_year_admin
 from auth import get_current_user
 from routers import schools_router as _schools_router
+import admin_access
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
@@ -40,9 +41,15 @@ router = APIRouter()
 CRON_SECRET = _schools_router.CRON_SECRET
 
 
-def _require_manager(user: dict):
-    if user["role"] not in ("owner", "manager"):
-        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+def _require_tasks_view(user: dict) -> None:
+    """ניהול → משימות (school tasks, rounds, advisors' tasks): owner/manager, or an advisor granted
+    the tab in "הרשאות ניהול" (admin_access)."""
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_tasks")
+
+
+def _require_tasks_manage(user: dict) -> None:
+    """Creating / sending / editing / deleting there: also "יצירה ושליחה של משימות וסבבים"."""
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tasks_manage")
 
 
 def _can_assign_task_to(assigner_role: str, target_role: str) -> bool:
@@ -212,7 +219,7 @@ def check_person_task_schools(body: SchoolsCheckIn, user: Annotated[dict, Depend
     advisor for display; 'missing' (no advisor assigned at all — fix on the school card),
     'multiple' (2+ advisors — the creator must pick one or both), or 'no_service_type' (matched
     school with no service_type set at all — can't be routed anywhere) describe what's blocking."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     academic_year = body.academic_year or DEFAULT_ACADEMIC_YEAR
     rows, matched_school_ids, _schools_map, _divisions_by_school, _candidates_by_school = (
@@ -330,7 +337,7 @@ class PersonTaskCreateIn(BaseModel):
 
 @router.post("/")
 def create_person_task(body: PersonTaskCreateIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
 
     if body.assignment_mode not in ("users", "schools"):
@@ -358,7 +365,9 @@ def create_person_task(body: PersonTaskCreateIn, user: Annotated[dict, Depends(g
         if len(target_profiles) != len(set(body.target_user_ids)):
             raise HTTPException(status_code=400, detail="אחד או יותר מהמשתמשים שנבחרו אינם תקינים")
         for p in target_profiles:
-            if not _can_assign_task_to(user["role"], p["role"]):
+            # An advisor reaches here only with "הרשאות ניהול" → משימות → יצירה ושליחה, and then
+            # assigns like a manager (managers/advisors, never the owner).
+            if not _can_assign_task_to("manager" if user["role"] == "advisor" else user["role"], p["role"]):
                 raise HTTPException(status_code=403, detail="אין הרשאה להטיל משימה על אחד מהמשתמשים שנבחרו")
     else:
         if not body.target_criteria:
@@ -512,7 +521,7 @@ def list_person_tasks(
     "send" action to piggyback a trigger on, so without this every load would show whatever the
     30-minute cron last computed (up to 30 minutes stale, or never in local dev where the cron
     doesn't run). Non-fatal: a failure here must never block the table from loading."""
-    _require_manager(user)
+    _require_tasks_view(user)
     try:
         _recompute_field_person_tasks(get_admin_client(), user["org_id"])
     except Exception as exc:
@@ -953,7 +962,7 @@ def delete_person_task(task_id: str, user: Annotated[dict, Depends(get_current_u
 
 @router.post("/{task_id}/pin")
 def pin_person_task(task_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_view(user)
     db = get_admin_client()
     _get_person_task_or_404(db, task_id, user["org_id"])
     db.table("person_task_pins").upsert({"task_id": task_id, "user_id": user["id"]}, on_conflict="task_id,user_id").execute()
@@ -962,7 +971,7 @@ def pin_person_task(task_id: str, user: Annotated[dict, Depends(get_current_user
 
 @router.delete("/{task_id}/pin")
 def unpin_person_task(task_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_view(user)
     db = get_admin_client()
     db.table("person_task_pins").delete().eq("task_id", task_id).eq("user_id", user["id"]).execute()
     return {"ok": True}
@@ -974,7 +983,7 @@ def send_person_task_reminder(task_id: str, assignee_id: str, user: Annotated[di
     by the 'שלח תזכורת' button in the admin 'אנשי הארגון' detail view. Re-fetches the assignee's
     current completed/total from the DB (not trusting whatever the client had cached) so the
     notification text is accurate even if it lags a recent completion."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     task = _get_person_task_or_404(db, task_id, user["org_id"])
     targets = (
@@ -1177,7 +1186,7 @@ def download_person_task_target_file(task_id: str, target_id: str, user: Annotat
     if not rows:
         raise HTTPException(status_code=404, detail="יעד לא נמצא")
     target = rows[0]
-    if user["id"] not in (target.get("assignee_ids") or []) and user["role"] not in ("owner", "manager"):
+    if user["id"] not in (target.get("assignee_ids") or []) and not admin_access.has_admin_access(db, user, "admin_tab_tasks"):
         raise HTTPException(status_code=403, detail="אין לך הרשאה לצפות בקובץ זה")
 
     metric_value = target.get("metric_value") or {}
@@ -1238,7 +1247,7 @@ def put_person_task_target_note(task_id: str, target_id: str, body: TargetNoteIn
     rows = db.table("org_person_task_targets").select("assignee_ids").eq("id", target_id).eq("task_id", task_id).execute().data or []
     if not rows:
         raise HTTPException(status_code=404, detail="יעד לא נמצא")
-    if user["id"] not in (rows[0].get("assignee_ids") or []) and user["role"] not in ("owner", "manager"):
+    if user["id"] not in (rows[0].get("assignee_ids") or []) and not admin_access.has_admin_access(db, user, "admin_tasks_manage"):
         raise HTTPException(status_code=403, detail="אין לך הרשאה להוסיף הערה ליעד זה")
     db.table("org_person_task_targets").update({"notes": body.note}).eq("id", target_id).execute()
     return {"ok": True}

@@ -3,6 +3,7 @@ import axios from "axios";
 import * as XLSX from "xlsx";
 import { usePolling } from "../../hooks/usePolling";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
+import { useCanManageTasks } from "../../hooks/useCanManageTasks";
 import { useTasks } from "../../context/TasksContext";
 import TaskCreateWizard from "../tasks/TaskCreateWizard";
 import RoundFieldDays from "./RoundFieldDays";
@@ -82,6 +83,10 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
   const [editing, setEditing] = useState(false);
   const [capacityShort, setCapacityShort] = useState(false); // "שעות ליועצים": some advisor short of time
   const [busy, setBusy] = useState(false);
+  // View-only ("הרשאות ניהול" → משימות without "יצירה, שליחה ועריכה"): every action is locked,
+  // the same way as while one is running; the server refuses them anyway.
+  const canManage = useCanManageTasks();
+  const locked = busy || !canManage;
   const [notice, setNotice] = useState("");
   // Schools whose reminder was held because their advisor is short of time that month
   // ("שעות ליועצים"): [{taskId, school_id, school_name, advisors, months, partial}].
@@ -557,18 +562,25 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button type="button" disabled={busy} onClick={() => startTask([])} className="btn-blue text-sm px-4 py-2 disabled:opacity-50 disabled:cursor-not-allowed">+ משימה חדשה בסבב</button>
-          {rnd.criteria && <button type="button" disabled={busy} onClick={previewAudience} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">עדכון רשימת בתי הספר</button>}
+          {!canManage && (
+            <span className="text-xs px-3 py-2 rounded-xl bg-slate-100 text-slate-600" role="note">צפייה בלבד — אין לך הרשאה ליצור, לשלוח או לערוך בסבב</span>
+          )}
+          {canManage && <>
+          <button type="button" disabled={locked} onClick={() => startTask([])} className="btn-blue text-sm px-4 py-2 disabled:opacity-50 disabled:cursor-not-allowed">+ משימה חדשה בסבב</button>
+          {rnd.criteria && <button type="button" disabled={locked} onClick={previewAudience} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">עדכון רשימת בתי הספר</button>}
           <button type="button" onClick={() => setEditing(true)} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">עריכת הסבב</button>
           {rnd.plan_mode === "plan" && (
             // Straight to the "ימי שטח" board; saving goes through the round's approval window as usual.
             <button type="button" onClick={() => setEditing("fielddays")} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">עריכת ימי השטח</button>
           )}
+          </>}
           <button type="button" onClick={exportExcel} className="text-sm px-3 py-2 rounded-xl bg-green-50 text-green-700 border border-green-200 hover:bg-green-100">ייצוא לאקסל</button>
-          <button type="button" disabled={busy} onClick={() => patchRound({ status: rnd.status === "closed" ? "active" : "closed" })} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">
+          {canManage && <>
+          <button type="button" disabled={locked} onClick={() => patchRound({ status: rnd.status === "closed" ? "active" : "closed" })} className="text-sm px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200">
             {rnd.status === "closed" ? "פתיחה מחדש" : "סגירת הסבב"}
           </button>
           <button type="button" onClick={() => setConfirmDelete(true)} className="text-sm px-3 py-2 rounded-xl text-red-600 hover:bg-red-50">מחיקה</button>
+          </>}
         </div>
       </div>
 
@@ -593,7 +605,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
               לאפשר בכל זאת
             </button>
             {capacityHeld.some(h => h.partial) && (
-              <button type="button" disabled={busy} className={ACTION_BTN} onClick={sendRestNow}>
+              <button type="button" disabled={locked} className={ACTION_BTN} onClick={sendRestNow}>
                 לשלוח עכשיו רק את שאר הפגישות ({capacityHeld.filter(h => h.partial).length} בתי ספר)
               </button>
             )}
@@ -614,7 +626,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
             {autoConfirmed.map(s => (
               <li key={s.school_id} className="flex flex-wrap items-center gap-2">
                 <span>{s.name} — הוצא ({membershipReasons(s.reasons)})</span>
-                <button type="button" disabled={busy} onClick={() => returnToRound(s.school_id)} className="text-blue-700 underline disabled:opacity-50">החזר לסבב כפי שהיה</button>
+                <button type="button" disabled={locked} onClick={() => returnToRound(s.school_id)} className="text-blue-700 underline disabled:opacity-50">החזר לסבב כפי שהיה</button>
               </li>
             ))}
             {autoKept.map(s => <li key={s.school_id}>{s.name} — נשאר בסבב לפי החלטה ({membershipReasons(s.reasons)})</li>)}
@@ -644,7 +656,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
               {taskConflicts.exceptions.map(e => (
                 <li key={`${e.task_id}-${e.school_id || "*"}`} className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span>{e.school_name ? `${e.school_name}${e.symbol ? ` (${e.symbol})` : ""} · ` : ""}{e.task_name} · {e.kinds.map(k => EXCEPTION_KIND_LABELS[k]).join(", ")}</span>
-                  <button type="button" disabled={busy} onClick={() => removeException(e)} className="text-violet-800 underline disabled:opacity-50">בטל חריג (התאם לסבב)</button>
+                  <button type="button" disabled={locked} onClick={() => removeException(e)} className="text-violet-800 underline disabled:opacity-50">בטל חריג (התאם לסבב)</button>
                 </li>
               ))}
             </ul>
@@ -655,7 +667,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
       {planChanged.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
           <span>תוכנית העבודה בכרטיס השתנתה אחרי יצירת הסבב ב-{planChanged.length} בתי ספר ({planChanged.slice(0, 5).map(s => s.school_name).join(", ")}{planChanged.length > 5 ? "…" : ""}). הסבב עדיין סופר לפי המספרים הקודמים.</span>
-          <button type="button" disabled={busy} onClick={() => refreshPlan(planChanged.map(s => s.school_id))}
+          <button type="button" disabled={locked} onClick={() => refreshPlan(planChanged.map(s => s.school_id))}
             className="text-xs px-2.5 py-1 rounded-md border border-amber-400 bg-white hover:bg-amber-100 disabled:opacity-50">עדכן את כולם מהכרטיס</button>
         </div>
       )}
@@ -730,12 +742,12 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                   <div className="flex flex-col gap-1 bg-blue-50 rounded-lg px-3 py-2 text-sm">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span>{selected.size} נבחרו</span>
-                      <button type="button" disabled={busy || selectedReady.loading || !!selectedReady.missing}
+                      <button type="button" disabled={locked || selectedReady.loading || !!selectedReady.missing}
                         aria-describedby={selectedReady.missing ? "round-selected-missing" : selectedMixed ? "round-selected-mixed" : undefined}
                         onClick={() => startTask(selectedRows, { physical: selectedAllPhysical })} className={ACTION_BTN}>
                         {selectedReady.loading ? "בודק ימי שטח…" : "צור משימה לנבחרים"}
                       </button>
-                      <button type="button" disabled={busy} onClick={excludeSelected} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300 disabled:opacity-50 disabled:cursor-not-allowed">החרג מהסבב</button>
+                      <button type="button" disabled={locked} onClick={excludeSelected} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300 disabled:opacity-50 disabled:cursor-not-allowed">החרג מהסבב</button>
                       <button type="button" onClick={() => setSelected(new Set())} className="text-xs text-slate-500 hover:underline">ניקוי בחירה</button>
                     </div>
                     {selectedReady.missing && (
@@ -791,7 +803,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                                 {e.advisor_swap && ` יועץ לסבב — ${Object.values(e.advisor_swap).map(id => names[id] || "יועץ אחר").join(", ")}`}
                                 {e.lengths && ` · אורך לסבב — ${Object.entries(e.lengths).map(([m, n]) => `${MONTH_NAMES[m] || m} ${n} דק'`).join(", ")}`}
                                 {" "}
-                                <button type="button" disabled={busy} onClick={() => resetRoundPart(s, part, e)} className="underline text-blue-700 disabled:opacity-50">לחזור לכרטיס</button>
+                                <button type="button" disabled={locked} onClick={() => resetRoundPart(s, part, e)} className="underline text-blue-700 disabled:opacity-50">לחזור לכרטיס</button>
                               </span>
                             ))}
                           </td>
@@ -807,7 +819,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                                 לא נדרשת: {s.excluded_parts.map(p => PLAN_PART_LABELS[p] || p).join(", ")}
                               </span>
                             )}
-                            {s.part_options?.length > 0 && (
+                            {canManage && s.part_options?.length > 0 && (
                               <button type="button" onClick={() => setPartsSchool(s)} className="block text-[11px] text-blue-700 hover:underline mt-0.5">
                                 התאמת פגישות
                               </button>
@@ -822,7 +834,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                                     : <span className="text-slate-500"> · {p.carried} חסרות מלפני הסבב, לא נכללו</span>)}
                                 </>}
                                 {p.changed && (
-                                  <button type="button" disabled={busy} onClick={() => refreshPlan([s.school_id])}
+                                  <button type="button" disabled={locked} onClick={() => refreshPlan([s.school_id])}
                                     className="mr-1 text-blue-700 hover:underline disabled:opacity-50">הכרטיס השתנה — עדכן</button>
                                 )}
                               </span>
@@ -838,7 +850,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                             {(s.uncounted_meetings || []).map(m => (
                               <span key={m.id} className="block text-slate-500">
                                 <bdi>{formatDateDMY(m.date)}</bdi>: {m.decided ? "החלטתם לא לספור" : "פגישה קצרה, לא נספרה"}{m.actual > 0 ? ` (${m.actual} דק׳)` : m.planned ? ` (${m.planned} דק׳)` : ""}{" "}
-                                <button type="button" disabled={busy} onClick={() => decideMeeting(m.id, true)} className="text-blue-700 hover:underline disabled:opacity-50">לספור בכל זאת</button>
+                                <button type="button" disabled={locked} onClick={() => decideMeeting(m.id, true)} className="text-blue-700 hover:underline disabled:opacity-50">לספור בכל זאת</button>
                               </span>
                             ))}
                           </td>
@@ -862,7 +874,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                 {excludedNames > 0 && (
                   <p className="text-xs text-slate-500">
                     {excludedNames} בתי ספר הוחרגו מהסבב.{" "}
-                    <button type="button" className="text-blue-600 hover:underline" disabled={busy} onClick={() => patchRound({ excluded_school_ids: [] })}>החזר את כולם לסבב</button>
+                    <button type="button" className="text-blue-600 hover:underline" disabled={locked} onClick={() => patchRound({ excluded_school_ids: [] })}>החזר את כולם לסבב</button>
                   </p>
                 )}
               </section>
@@ -998,12 +1010,12 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                 </div>
               </section>
               {(rnd.physical_school_ids || []).length > 0 && (
-                <RoundFieldDays roundId={roundId} exemptIds={rnd.field_exempt_advisor_ids || []} onExemptChange={load} refreshKey={rnd.updated_at}
+                <RoundFieldDays readOnly={!canManage} roundId={roundId} exemptIds={rnd.field_exempt_advisor_ids || []} onExemptChange={load} refreshKey={rnd.updated_at}
                   onData={setFieldDays} onError={() => setFieldDays(prev => prev || { failed: true })} />
               )}
 
               {rnd.plan_mode === "plan" && (
-                <RoundCapacitySection roundId={roundId} onShort={setCapacityShort}
+                <RoundCapacitySection readOnly={!canManage} roundId={roundId} onShort={setCapacityShort}
                   onChanged={r => { setNotice(`השינויים בוצעו בסבב.${r.links_updated ? ` ${r.links_updated} בקשות שכבר נשלחו עודכנו.` : ""}${r.dropped ? ` מ־${r.dropped} בתי ספר הוסר הקישור — שלחו להם תזכורת.` : ""}`); load(); onChanged?.(); }} />
               )}
             </div>
@@ -1036,12 +1048,12 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                     </div>
                     <span className="flex gap-2 flex-wrap">
                       {remoteNoRequest.length > 0 && (
-                        <button type="button" disabled={busy} onClick={() => startTask(remoteNoRequest, { requireAdditional: askAdditional, wholeRound: true })} className={ACTION_BTN}>
+                        <button type="button" disabled={locked} onClick={() => startTask(remoteNoRequest, { requireAdditional: askAdditional, wholeRound: true })} className={ACTION_BTN}>
                           {physicalNoRequest.length > 0 ? `צור משימה לסבב — מרחוק (${remoteNoRequest.length})` : `צור משימה לסבב (${remoteNoRequest.length})`}
                         </button>
                       )}
                       {physicalNoRequest.length > 0 && (
-                        <button type="button" disabled={busy || physicalNoRequestReady.loading || !!physicalNoRequestReady.missing}
+                        <button type="button" disabled={locked || physicalNoRequestReady.loading || !!physicalNoRequestReady.missing}
                           aria-describedby={physicalNoRequestReady.missing ? "round-norequest-physical-missing" : undefined}
                           onClick={() => startTask(physicalNoRequest, { physical: true, requireAdditional: askAdditional, wholeRound: true })} className={ACTION_BTN}>
                           {physicalNoRequestReady.loading ? "בודק ימי שטח…" : `צור משימה לסבב — פיזית (${physicalNoRequest.length})`}
@@ -1067,7 +1079,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                       <span><b>{stale.length}</b> בתי ספר קיבלו בקשה לפני {STALE_REQUEST_DAYS} ימים ויותר ועדיין לא קבעו.</span>
                       <span className="flex gap-2">
                         <button type="button" onClick={() => showInTable("stale")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
-                        <button type="button" disabled={busy} onClick={() => sendReminders(stale)} className={ACTION_BTN}>שלח להם תזכורת</button>
+                        <button type="button" disabled={locked} onClick={() => sendReminders(stale)} className={ACTION_BTN}>שלח להם תזכורת</button>
                       </span>
                     </div>
                   )}
@@ -1078,7 +1090,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                       </span>
                       <span className="flex gap-2">
                         <button type="button" onClick={() => showInTable("problem")} className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-300">הצג</button>
-                        <button type="button" disabled={busy} onClick={() => sendReminders(capacityWaiting)} className={ACTION_BTN}>שלח להם עכשיו</button>
+                        <button type="button" disabled={locked} onClick={() => sendReminders(capacityWaiting)} className={ACTION_BTN}>שלח להם עכשיו</button>
                       </span>
                     </div>
                   )}
@@ -1098,7 +1110,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
                       {tasksWithOtherExclusions.length === 1 ? "משימה אחת בסבב לא יודעת" : `${tasksWithOtherExclusions.length} משימות בסבב לא יודעות`} על חלק מהיועצים שהסבב מגדיר כ"קובעים לעצמם",
                       ולכן עלולות לבקש מבתי ספר פגישות שהיועץ אמור לקבוע בעצמו.
                     </span>
-                    <button type="button" disabled={busy} onClick={() => setSyncExclusionsOpen(true)} className="text-sm px-3 py-1.5 rounded-lg bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-50">עדכן לפי הסבב</button>
+                    <button type="button" disabled={locked} onClick={() => setSyncExclusionsOpen(true)} className="text-sm px-3 py-1.5 rounded-lg bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-50">עדכן לפי הסבב</button>
                   </div>
                 )}
                 {data.tasks.length === 0 ? (
@@ -1129,7 +1141,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
 
       {audienceDiff && (
         <ConfirmDialog title="עדכון רשימת בתי הספר" onClose={() => setAudienceDiff(null)} actions={
-          <button type="button" disabled={busy || (!audienceDiff.added.length && !audienceDiff.removed.length)} onClick={applyAudience} className="px-4 py-2 rounded-xl bg-blue-600 text-white disabled:opacity-40">עדכן</button>
+          <button type="button" disabled={locked || (!audienceDiff.added.length && !audienceDiff.removed.length)} onClick={applyAudience} className="px-4 py-2 rounded-xl bg-blue-600 text-white disabled:opacity-40">עדכן</button>
         }>
           {!audienceDiff.added.length && !audienceDiff.removed.length ? <p>הרשימה מעודכנת — אין שינוי מאז יצירת הסבב.</p> : (
             <>
@@ -1142,7 +1154,7 @@ export default function RoundDashboard({ roundId, onBack, onChanged, guardRef = 
 
       {syncExclusionsOpen && (
         <ConfirmDialog title='עדכון "קובעים לעצמם" לפי הסבב' onClose={() => setSyncExclusionsOpen(false)} actions={
-          <button type="button" disabled={busy} onClick={syncTaskExclusions} className="px-4 py-2 rounded-xl bg-blue-600 text-white disabled:opacity-40">עדכן</button>
+          <button type="button" disabled={locked} onClick={syncTaskExclusions} className="px-4 py-2 rounded-xl bg-blue-600 text-white disabled:opacity-40">עדכן</button>
         }>
           <p>רשימת "קובעים לעצמם" של הסבב תתווסף למשימות הבאות (יועצים שהמשימה כבר מחריגה נשארים):</p>
           <ul className="list-disc pr-5">

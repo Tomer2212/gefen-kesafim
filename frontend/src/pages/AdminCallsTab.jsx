@@ -20,7 +20,7 @@ function startOfWeek(dateStr) {
 
 const TODAY = toISODate(new Date());
 
-export default function AdminCallsTab({ users }) {
+export default function AdminCallsTab({ users, canManage = true }) {
   const [calls, setCalls] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -144,7 +144,7 @@ export default function AdminCallsTab({ users }) {
           <p className="text-slate-400 text-sm mb-4">נסה לבחור יום או שבוע אחר, או לשנות את הסינון</p>
         </div>
       ) : (
-        <CallsTable calls={displayedCalls} showMeetingColumn view={tableView} />
+        <CallsTable calls={displayedCalls} showMeetingColumn view={tableView} canManage={canManage} />
       )}
     </div>
   );

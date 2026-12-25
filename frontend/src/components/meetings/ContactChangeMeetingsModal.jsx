@@ -66,7 +66,9 @@ export async function previewContactChange(schoolId, changes) {
   }
 }
 
-export function ContactChangeMeetingsModal({ items, onConfirm, onCancel, confirmLabel = "שמור" }) {
+// `schoolName`: names the school when the window opens outside its card (the Excel import).
+// `cancelHint`: what "ביטול שינויים" does there.
+export function ContactChangeMeetingsModal({ items, onConfirm, onCancel, confirmLabel = "שמור", schoolName, cancelHint = "חוזרים לעריכה בלי לשמור." }) {
   const { ref, handleKeyDown } = useFocusTrap(onCancel);
   const [choices, setChoices] = useState({});
   const allAnswered = items.every(it => choices[keyOf(it)]);
@@ -82,6 +84,7 @@ export function ContactChangeMeetingsModal({ items, onConfirm, onCancel, confirm
         className="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-2xl flex flex-col gap-4 max-h-[85vh]">
         <h2 id="contact-change-meetings-title" className="text-base font-bold text-slate-800">
           {several ? "איש קשר משתתף בפגישות עתידיות" : "איש הקשר משתתף בפגישה עתידית"}
+          {schoolName ? ` — ${schoolName}` : ""}
         </h2>
         <div className="flex flex-col gap-3 overflow-y-auto">
           {items.map(it => {
@@ -121,7 +124,7 @@ export function ContactChangeMeetingsModal({ items, onConfirm, onCancel, confirm
             </button>
           </div>
           <span className="text-xs text-slate-500">
-            {!allAnswered ? `יש לבחור תשובה ${several ? "לכל פגישה" : "לפגישה"}. ` : ""}"ביטול שינויים" — חוזרים לעריכה בלי לשמור.
+            {!allAnswered ? `יש לבחור תשובה ${several ? "לכל פגישה" : "לפגישה"}. ` : ""}"ביטול שינויים" — {cancelHint}
           </span>
         </div>
       </div>

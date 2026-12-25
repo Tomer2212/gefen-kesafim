@@ -6,10 +6,9 @@ const normName = n => (n || "").split(/\s+/).filter(Boolean).join(" ");
 // tasks-domain name for the finance role.
 const KEY_ALIASES = { finance_contact: "finance" };
 const normKey = k => KEY_ALIASES[k] || k;
-// Key families buildSchoolContacts can offer. A saved participant with any other key
-// (e.g. secretary_chativa from the tasks flow) can't be checked against the card here, so
-// it's never flagged as changed.
-const isCardKey = k => ["principal", "principal_chativa", "secretary", "finance"].includes(normKey(k))
+// Key families buildSchoolContacts can offer. A saved participant with any other key can't be
+// checked against the card here, so it's never flagged as changed.
+const isCardKey = k => ["principal", "principal_chativa", "secretary", "secretary_chativa", "finance", "finance_contact_chativa"].includes(normKey(k))
   || (k || "").startsWith("extra_");
 
 // A saved participant is a frozen snapshot of whoever held the role when it was picked.

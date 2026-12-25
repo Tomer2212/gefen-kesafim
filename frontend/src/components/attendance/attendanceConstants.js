@@ -82,6 +82,14 @@ export function formatMinutes(min) {
 
 const WORK_TYPES = new Set(["work_home", "field"]);
 
+// A day counts as filled (the daily reminder, backend attendance_reminders.is_filled — keep in
+// sync): any saved type, except work from home / field, which also need a start and an end time.
+export function isDayFilled(entry) {
+  if (!entry) return false;
+  if (WORK_TYPES.has(entry.day_type || "work_home")) return !!(entry.start_time && entry.end_time);
+  return true;
+}
+
 // מקביל ל-_summary ב-backend (attendance_router.py).
 export function monthSummary(entries) {
   let totalWorkMinutes = 0;

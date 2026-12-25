@@ -543,6 +543,10 @@ export default function AddSchoolPage() {
             client_status: yearAdminForm.client_status || null,
             service_type: yearAdminForm.service_type || null,
             typed_advisors: typedAdvisorIds,
+            ...Object.fromEntries(TYPED_SERVICE_TYPES.flatMap(({ key }) => [
+              [`meeting_allocation_${key}`, yearAdminForm[`meeting_allocation_${key}`] ?? null],
+              [`meeting_duration_${key}`, yearAdminForm[`meeting_duration_${key}`] ?? null],
+            ])),
           },
         };
         res = await axios.post("/schools/", { ...schoolForm, ...chativaSync, ...legacyCoordinatorSync, stage: null, student_count: studentCountValue, founded_year: foundedYearForApi(schoolForm.founded_year),
@@ -669,6 +673,10 @@ export default function AddSchoolPage() {
                 {!schoolConflict && <DirectorySymbolHint symbol={schoolForm.symbol} />}
                 {schoolConflict && (
                   <div role="alert" className="text-xs text-red-600 mt-1 flex items-center gap-2 flex-wrap">
+                    {/* No id = a school the caller can't see (the server hides its name too). */}
+                    {!schoolConflict.existing_school_id ? (
+                      <span>בית ספר עם סמל זה כבר קיים במערכת, ואין לך גישה אליו — פנו למנהל.</span>
+                    ) : (<>
                     <span>
                       בית ספר עם סמל זה כבר קיים — <b>{schoolConflict.existing_school_name}</b>
                       {schoolConflict.existing_school_status === "pending_deletion" ? " (בסל מחזור)" : schoolConflict.existing_school_status === "directory" ? " (פתחו אותו בעבר ממאגר בתי הספר — בכרטיס שלו אפשר להוסיף אותו לרשימת הלקוחות)" : ""}
@@ -677,6 +685,7 @@ export default function AddSchoolPage() {
                       className="underline font-medium hover:text-red-700">
                       מעבר לכרטיס בית הספר
                     </button>
+                    </>)}
                   </div>
                 )}
               </div>
@@ -1167,7 +1176,8 @@ export default function AddSchoolPage() {
 
               {/* Per-service-type sub-sections: יועץ מלווה / הקצאת פגישות / זמן לפגישה, per
                   גפן/שוטף/מחוז — replaces the old single flat "יועצים אחראיים" field. An advisor
-                  sees only the advisor pickers (the rest of these fields stay manager-only). */}
+                  sets the advisors, allocation and meeting length too (only while adding — decided
+                  2026-12-25; sent in `onboarding`); the work plan stays manager-only. */}
                 <div className="mt-6 pt-6 border-t border-slate-200/60">
                   <div className={SECTION_HEADER_CLS}>
                     {sectionTitle(UsersRound, "יועצים מלווים", "bg-violet-50 text-violet-600")}
@@ -1197,7 +1207,6 @@ export default function AddSchoolPage() {
                             )}
                           </div>
 
-                          {canSeeAllUsers && (<>
                           <label htmlFor={`ys-alloc-${key}`} className="text-sm text-slate-500 whitespace-nowrap flex-shrink-0 pt-[7px]">הקצאת פגישות:</label>
                           <div className="py-0.5">
                             <input id={`ys-alloc-${key}`} type="number" min="0" className="input-field text-sm"
@@ -1208,6 +1217,7 @@ export default function AddSchoolPage() {
                               }} />
                           </div>
 
+                          {canSeeAllUsers && (<>
                           <span className="text-sm text-slate-500 whitespace-nowrap flex-shrink-0 pt-[7px]">תוכנית עבודה:</span>
                           <div className="py-0.5 flex items-center gap-2 min-w-0">
                             <span className="text-sm text-slate-700 truncate" title={planTypeSummary(yearAdminForm.meeting_plan, key) || undefined}>
@@ -1217,6 +1227,7 @@ export default function AddSchoolPage() {
                               className="shrink-0 text-xs px-2.5 py-1 rounded-lg border border-slate-300 hover:bg-white"
                               aria-label={`עריכת תוכנית עבודה ${label}`}>עריכה</button>
                           </div>
+                          </>)}
 
                           <span className="text-sm text-slate-500 whitespace-nowrap flex-shrink-0 pt-[7px]">זמן לפגישה:</span>
                           <div className="py-0.5">
@@ -1224,7 +1235,6 @@ export default function AddSchoolPage() {
                               minutes={yearAdminForm[`meeting_duration_${key}`] ?? null}
                               onChange={v => setYearAdminForm(p => ({ ...p, [`meeting_duration_${key}`]: v }))} />
                           </div>
-                          </>)}
                         </div>
                       </div>
                     );
@@ -1271,6 +1281,7 @@ export default function AddSchoolPage() {
                 types={planTypesForCard(yearAdminForm.service_type,
                   PLAN_TYPES.filter(t => typedAdvisorIds[t]?.length), planType)}
                 plan={yearAdminForm.meeting_plan}
+                school={schoolForm}
                 allocations={Object.fromEntries(PLAN_TYPES.map(t => [t, yearAdminForm[`meeting_allocation_${t}`]]))}
                 saveLabel="אישור"
                 academicYear={DEFAULT_ACADEMIC_YEAR}

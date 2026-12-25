@@ -254,6 +254,18 @@ def test_get_year_admin_data_same_org_still_works(org_a_client):
     assert resp.status_code == 200, resp.text
 
 
+# "משתתפים קבועים" — GET /schools/{school_id}/meeting-participants
+def test_get_meeting_participants_cross_org_rejected(org_b_client):
+    resp = org_b_client.get(f"/schools/{ORG_A_SCHOOL_ID}/meeting-participants")
+    assert resp.status_code in (403, 404), resp.text
+
+
+def test_get_meeting_participants_same_org_still_works(org_a_client):
+    resp = org_a_client.get(f"/schools/{ORG_A_SCHOOL_ID}/meeting-participants")
+    assert resp.status_code == 200, resp.text
+    assert set(resp.json()) == {"participants", "from_year"}
+
+
 # List variant — GET /schools/year-admin-data used to return every org's rows (filtered
 # only by academic_year). It takes no school_id, so "rejected" means "never contains the
 # other org's schools".

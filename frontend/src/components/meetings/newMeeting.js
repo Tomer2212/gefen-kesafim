@@ -1,5 +1,6 @@
 import axios from "axios";
 import { buildSchoolContacts } from "./schoolContacts";
+import { cardMeetingContacts } from "../../constants/meetingParticipants";
 import { defaultMeetingServiceType, personalDefaultServiceType } from "./constants";
 
 // Creates a meeting the way "הוסף פגישה" in אזור אישי does (the current user as performing
@@ -35,11 +36,12 @@ export async function createPersonalMeeting(school, stageScope, { role, userId, 
         gefenAdvisors: school.advisors_gefen || [], currentAdvisors: school.advisors_current || [], districtAdvisors: school.advisors_district || [],
       })
     : defaultMeetingServiceType(schoolServiceType);
+  ({ participants } = withCardParticipants(school, yearData, meetingServiceType, stageScope, participants));
   const payload = {
     status: "scheduled", meeting_type: "remote",
     meeting_service_type: meetingServiceType,
     advisor_ids: userId ? [userId] : [], participants,
-    primary_contact_key: participants.length === 1 ? participants[0].key : null,
+    primary_contact_key: defaultPrimaryContactKey(participants),
     academic_year: academicYear,
     ...(stageScope === "tichon" || stageScope === "chativa" || stageScope === "both" ? { stage_scope: stageScope } : {}),
   };
@@ -55,6 +57,23 @@ export async function createPersonalMeeting(school, stageScope, { role, userId, 
     ...res.data, advisor_profiles: [], school_name: school.name, school_symbol: school.symbol, school_city: school.city,
     school_district: school.district, school_authority: school.authority, school_client_type: school.client_type || "school",
   };
+}
+
+// The card's "משתתפים קבועים" of the meeting's type (its work plan, constants/meetingParticipants.js)
+// replace the default participants of a new meeting — none set = the default (the principal per
+// division) stays. Shared with SchoolPage's createMeetingRow.
+export function withCardParticipants(school, yearData, serviceType, stageScope, fallback) {
+  const fromCard = cardMeetingContacts(school, yearData?.meeting_participants_effective, serviceType,
+    stageScope === "tichon" || stageScope === "chativa" ? stageScope : null);
+  return { participants: fromCard || fallback, fromCard: !!fromCard };
+}
+
+// The person a meeting's Outlook subject names: the principal when exactly one is invited, else
+// the only participant (MeetingRow's rule; several others = asked in the row).
+export function defaultPrimaryContactKey(participants) {
+  const principals = participants.filter(p => p.key === "principal" || p.key === "principal_chativa");
+  if (principals.length === 1) return principals[0].key;
+  return participants.length === 1 ? participants[0].key : null;
 }
 
 // The card's meeting length ("משך פגישה") for the type, in minutes; a combined גפן+שוטף meeting

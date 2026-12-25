@@ -292,6 +292,9 @@
 /* Task messages (TemplateBodyEditor): the size and spacing the email is sent with
    (tasks_router._RICH_EMAIL_STYLES), so what's typed is what the school sees. */
 .rich-note.rich-note-email { font-size: 0.875rem; line-height: 1.7; }
+/* The sender's signature in an email body (NoteEmailComposer) — same line as the sent email
+   (tasks_router._RichEmailRewriter). */
+.rich-note .email-signature { margin-top: 12px; padding-top: 8px; border-top: 1px solid #cbd5e1; }
 .rich-note > :first-child { margin-top: 0; }
 .rich-note > :last-child { margin-bottom: 0; }
 .rich-note p { margin: 0; min-height: 1.2em; }

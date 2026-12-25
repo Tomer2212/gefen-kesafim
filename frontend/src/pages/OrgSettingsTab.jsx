@@ -4,6 +4,7 @@ import { MultiSelectChips } from "../components/MultiSelectChips";
 import MeetingRulesEditor, { RulesIntro } from "../components/meetingPlan/MeetingRulesEditor";
 import { EMPTY_RULE, cleanRule, firstMissing, ruleSentences } from "../constants/meetingRules";
 import WorkHoursPanel from "../components/workHours/WorkHoursPanel";
+import AttendanceReminderSettingsSection from "../components/AttendanceReminderSettingsSection";
 
 // ניהול → "הגדרות": the org's details + office phones. Backend: routers/org_settings_router.py.
 // Owner-only fields stay read-only for managers even with edit permission (the API refuses them).
@@ -146,16 +147,21 @@ function MeetingRulesSection({ canEdit, guardRef }) {
 }
 
 export default function OrgSettingsTab({ guardRef = null }) {
-  // Two sections can hold unsaved changes; the page's leave question (guardRef) asks about both.
+  // Three sections can hold unsaved changes; the page's leave question (guardRef) asks about all.
   const rulesGuard = useRef(null);
   const hoursGuard = useRef(null);
+  const attendanceGuard = useRef(null);
   useEffect(() => {
     if (!guardRef) return undefined;
-    const parts = () => [rulesGuard.current, hoursGuard.current].filter(g => g?.hasUnsaved());
+    const parts = () => [rulesGuard.current, hoursGuard.current, attendanceGuard.current]
+      .filter(g => g?.hasUnsaved());
     guardRef.current = {
       hasUnsaved: () => parts().length > 0,
       save: async () => { for (const g of parts()) if (!(await g.save())) return false; return true; },
-      discard: () => { rulesGuard.current?.discard(); hoursGuard.current?.discard(); },
+      discard: () => {
+        rulesGuard.current?.discard(); hoursGuard.current?.discard();
+        attendanceGuard.current?.discard();
+      },
     };
     return () => { guardRef.current = null; };
   }, [guardRef]);
@@ -353,6 +359,8 @@ export default function OrgSettingsTab({ guardRef = null }) {
           <WorkHoursPanel idPrefix="org-wh" guardRef={hoursGuard} />
         </div>
       </section>
+
+      {isOwner && <AttendanceReminderSettingsSection guardRef={attendanceGuard} />}
 
       {/* ---------------- Office phones ---------------- */}
       <section aria-labelledby="org-phones-title">

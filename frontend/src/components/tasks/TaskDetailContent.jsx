@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import axios from "axios";
+import { useCanManageTasks } from "../../hooks/useCanManageTasks";
 import * as XLSX from "xlsx";
 import { useRowVirtualizer } from "../../hooks/useRowVirtualizer";
 import { VirtualRows } from "../common/VirtualRows";
@@ -160,6 +161,9 @@ function withRequestedScope(text, res) {
 // is optional, called with the freshly-loaded task on every load so a host that shows its own
 // title bar (TaskPanel.jsx) can stay in sync without duplicating the fetch itself.
 export default function TaskDetailContent({ taskId, onTaskChange }) {
+  // View-only ("הרשאות ניהול" → משימות without "יצירה, שליחה ועריכה"): no send / retry / note /
+  // exclusion controls — the server refuses them anyway.
+  const canManage = useCanManageTasks();
   const [task, setTask] = useState(null);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
@@ -559,7 +563,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
   function ensureQuickTextValues() {
     if (quickTextValues !== null) return;
     setQuickTextValues({ authority: [], city: [] }); // mark in-flight so we don't refetch
-    axios.get("/schools/")
+    axios.get("/schools/", { params: { scope: "admin" } })
       .then(r => {
         const rows = r.data || [];
         const distinct = key => [...new Set(rows.map(s => (s[key] || "").trim()).filter(Boolean))]
@@ -698,14 +702,14 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
       {task.needs_outlook_confirmation && (
         <div role="alert" className="px-4 py-2.5 border-b border-slate-100 flex-shrink-0 flex items-center justify-between gap-3 flex-wrap text-xs bg-amber-50">
           <span className="text-amber-800 font-medium">המשימה חורגת מסף האזהרה לשליחה דרך Outlook — נדרש אישור ידני לפני שההודעות ייצאו.</span>
-          <button
+          {canManage && <button
             type="button"
             onClick={() => handleBulkSend(true)}
             disabled={sending}
             className="text-xs px-3 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-60 whitespace-nowrap"
           >
             {sending ? "שולח..." : "אשר שליחה"}
-          </button>
+          </button>}
         </div>
       )}
 
@@ -744,7 +748,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
               ? 'קיימות בעיות שמונעות את שליחת המשימה — מוצגות בחלונית "בעיות".'
               : "קיימות בעיות (לרוב: איש קשר חסר) שמונעות את שליחת המשימה — תקן בכרטיס בית הספר ונסה שוב."}
           </span>
-          {task.is_meeting_task ? (
+          {!canManage ? null : task.is_meeting_task ? (
             <button
               type="button"
               onClick={() => setShowProblemsModal(true)}
@@ -772,10 +776,10 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
           {task.message_summary.failed > 0 && (
             <>
               <span className="text-red-600">נכשלו: <b>{task.message_summary.failed}</b></span>
-              <button type="button" onClick={handleRetryFailed} disabled={retryingFailed}
+              {canManage && <button type="button" onClick={handleRetryFailed} disabled={retryingFailed}
                 className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold hover:bg-red-700 disabled:opacity-50">
                 {retryingFailed ? "שולח..." : "שלח שוב לנכשלים"}
-              </button>
+              </button>}
             </>
           )}
           {sendNotice && <span role="status" className="text-slate-600">{sendNotice}</span>}
@@ -1082,7 +1086,8 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
                             key={`${r.school_id}-${r.note || ""}`}
                             rows={2}
                             defaultValue={r.note || ""}
-                            onBlur={e => { if (e.target.value !== (r.note || "")) saveNote(r.school_id, e.target.value); }}
+                            readOnly={!canManage}
+                            onBlur={e => { if (canManage && e.target.value !== (r.note || "")) saveNote(r.school_id, e.target.value); }}
                             placeholder="הערה..."
                             className="w-56 text-xs border border-transparent hover:border-slate-200 focus:border-blue-400 rounded-lg px-2 py-1 outline-none bg-transparent focus:bg-white resize-y align-top"
                           />
@@ -1222,12 +1227,13 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
                         {r.broadcast_skip?.active ? (
                           <button
                             type="button"
+                            disabled={!canManage}
                             onClick={() => setBroadcastSkipEditFor(broadcastSkipEditFor === r.school_id ? null : r.school_id)}
                             className="text-xs px-2 py-1 rounded-lg font-medium bg-amber-100 text-amber-800 hover:bg-amber-200 whitespace-nowrap"
                           >
                             {broadcastSkipLabel(r.broadcast_skip)}
                           </button>
-                        ) : (
+                        ) : canManage && (
                           <button
                             type="button"
                             aria-label={`החרגת ${r.school_name} מתזכורת גורפת`}
@@ -1296,7 +1302,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
                           falsy, so the intent survives the next reader. */}
                       {r.broadcast_skip?.active ? (
                         <span className="text-xs text-slate-400 whitespace-nowrap">מוחרג מתזכורות</span>
-                      ) : (!trackSuccess || !r.done) && (
+                      ) : canManage && (!trackSuccess || !r.done) && (
                         <button
                           type="button"
                           onClick={() => handleRowSend(r.school_id)}
@@ -1318,7 +1324,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
         </table>
       </div>
 
-      <div className="px-4 py-3 border-t border-slate-100 flex-shrink-0 flex items-center justify-end gap-2 flex-wrap">
+      {canManage && <div className="px-4 py-3 border-t border-slate-100 flex-shrink-0 flex items-center justify-end gap-2 flex-wrap">
         <label htmlFor={`schedule-send-${taskId}`} className="text-xs text-slate-500">
           תזמון שליחה (אופציונלי)
         </label>
@@ -1340,7 +1346,7 @@ export default function TaskDetailContent({ taskId, onTaskChange }) {
               ? "תזמן שליחה גורפת"
               : "שליחת הודעה גורפת לכל מי שטרם הושלם"}
         </button>
-      </div>
+      </div>}
       {bulkSendResult && !sending && (
         <div role="status" className="px-4 pb-2 pt-1 text-xs text-right">
           <div className="flex items-start justify-between gap-3">

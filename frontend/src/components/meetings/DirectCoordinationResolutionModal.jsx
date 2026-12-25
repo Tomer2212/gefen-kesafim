@@ -14,7 +14,9 @@ const PARTICIPANT_KEY_FIELDS = {
   principal: COORDINATOR_ROLE_FIELDS.principal,
   principal_chativa: COORDINATOR_ROLE_FIELDS.principal_chativa,
   secretary: COORDINATOR_ROLE_FIELDS.secretary,
+  secretary_chativa: COORDINATOR_ROLE_FIELDS.secretary_chativa,
   finance: COORDINATOR_ROLE_FIELDS.finance_contact,
+  finance_contact_chativa: COORDINATOR_ROLE_FIELDS.finance_contact_chativa,
 };
 
 function coordinatorRoleOptionsForSlot(school) {

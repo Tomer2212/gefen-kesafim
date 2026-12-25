@@ -1,4 +1,5 @@
 import { AdvisorSearch } from "./AdvisorSearch";
+import HourMinuteInput from "./HourMinuteInput";
 
 const ONBOARDING_CLIENT_STATUS_OPTIONS = [
   { value: "in_progress", label: "בתהליך" },
@@ -13,7 +14,8 @@ const TYPED_SERVICE_TYPES = [
 
 // Top of the school card in onboarding mode — a directory copy ("מהמאגר") being added to the
 // client list. Holds the "פרטי ליווי" that decide the mandatory fields (client status, service
-// type) and, for an advisor (who has no "יועצים מלווים" card), the accompanying advisors.
+// type) and, for an advisor (who has no "יועצים מלווים" card), the accompanying advisors with
+// each type's allocation and meeting length (set while adding only — decided 2026-12-25).
 // Everything here is a draft, sent with "שמור והוסף לרשימת הלקוחות" (SchoolPage.saveEdit).
 export default function DirectoryOnboardingPanel({
   draft, onChange, serviceType, serviceTypeOptions, requiredAdvisorTypes, showAdvisors,
@@ -73,6 +75,14 @@ export default function DirectoryOnboardingPanel({
                   onPendingChange={onPendingTypesChange && (on => onPendingTypesChange(
                     on ? [...new Set([...pendingTypes, key])] : pendingTypes.filter(t => t !== key), on ? key : null))} />
                 {invalid && <span role="alert" className="text-xs text-red-500 mt-1 block">יש לבחור לפחות יועץ אחד, או לסמן "טרם הוגדר"</span>}
+                <label htmlFor={`onboarding-alloc-${key}`} className="block text-xs font-semibold text-slate-600 mt-2 mb-1">הקצאת פגישות {label}</label>
+                <input id={`onboarding-alloc-${key}`} type="number" min="0" className={selectCls(false)}
+                  value={draft[`meeting_allocation_${key}`] ?? ""}
+                  onChange={e => onChange({ ...draft, [`meeting_allocation_${key}`]: e.target.value === "" ? null : Number(e.target.value) })} />
+                <span className="block text-xs font-semibold text-slate-600 mt-2 mb-1">זמן לפגישה {label}</span>
+                <HourMinuteInput idPrefix={`onboarding-duration-${key}`} label={`זמן לפגישה [${label}]`}
+                  minutes={draft[`meeting_duration_${key}`] ?? null}
+                  onChange={v => onChange({ ...draft, [`meeting_duration_${key}`]: v })} />
               </div>
             );
           })}

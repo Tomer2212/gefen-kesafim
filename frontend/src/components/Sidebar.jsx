@@ -10,6 +10,7 @@ import { useMeetingReminders } from "../context/MeetingRemindersContext";
 import Avatar from "./Avatar";
 import OverdueMeetingsPopup from "./meetings/OverdueMeetingsPopup";
 import AdvisorPendingPopup from "./AdvisorPendingPopup";
+import AttendanceMissingPopup from "./attendance/AttendanceMissingPopup";
 import { startPolling } from "../hooks/usePolling";
 import { getCaptchaToken, isCaptchaError, CAPTCHA_ERROR_MESSAGE } from "../lib/turnstile";
 
@@ -332,6 +333,9 @@ export default function Sidebar({ dark = false }) {
   const [userName, setUserName] = useState("");
   const [userEmail, setUserEmail] = useState("");
   const [role, setRole] = useState(null);
+  // "הרשאות ניהול": the ניהול tabs an advisor was granted (owner/manager: [] — they see it by role).
+  const [adminTabs, setAdminTabs] = useState([]);
+  const adminTabsRef = useRef([]);
   const [gender, setGender] = useState("");
   const [orgName, setOrgName] = useState("");
   const [avatarUrl, setAvatarUrl] = useState(readCachedAvatar);
@@ -383,6 +387,8 @@ export default function Sidebar({ dark = false }) {
         setUserName(name);
         setCtxUserName(name);
         setRole(res.data.role || metaRole);
+        setAdminTabs(Array.isArray(res.data.admin_tabs) ? res.data.admin_tabs : []);
+        adminTabsRef.current = Array.isArray(res.data.admin_tabs) ? res.data.admin_tabs : [];
         setGender(res.data.gender || "");
         setOrgName(res.data.org?.name || "");
         setIsSuperAdmin(!!res.data.is_superadmin);
@@ -607,17 +613,22 @@ export default function Sidebar({ dark = false }) {
 
     // Meetings past their date and still "נקבעה" (opt-in org automation) — the server says when
     // a window's alert is due; marking it shown first keeps it to one popup, on any device.
-    // The daily "יועץ מלווה טרם הוגדר" popup is asked for on load and every 5th poll only.
+    // The daily "יועץ מלווה טרם הוגדר" and "שעון נוכחות" popups are asked for on load and every
+    // 5th poll only.
     let overduePolls = 0;
     async function checkOverdueMeetings() {
       if (wakeRefreshRef.current) await wakeRefreshRef.current;
       const { data: { session } } = await supabase.auth.getSession();
       if (!sessionIsValid(session)) return;
       const role = session.user?.user_metadata?.role;
-      const askAdvisorPending = (role === "owner" || role === "manager") && overduePolls++ % 5 === 0;
+      const everyFifth = overduePolls++ % 5 === 0;
+      const askAdvisorPending = (role === "owner" || role === "manager") && everyFifth;
+      const params = {};
+      if (askAdvisorPending) params.include_advisor_pending = true;
+      if (everyFifth) params.include_attendance = true;
       try {
         const res = await axios.get("/schools/meetings/overdue-status/popup-due",
-          askAdvisorPending ? { params: { include_advisor_pending: true } } : undefined);
+          everyFifth ? { params } : undefined);
         const due = [];
         if (res.data?.popup_due) due.push("personal");
         if (res.data?.summary_popup_due) due.push("summary");
@@ -625,6 +636,12 @@ export default function Sidebar({ dark = false }) {
         if (res.data?.advisor_pending_popup_due) due.push("advisor_pending");
         for (const kind of due) {
           await axios.post("/schools/meetings/overdue-status/popup-shown", { kind });
+        }
+        // The daily "שעון נוכחות" reminder (attendance_reminders.py) — one popup per month asked
+        // about ("attendance:YYYY-MM"; last month's final reminder first, then this month's).
+        if (res.data?.attendance_popup_due) {
+          await axios.post("/schools/meetings/overdue-status/popup-shown", { kind: "attendance" });
+          for (const m of res.data.attendance_popup_months || []) due.push(`attendance:${m}`);
         }
         if (due.length) setOverduePopups(prev => [...prev, ...due.filter(k => !prev.includes(k))]);
       } catch {
@@ -635,7 +652,9 @@ export default function Sidebar({ dark = false }) {
     async function checkRoundMembership() {
       if (wakeRefreshRef.current) await wakeRefreshRef.current;
       const { data: { session } } = await supabase.auth.getSession();
-      if (!sessionIsValid(session) || session.user?.user_metadata?.role === "advisor") return;
+      // An advisor gets these alerts only with "הרשאות ניהול" → משימות (rounds they created).
+      if (!sessionIsValid(session)) return;
+      if (session.user?.user_metadata?.role === "advisor" && !adminTabsRef.current.includes("tasks")) return;
       try {
         const res = await axios.get("/rounds/membership-alerts");
         const due = dueMembershipAlerts(res.data);
@@ -755,7 +774,7 @@ export default function Sidebar({ dark = false }) {
               label="מאגר בתי ספר" active={is("/school-directory")} onClick={() => navigate("/school-directory")}
             />
           )}
-          {(role === "owner" || role === "manager") && (
+          {(role === "owner" || role === "manager" || adminTabs.length > 0) && (
             <NavItem dark={dark} collapsed={collapsed}
               icon={<Icon d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" circle={[12, 12, 3]} />}
               label="ניהול" active={is("/admin")} onClick={() => navigate("/admin")}
@@ -823,6 +842,10 @@ export default function Sidebar({ dark = false }) {
 
       {overduePopups.length > 0 && (overduePopups[0] === "advisor_pending" ? (
         <AdvisorPendingPopup key="advisor_pending" onClose={() => setOverduePopups(prev => prev.slice(1))} />
+      ) : overduePopups[0].startsWith("attendance:") ? (
+        <AttendanceMissingPopup key={overduePopups[0]} month={overduePopups[0].slice("attendance:".length)}
+          onClose={() => setOverduePopups(prev => prev.slice(1))}
+          onTurnedOff={() => setOverduePopups(prev => prev.filter(k => !k.startsWith("attendance:")))} />
       ) : (
         <OverdueMeetingsPopup key={overduePopups[0]} mode={overduePopups[0]}
           onClose={() => setOverduePopups(prev => prev.slice(1))} />

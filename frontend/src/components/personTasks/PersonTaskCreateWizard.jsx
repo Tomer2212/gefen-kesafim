@@ -114,12 +114,14 @@ export default function PersonTaskCreateWizard({ onClose, onCreated, initialAcad
       setControlLetterFields(r.data?.control_letter_fields || []);
       setGoalValueOptions(r.data?.goal_value_options || []);
     }).catch(() => {});
-    axios.get("/schools/").then(r => setAllSchools(r.data || [])).catch(() => {});
+    axios.get("/schools/", { params: { scope: "admin" } }).then(r => setAllSchools(r.data || [])).catch(() => {});
   }, []);
 
   const assignableUsers = orgUsers.filter(u => {
     if (currentUserRole === "owner") return true;
-    if (currentUserRole === "manager") return u.role === "manager" || u.role === "advisor";
+    // An advisor opens this wizard only with "הרשאות ניהול" → משימות → יצירה ושליחה, and then
+    // assigns like a manager (the server enforces the same rule).
+    if (currentUserRole === "manager" || currentUserRole === "advisor") return u.role === "manager" || u.role === "advisor";
     return false;
   });
   const filteredAssignableUsers = assignableUsers.filter(u => {

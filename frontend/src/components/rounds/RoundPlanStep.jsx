@@ -759,7 +759,11 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
     try {
       const r = await axios.get(`/schools/${row.school_id}/year-admin-data`, { params: { academic_year: academicYear } });
       const y = r.data || {};
-      setPlanEdit({ row, plan: y.meeting_plan || null, allocations: {
+      // The card's contacts — names on the "משתתפים קבועים" chips; the window works without them.
+      let school = null;
+      try { school = (await axios.get(`/schools/${row.school_id}`)).data || null; } catch { /* names only */ }
+      setPlanEdit({ row, school, plan: y.meeting_plan || null,
+        inheritedParticipants: y.meeting_participants_effective || null, inheritedFromYear: y.meeting_participants_from_year || null, allocations: {
         gefen: y.meeting_allocation_gefen, current: y.meeting_allocation_current, district: y.meeting_allocation_district,
       } });
     } catch {
@@ -1670,6 +1674,9 @@ export default function RoundPlanStep({ rows, loading, error, answers, setAnswer
         <MeetingPlanModal
           types={cardPlanTypes(planEdit.row)}
           plan={planEdit.plan}
+          school={planEdit.school}
+          inheritedParticipants={planEdit.inheritedParticipants}
+          inheritedFromYear={planEdit.inheritedFromYear}
           allocations={planEdit.allocations}
           title={`תוכנית עבודה — ${planEdit.row.school_name} (${schoolTitle(planEdit.row)})`}
           academicYear={academicYear}

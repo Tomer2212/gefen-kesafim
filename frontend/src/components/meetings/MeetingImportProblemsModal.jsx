@@ -292,7 +292,12 @@ function QuickAddSchoolForm({ row, orgUsers, academicYear, onCreated, onCancel }
 
       {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
 
-      {conflict && (
+      {conflict && !conflict.existing_school_id && (
+        <p role="alert" className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+          בית ספר עם סמל מוסד זה כבר קיים במערכת, ואין לך גישה אליו — פנו למנהל.
+        </p>
+      )}
+      {conflict?.existing_school_id && (
         <div role="alert" className="bg-amber-50 border border-amber-200 rounded-lg p-2.5 space-y-1.5">
           <p className="text-xs text-amber-800">
             בית ספר עם סמל מוסד זה כבר קיים במערכת — <b>{conflict.existing_school_name}</b>

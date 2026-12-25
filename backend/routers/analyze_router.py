@@ -35,6 +35,7 @@ from logic.excel_exporter import export
 from logic.pdf_exporter import export_pdf
 from logic.file_identifier import identify_file
 from plan_roster import extract_plan_roster
+import admin_access
 import gefen_accounts
 from logic.gefen_processor import _extract_supplier_number, load_gefen, normalize_amount
 from logic.kesafim_processor import load_kesafim, _read_rows as _read_kesafim_rows
@@ -152,7 +153,8 @@ def _check_school_access(db, user: dict, school_id: str | None) -> None:
 
     if user.get("role") not in ("owner", "manager"):
         restrict = school.get("restrict_access_to")
-        if restrict is not None and user.get("id") not in (restrict or []):
+        # "הרשאות ניהול" → פגישות / משימות open every school's card, checks tab included.
+        if restrict is not None and user.get("id") not in (restrict or []) and not admin_access.opens_every_school_card(db, user):
             assigned = (
                 db.table("advisor_schools")
                 .select("school_id")

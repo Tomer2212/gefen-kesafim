@@ -25,6 +25,7 @@ import work_hours
 from academic_years import DEFAULT_ACADEMIC_YEAR, get_academic_year_date_range, resolve_inherited_year_admin
 from auth import get_current_user
 from routers import tasks_router as _tasks_router
+import admin_access
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
@@ -35,9 +36,15 @@ _TYPES = set(task_logic.MEETING_SERVICE_TYPE_OPTIONS) | {task_logic.BY_SERVICE}
 MAX_COUNT_PER_SCHOOL = 10
 
 
-def _require_manager(user: dict):
-    if user["role"] not in ("owner", "manager"):
-        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+def _require_tasks_view(user: dict) -> None:
+    """ניהול → משימות (school tasks, rounds, advisors' tasks): owner/manager, or an advisor granted
+    the tab in "הרשאות ניהול" (admin_access)."""
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_tasks")
+
+
+def _require_tasks_manage(user: dict) -> None:
+    """Creating / sending / editing / deleting there: also "יצירה ושליחה של משימות וסבבים"."""
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tasks_manage")
 
 
 class RequirementIn(BaseModel):
@@ -618,7 +625,7 @@ def advisor_choice_preview(body: AdvisorChoicePreviewIn, user: Annotated[dict, D
     "which of them (or all) is the meeting for" (meeting_rounds.advisor_choice_questions, the same
     keys the round's tasks ask). Answered by, in order: this request's advisor_choices, the round's
     stored ones (round_id), the filter naming advisors (from_filter, task_logic.filter_advisor_choices)."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     _validate_dates(body.start_date, body.end_date)
     db = get_admin_client()
     requirement = _validate_requirement(body.requirement, db, user["org_id"])
@@ -702,7 +709,7 @@ def _org_school_ids(db, org_id: str, ids: list[str]) -> set[str]:
 
 @router.get("/")
 def list_rounds(user: Annotated[dict, Depends(get_current_user)], academic_year: str = DEFAULT_ACADEMIC_YEAR):
-    _require_manager(user)
+    _require_tasks_view(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -740,7 +747,7 @@ def _without_capacity_data(rnd: dict) -> dict:
 
 @router.post("/")
 def create_round(body: RoundCreateIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     name = body.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="יש לתת שם לסבב")
@@ -815,7 +822,7 @@ def physical_preview(body: PhysicalPreviewIn, user: Annotated[dict, Depends(get_
     the round asks of it with their advisors (after "יועצים שקובעים לעצמם"; none = nothing is asked,
     so it can't be physical), the schools that must say who goes out to the school (physical-check),
     and each of those advisors' field days inside the round's dates."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     _validate_dates(body.start_date, body.end_date)
     db = get_admin_client()
     requirement = _validate_requirement(body.requirement, db, user["org_id"])
@@ -1046,7 +1053,7 @@ def _field_day_board(body: "FieldDaysPreviewIn", user: dict) -> dict:
 @router.post("/field-days-preview")
 def field_days_preview(body: FieldDaysPreviewIn, user: Annotated[dict, Depends(get_current_user)]):
     """The round setup's "ימי שטח" board (see _field_day_board). Nothing is saved."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     return _field_day_board(body, user)
 
 
@@ -1060,7 +1067,7 @@ def field_days_suggest(body: FieldDaysSuggestIn, user: Annotated[dict, Depends(g
     """"הצעת ימים" for one month: days grouped by advisor and city (field_day_plan.suggest).
     A simulation — nothing is saved until the manager approves it (POST /rounds/field-days + the
     assignments in the table)."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     board = _field_day_board(body, user)
     month = next((m for m in board["months"] if m["month"] == body.month), None)
     if not month:
@@ -1083,7 +1090,7 @@ def blocked_dates_preview(body: BlockedDatesPreviewIn, user: Annotated[dict, Dep
     schools whose field matches, like schools_router._find_blocking_rule). Nothing is saved."""
     from routers.schools_router import BLOCKED_DATE_SCOPE_FIELDS
 
-    _require_manager(user)
+    _require_tasks_manage(user)
     _validate_dates(body.start_date, body.end_date)
     db = get_admin_client()
     ids = list(_org_school_ids(db, user["org_id"], list(dict.fromkeys(body.school_ids))))
@@ -1115,7 +1122,7 @@ class CapacityPreviewIn(FieldDaysPreviewIn):
 @router.post("/capacity-preview")
 def capacity_preview(body: CapacityPreviewIn, user: Annotated[dict, Depends(get_current_user)]):
     """"היצע מול ביקוש" of a round being prepared — see capacity_for. Nothing is saved."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     return capacity_for(body, user)
 
 
@@ -1474,7 +1481,7 @@ def capacity_for(body: "CapacityPreviewIn", user: dict, with_details: bool = Fal
 @router.get("/{round_id}/capacity")
 def get_round_capacity(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
     """The round's last "היצע מול ביקוש" check (round_capacity_daily) — no Outlook read here."""
-    _require_manager(user)
+    _require_tasks_view(user)
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     return {"snapshot": rnd.get("capacity_snapshot"), "checked_at": rnd.get("capacity_checked_at"),
@@ -1551,7 +1558,7 @@ def _sim_statuses(res: dict) -> dict[str, str]:
 def simulate_round_capacity(round_id: str, body: CapacitySimulateIn, user: Annotated[dict, Depends(get_current_user)]):
     """"מה אם" (round_capacity_sim): the check before and after the given changes, for the line's
     advisor and every advisor a change touches. Nothing is written anywhere."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     rnd, people, months = _sim_context(db, user, round_id, body.advisor_id)
     out = _simulate(user, rnd, body, people, months)
@@ -1594,7 +1601,7 @@ def apply_round_capacity(round_id: str, body: CapacityApplyIn, user: Annotated[d
     import round_capacity_sim
     import round_link_update
     from routers.schools_router import _create_notifications
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     rnd, people, months = _sim_context(db, user, round_id, body.advisor_id)
     out = _simulate(user, rnd, body, people, months)
@@ -1695,7 +1702,7 @@ class CapacityOverrideIn(BaseModel):
 def set_round_capacity_override(round_id: str, body: CapacityOverrideIn, user: Annotated[dict, Depends(get_current_user)]):
     """"לאפשר שליחה בכל זאת": requests of an advisor short of time that month go out anyway
     (round_capacity_daily.short_keys skips the line). allow=false cancels it."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     if not _CAPACITY_KEY.fullmatch(body.key):
         raise HTTPException(status_code=422, detail="שורה לא תקינה")
     db = get_admin_client()
@@ -1714,7 +1721,7 @@ def set_round_capacity_override(round_id: str, body: CapacityOverrideIn, user: A
 def refresh_round_capacity(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
     """"לבדוק עכשיו": the same check as the daily one, stored and alerted the same way."""
     import round_capacity_daily
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     if rnd.get("plan_mode") != "plan":
@@ -1728,7 +1735,7 @@ def refresh_round_capacity(round_id: str, user: Annotated[dict, Depends(get_curr
 def add_setup_field_days(body: SetupFieldDaysIn, user: Annotated[dict, Depends(get_current_user)]):
     """Field days set while preparing a round (no round yet). They belong to the advisor, like
     every field day (advisor_field_days)."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     if not db.table("profiles").select("id").eq("id", body.advisor_id).eq("org_id", user["org_id"]).execute().data:
         raise HTTPException(status_code=404, detail="היועץ לא נמצא")
@@ -1753,7 +1760,7 @@ def add_setup_field_days(body: SetupFieldDaysIn, user: Annotated[dict, Depends(g
 
 @router.delete("/field-days/{field_day_id}")
 def delete_setup_field_day(field_day_id: str, user: Annotated[dict, Depends(get_current_user)], confirm_links: bool = False):
-    _require_manager(user)
+    _require_tasks_manage(user)
     return _delete_field_day(get_admin_client(), user, field_day_id, confirm_links)
 
 
@@ -1766,7 +1773,7 @@ def set_field_day_travel(field_day_id: str, body: FieldDayTravelIn, user: Annota
     """"זמן נסיעה בין פגישות" of one field day: the advisor's meetings that day keep it free around
     them when a school books in person (meeting_booking_router._travel_by_advisor_day) — live, so
     links already sent follow it at once."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     if not 0 <= body.minutes <= 180:
         raise HTTPException(status_code=422, detail="זמן נסיעה בין 0 ל־180 דקות")
     db = get_admin_client()
@@ -1804,7 +1811,7 @@ def _delete_field_day(db, user: dict, field_day_id: str, confirm_links: bool) ->
 @router.get("/field-days/{field_day_id}/impact")
 def field_day_impact(field_day_id: str, user: Annotated[dict, Depends(get_current_user)]):
     """What deleting this field day would do to sent links (asked before the delete window)."""
-    _require_manager(user)
+    _require_tasks_view(user)
     db = get_admin_client()
     row = _field_day_row(db, user, field_day_id)
     if not row:
@@ -1818,7 +1825,7 @@ def physical_check(body: PhysicalCheckIn, user: Annotated[dict, Depends(get_curr
     """The physical schools of a new round whose meeting is a combined גפן+שוטף one (by card
     service type, or the round's own type) with different גפן and שוטף advisors — the creation
     window asks, per school, which of them goes out to the school."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     if body.requirement.meeting_service_type not in (task_logic.BY_SERVICE, "gefen_current"):
         return {"schools": []}
     db = get_admin_client()
@@ -1867,7 +1874,7 @@ def plan_preview(body: PlanPreviewIn, user: Annotated[dict, Depends(get_current_
     """The "מי צריך כמה" table of a round "לפי תוכנית": per school and part, what its card plan
     puts before and inside the round, what it already had before it, what's missing from before,
     its allocation and in-person months — plus active rounds that overlap. Nothing is saved."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     _validate_dates(body.start_date, body.end_date)
     requirement = _validate_requirement(body.requirement, get_admin_client(), user["org_id"])
     db = get_admin_client()
@@ -1994,7 +2001,7 @@ def plan_preview(body: PlanPreviewIn, user: Annotated[dict, Depends(get_current_
 def refresh_round_plan(round_id: str, body: PlanRefreshIn, user: Annotated[dict, Depends(get_current_user)]):
     """"התוכנית בכרטיס השתנתה" → take these schools' numbers from their cards again (each one's
     offer/defer answer is kept; a number typed in for a part with no plan stays until the card has one)."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     if rnd.get("plan_mode") != "plan":
@@ -2019,7 +2026,7 @@ def refresh_round_plan(round_id: str, body: PlanRefreshIn, user: Annotated[dict,
 @router.get("/meeting-rules")
 def get_round_meeting_rules(user: Annotated[dict, Depends(get_current_user)]):
     """The org's rule a new round starts from (null = none yet), and whether the caller may save it."""
-    _require_manager(user)
+    _require_tasks_view(user)
     from routers.org_settings_router import _access
     db = get_admin_client()
     return {"rule": _org_rule(db, user["org_id"]), "can_edit": _access(db, user)[1]}
@@ -2028,7 +2035,7 @@ def get_round_meeting_rules(user: Annotated[dict, Depends(get_current_user)]):
 @router.post("/{round_id}/meeting-decision")
 def decide_meeting(round_id: str, body: MeetingDecisionIn, user: Annotated[dict, Depends(get_current_user)]):
     """"להחשיב?" — whether one recorded meeting of a school of the round counts, whatever its length."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     with booking_lock.booking_locks([f"round-save:{round_id}"]):
         db = get_admin_client()
         rnd = _get_round(db, user, round_id)
@@ -2052,10 +2059,12 @@ def get_membership_alerts(user: Annotated[dict, Depends(get_current_user)]):
     """The caller's open alerts on schools that left a round by themselves (polled by the Sidebar,
     which pops them up): [{notification_id, round_id, round_name, items}]. By what is still undecided,
     not by what was read — "mark all as read" never buries a decision. Never raises."""
-    if user["role"] not in ("owner", "manager"):
-        return []
     try:
         db = get_admin_client()
+        # An advisor creates rounds only with "הרשאות ניהול" → משימות; the popup decides through
+        # POST /{id}/membership-decision, which needs the manage action.
+        if not admin_access.has_admin_access(db, user, "admin_tasks_manage"):
+            return []
         rows = (
             db.table("notifications").select("id, ref_id, data").eq("recipient_id", user["id"])
             .eq("type", round_membership.NOTIFICATION_TYPE)
@@ -2086,7 +2095,7 @@ class MembershipDecisionIn(BaseModel):
 @router.post("/{round_id}/membership-decision")
 def decide_membership(round_id: str, body: MembershipDecisionIn, user: Annotated[dict, Depends(get_current_user)]):
     """The manager's answer about schools that left the round because their details changed."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     _get_round(db, user, round_id)
     with booking_lock.booking_locks([f"round-save:{round_id}"]):
@@ -2100,7 +2109,7 @@ def decide_membership(round_id: str, body: MembershipDecisionIn, user: Annotated
 @router.get("/{round_id}")
 def get_round(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
     """The round's dashboard: every school's status, the totals, and the round's tasks."""
-    _require_manager(user)
+    _require_tasks_view(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -2155,7 +2164,7 @@ def get_round(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
 
 @router.patch("/{round_id}")
 def update_round(round_id: str, body: RoundPatchIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     patch: dict = {}
@@ -2302,7 +2311,7 @@ def set_round_part_exclusions(
     meeting conditions are restamped (school_part_exclusions — progress, sends, reminders and the
     pre-check follow it), and requests their links still offer the school for those parts, not
     booked yet, are removed (_tasks_router._drop_self_scheduled_ranges). Booked meetings stay."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     if school_id not in set(rnd.get("school_ids") or []):
@@ -2350,7 +2359,7 @@ def set_round_part_exclusions(
 @router.delete("/{round_id}")
 def delete_round(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
     """Deletes the folder only: its tasks stay, just no longer in a round (FK ON DELETE SET NULL)."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     # Schools that left the round must not come back to its tasks (reminders, open links) with it gone.
@@ -2373,7 +2382,7 @@ def delete_round(round_id: str, user: Annotated[dict, Depends(get_current_user)]
 @router.post("/{round_id}/audience-preview")
 def preview_round_audience(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
     """Who the round's filter matches today vs the round's list — nothing changes until applied."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     if rnd.get("criteria") is None:
@@ -2396,7 +2405,7 @@ def preview_round_audience(round_id: str, user: Annotated[dict, Depends(get_curr
 
 @router.post("/{round_id}/audience-apply")
 def apply_round_audience(round_id: str, body: AudienceApplyIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     allowed = _org_school_ids(db, user["org_id"], body.add_ids)
@@ -2431,7 +2440,7 @@ def apply_round_audience(round_id: str, body: AudienceApplyIn, user: Annotated[d
 def get_round_conflicts(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
     """What the round's live tasks ask beyond the round and nobody decided on yet, and what was
     kept as an exception (the dashboard's "בעיות" bar). Non-critical: empty on failure."""
-    _require_manager(user)
+    _require_tasks_view(user)
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     try:
@@ -2450,7 +2459,7 @@ def get_round_conflicts(round_id: str, user: Annotated[dict, Depends(get_current
 @router.post("/{round_id}/conflicts/resolve")
 def resolve_round_conflicts(round_id: str, body: ConflictResolveIn, user: Annotated[dict, Depends(get_current_user)]):
     """Records the manager's decisions on existing conflicts; ones no longer there are ignored."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     rnd = _get_round(db, user, round_id)
     if set(body.resolutions.values()) - set(round_conflicts.DECISIONS):
@@ -2472,7 +2481,7 @@ class ExceptionRemoveIn(BaseModel):
 @router.post("/{round_id}/exceptions/remove")
 def remove_round_exception(round_id: str, body: ExceptionRemoveIn, user: Annotated[dict, Depends(get_current_user)]):
     """Ends an exception: the task follows the round again for that school (or altogether)."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     _get_round(db, user, round_id)
     with booking_lock.booking_locks([f"round-save:{round_id}"]):
@@ -2511,7 +2520,7 @@ class FieldDaysIn(BaseModel):
 def get_round_field_days(round_id: str, user: Annotated[dict, Depends(get_current_user)]):
     """Per advisor with physical schools in the round: those schools, the meeting time they need,
     a suggested number of field days, and the field days already set (inside the round's dates)."""
-    _require_manager(user)
+    _require_tasks_view(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -2584,7 +2593,7 @@ def get_round_field_days(round_id: str, user: Annotated[dict, Depends(get_curren
 
 @router.post("/{round_id}/field-days")
 def add_round_field_days(round_id: str, body: FieldDaysIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     _get_round(db, user, round_id)
     if not db.table("profiles").select("id").eq("id", body.advisor_id).eq("org_id", user["org_id"]).execute().data:
@@ -2605,7 +2614,7 @@ def add_round_field_days(round_id: str, body: FieldDaysIn, user: Annotated[dict,
 @router.delete("/{round_id}/field-days/{field_day_id}")
 def delete_round_field_day(round_id: str, field_day_id: str, user: Annotated[dict, Depends(get_current_user)],
                            confirm_links: bool = False):
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     _get_round(db, user, round_id)
     return _delete_field_day(db, user, field_day_id, confirm_links)

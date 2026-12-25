@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+import admin_access
 import call_conversations
 import school_activity
 from auth import get_current_user
@@ -1280,13 +1281,24 @@ def list_calls(
     advisor_id: str | None = None,
     include_meetings: bool = False,
 ):
-    """include_meetings: ניהול → שיחות's "שיוך לפגישה" column (ביצועים doesn't need it)."""
-    _require_manager(user)
+    """include_meetings: ניהול → שיחות's "שיוך לפגישה" column (ביצועים doesn't need it).
+    Owner/manager, or an advisor granted the שיחות or ביצועים tab (admin_access)."""
+    db = get_admin_client()
+    admin_access.require_any_admin_access(db, user, ["admin_tab_calls", "admin_tab_performance"])
     _require_span_within(date_from, date_to, _ADMIN_CALLS_MAX_SPAN_DAYS, "ניתן להציג עד שבוע אחד בכל פעם")
     result = _pull_org_calls(user["org_id"], date_from, date_to)
     org_calls = result["calls"]
     if advisor_id:
         result["calls"] = [c for c in org_calls if c["advisor_id"] == advisor_id]
+    # What was SAID in a colleague's call (AI summary / transcript) is part of
+    # "שמיעת הקלטות, קריאת סיכומים ותמלולים" — an advisor without it gets the call without
+    # its content. Their own calls keep it (they see it in אזור אישי anyway).
+    if user["role"] == "advisor" and not admin_access.has_admin_access(db, user, "admin_calls_recordings"):
+        result["calls"] = [
+            c if user["id"] in (c.get("advisor_id"), c.get("counterpart_user_id"))
+            else {**c, "ai_summary": None, "ai_transcript_available": False}
+            for c in result["calls"]
+        ]
     if include_meetings:
         # Mirrors are looked up among all the org's calls, so a colleague's linked record
         # is still found when the list is filtered to one advisor.
@@ -2310,7 +2322,7 @@ def save_call_contact(
 
 @router.get("/calls/{call_id}/transcript")
 def get_call_transcript(user: Annotated[dict, Depends(get_current_user)], call_id: str):
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_calls_recordings")
 
     for attempt in range(2):
         try:
@@ -2350,7 +2362,7 @@ def get_call_transcript(user: Annotated[dict, Depends(get_current_user)], call_i
 def get_call_recording_url(user: Annotated[dict, Depends(get_current_user)], call_id: str):
     """EXM-only: trades a call id for a short-lived signed recording URL (10 min). Voicenter
     calls have no recording pull path today — only AI transcript/summary, via the webhook."""
-    _require_manager(user)
+    admin_access.require_admin_access(get_admin_client(), user, "admin_calls_recordings")
 
     cfg = _get_integration_config(user["org_id"])
     if not cfg or not cfg.get("enabled") or cfg.get("provider") != "exm":

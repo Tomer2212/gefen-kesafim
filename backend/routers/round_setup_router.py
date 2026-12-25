@@ -14,7 +14,7 @@ import round_membership
 import task_logic
 from academic_years import DEFAULT_ACADEMIC_YEAR
 from auth import get_current_user
-from routers.rounds_router import _require_manager
+from routers.rounds_router import _require_tasks_manage, _require_tasks_view
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
@@ -65,7 +65,7 @@ def _get_draft(db, user: dict, draft_id: str) -> dict:
 
 @router.get("/drafts")
 def list_drafts(user: Annotated[dict, Depends(get_current_user)], academic_year: str = DEFAULT_ACADEMIC_YEAR):
-    _require_manager(user)
+    _require_tasks_view(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -85,7 +85,7 @@ def list_drafts(user: Annotated[dict, Depends(get_current_user)], academic_year:
 
 @router.get("/drafts/{draft_id}")
 def get_draft(draft_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_view(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -104,7 +104,7 @@ def get_draft(draft_id: str, user: Annotated[dict, Depends(get_current_user)]):
 
 @router.post("/drafts")
 def create_draft(body: DraftIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     row = {**_clean(body, user), "org_id": user["org_id"], "created_by": user["id"]}
     return get_admin_client().table("meeting_round_drafts").insert(row).execute().data[0]
 
@@ -112,7 +112,7 @@ def create_draft(body: DraftIn, user: Annotated[dict, Depends(get_current_user)]
 @router.put("/drafts/{draft_id}")
 def save_draft(draft_id: str, body: DraftIn, user: Annotated[dict, Depends(get_current_user)]):
     """409 draft_changed when someone saved it since this copy was opened."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     _get_draft(db, user, draft_id)
     query = db.table("meeting_round_drafts").update(_clean(body, user)).eq("id", draft_id).eq("org_id", user["org_id"])
@@ -128,7 +128,7 @@ def save_draft(draft_id: str, body: DraftIn, user: Annotated[dict, Depends(get_c
 
 @router.delete("/drafts/{draft_id}")
 def delete_draft(draft_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     _get_draft(db, user, draft_id)
     db.table("meeting_round_drafts").delete().eq("id", draft_id).eq("org_id", user["org_id"]).execute()
@@ -169,7 +169,7 @@ def _reason(cond: dict, school: dict, year_row: dict | None, names: dict[str, st
 @router.post("/audience-explain")
 def audience_explain(body: AudienceExplainIn, user: Annotated[dict, Depends(get_current_user)]):
     """Every active school of the org: does it answer the filter, and if not — which details don't."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     criteria = body.criteria or {}
     filtered = any(g.get("conditions") for g in criteria.get("groups") or [])
     schools, meetings, year_map, goals, letters = task_logic._fetch_schools_and_meetings(

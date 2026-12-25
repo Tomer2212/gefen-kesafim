@@ -28,6 +28,7 @@ import advisor_pending
 import advisor_pending_alerts
 import booking_requests
 import cancel_review_alerts
+import meeting_participants
 import meeting_plan
 import meeting_rounds
 import round_capacity_daily
@@ -50,6 +51,7 @@ from academic_years import DEFAULT_ACADEMIC_YEAR, resolve_inherited_year_admin
 from auth import get_current_user
 from booking_logic import get_org_mailbox_capability, format_ranges_html, format_ranges_text
 from email_resend import ResendQuotaExceeded, send_resend_email
+import admin_access
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
@@ -242,6 +244,13 @@ def _build_school_contacts(
     for role in roles:
         if role == MEETING_COORDINATOR_PARTICIPANT:
             continue
+        if role.startswith("extra_"):
+            # A card's fixed participant from its "אנשי קשר נוספים" (_effective_participant_roles).
+            ec = _extra_contact(school, role)
+            if ec and ec.get("name"):
+                contacts.append({"key": role, "name": ec["name"], "email": ec.get("email") or None,
+                                 "phone": ec.get("phone") or None, "role_label": ec.get("role") or "איש קשר נוסף"})
+            continue
         slots = _role_slots_for_school(school, role, stage_scope) if role in _CHATIVA_ROLE else [role]
         for slot in slots:
             fields = _ROLE_CONTACT_FIELDS.get(slot)
@@ -256,9 +265,58 @@ def _build_school_contacts(
     return _dedupe_contacts(contacts)
 
 
+def _extra_contact(school: dict, key: str) -> dict | None:
+    """The card's extra contact of a participant key 'extra_<i>'."""
+    try:
+        idx = int(key.split("_", 1)[1])
+    except (IndexError, ValueError):
+        return None
+    extras = school.get("extra_contacts") or []
+    return extras[idx] if 0 <= idx < len(extras) else None
+
+
+def _effective_participant_roles(cond: dict, school: dict, card_participants: dict | None) -> tuple[list[str], dict]:
+    """Who a meeting condition invites from THIS school — the one rule for the send, the pre-check
+    and the round preview. participant_source "card" ("לפי המשתתפים הקבועים בכרטיס בית הספר"):
+    the card's fixed participants of the meeting's type (meeting_participants, inherited from an
+    earlier year when this one has none), extra contacts as 'extra_<i>'; with nothing set for the
+    type — or nothing of it still on the card — the condition's participant_roles ("עדיפות 2").
+    Any other source (incl. every condition saved before this existed): participant_roles, as is.
+    Returns (roles, info) — info = {source: roles|card|fallback, missing: [names of extra
+    contacts that left the card]}."""
+    fallback = list(cond.get("participant_roles") or [])
+    if cond.get("participant_source") != "card":
+        return fallback, {"source": "roles", "missing": []}
+    items = meeting_participants.roles_for(card_participants, cond.get("meeting_service_type"))
+    roles, missing = [], []
+    for item in items or []:
+        if isinstance(item, str):
+            roles.append(item)
+        else:
+            idx = meeting_participants.resolve_extra(school, item)
+            if idx is None:
+                missing.append(item.get("name"))
+            elif f"extra_{idx}" not in roles:
+                roles.append(f"extra_{idx}")
+    if not roles:
+        return fallback, {"source": "fallback", "missing": missing}
+    return roles, {"source": "card", "missing": missing}
+
+
 def _require_manager(user: dict):
     if user["role"] not in ("owner", "manager"):
         raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+
+
+def _require_tasks_view(user: dict) -> None:
+    """ניהול → משימות (school tasks, rounds, advisors' tasks): owner/manager, or an advisor granted
+    the tab in "הרשאות ניהול" (admin_access)."""
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tab_tasks")
+
+
+def _require_tasks_manage(user: dict) -> None:
+    """Creating / sending / editing / deleting there: also "יצירה ושליחה של משימות וסבבים"."""
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tasks_manage")
 
 
 def _resolve_recipient(school: dict, recipient_role: str) -> dict:
@@ -562,7 +620,7 @@ class TemplateIn(BaseModel):
 
 @router.get("/templates")
 def list_templates(user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_view(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -586,7 +644,7 @@ def list_templates(user: Annotated[dict, Depends(get_current_user)]):
 
 @router.post("/templates")
 def create_template(body: TemplateIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -615,7 +673,7 @@ def create_template(body: TemplateIn, user: Annotated[dict, Depends(get_current_
 
 @router.delete("/templates/{template_id}")
 def delete_template(template_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -639,7 +697,7 @@ class AudienceIn(BaseModel):
 
 @router.get("/audiences")
 def list_audiences(user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_view(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -663,7 +721,7 @@ def list_audiences(user: Annotated[dict, Depends(get_current_user)]):
 
 @router.post("/audiences")
 def create_audience(body: AudienceIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -691,7 +749,7 @@ def create_audience(body: AudienceIn, user: Annotated[dict, Depends(get_current_
 
 @router.patch("/audiences/{audience_id}")
 def update_audience(audience_id: str, body: AudienceIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -719,7 +777,7 @@ def update_audience(audience_id: str, body: AudienceIn, user: Annotated[dict, De
 
 @router.delete("/audiences/{audience_id}")
 def delete_audience(audience_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -737,7 +795,7 @@ def delete_audience(audience_id: str, user: Annotated[dict, Depends(get_current_
 
 @router.get("/channel-availability")
 def get_channel_availability(user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_view(user)
     outlook = get_org_mailbox_capability(user["org_id"])
     twilio = whatsapp_twilio.get_org_twilio_connection(user["org_id"])
     return {"email_outlook": outlook["connected"], "whatsapp_twilio": twilio["connected"]}
@@ -751,7 +809,7 @@ class AdvisorExclusionsIn(BaseModel):
 def get_advisor_exclusions_default(user: Annotated[dict, Depends(get_current_user)]):
     """The org's standing "יועצים שקובעים לעצמם" list — what every new round and meeting task
     starts with (each may change it for itself)."""
-    _require_manager(user)
+    _require_tasks_view(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -770,7 +828,7 @@ def get_advisor_exclusions_default(user: Annotated[dict, Depends(get_current_use
 
 @router.put("/advisor-exclusions-default")
 def put_advisor_exclusions_default(body: AdvisorExclusionsIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     cleaned = _org_advisor_exclusions(user["org_id"], body.advisor_exclusions)
     get_admin_client().table("organizations").update({"advisor_exclusions": cleaned}).eq("id", user["org_id"]).execute()
     return {"advisor_exclusions": cleaned}
@@ -813,7 +871,7 @@ def put_twilio_settings(body: TwilioSettingsIn, user: Annotated[dict, Depends(ge
 
 @router.post("/preview")
 def preview_task(body: PreviewIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     matched = task_logic.find_matching_schools(
         user["org_id"], body.criteria.model_dump(), body.academic_year, manual_school_ids=body.manual_school_ids,
     )
@@ -843,7 +901,7 @@ def derive_success_criteria(body: DeriveSuccessIn, user: Annotated[dict, Depends
     """Powers the wizard's "מה נחשב הצלחה?" step, option (a) — auto-derive. `invertible=False`
     means the criteria isn't cleanly invertible (multi-group, or a `contains` op present) and
     the wizard must disable that option, forcing (b) custom or (c) track_success=False."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     inverted = task_logic.invert_criteria(body.criteria.model_dump())
     return {"success_criteria": inverted, "invertible": inverted is not None}
 
@@ -1052,7 +1110,7 @@ def check_contacts(body: ContactsCheckIn, user: Annotated[dict, Depends(get_curr
     meeting-scheduling tasks specifically, this coordinator check has been folded into the
     unified POST /tasks/meetings/check + TaskMeetingResolutionModal instead — this endpoint
     (and TaskContactResolutionModal) now only runs for general/non-meeting tasks."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     criteria = body.criteria.model_dump() if body.criteria else {}
     return _check_contact_problems(
         user["org_id"], criteria, body.manual_school_ids, body.recipient_role,
@@ -1081,7 +1139,7 @@ def export_missing_contacts(body: ExportMissingContactsIn, user: Annotated[dict,
     it's an indirection pointing at one of the three roles below, configured separately in
     "פרטי בית הספר" — filling in any one of the three roles gives the cascade something to
     resolve to regardless of that pointer."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     schools = db.table("schools").select("*").in_("id", body.school_ids).eq("org_id", user["org_id"]).execute().data or []
 
@@ -1120,7 +1178,7 @@ async def import_missing_contacts(user: Annotated[dict, Depends(get_current_user
     `schools`, matched by סמל מוסד (symbol) — mirrors the header-detection/per-row-error
     convention of schools_router.import_schools, but updates existing schools instead of
     creating new ones."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     if not (file.filename or "").lower().endswith((".xlsx", ".xls")):
         raise HTTPException(400, "יש להעלות קובץ Excel בלבד (.xlsx)")
 
@@ -1170,6 +1228,10 @@ class MeetingRequirementIn(BaseModel):
     duration_mode: str = "default"
     duration_minutes: int | None = None
     participant_roles: list[str] = []
+    # "roles" (missing = every condition saved before it): participant_roles for every school.
+    # "card": each school's fixed participants from its work plan; participant_roles = "עדיפות 2"
+    # for schools with none for the type (_effective_participant_roles).
+    participant_source: Literal["roles", "card"] | None = "roles"  # None (a stored null) = "roles"
     stage_scope: str | None = None  # round 8: 'tichon' | 'chativa' | 'both' — only meaningful
     # when "principal" is a participant_role and meeting_service_type != "current" (see
     # _principal_slots_for_school); ignored for non-six-year schools either way.
@@ -1816,6 +1878,14 @@ def _check_meeting_problems(
     field_exempt, field_visitors = _round_field_rules(db, org_id, round_id) if field_days is not None else (set(), {})
     round_choices = _round_advisor_choices(db, org_id, round_id)
     filter_choices = task_logic.filter_advisor_choices(criteria) if manual_school_ids is None else {}
+    # "לפי המשתתפים הקבועים בכרטיס בית הספר" — the same rule the send uses (_effective_participant_roles).
+    card_participants = (
+        {sid: v["participants"] for sid, v in meeting_participants.effective_for_schools(db, school_ids, academic_year).items()}
+        if any(r.participant_source == "card" for r in task_requirements) else {}
+    )
+    # Informational: per meeting type, the schools invited by "עדיפות 2" (nothing set on their card).
+    participants_fallback: dict[str, dict] = {}
+    participants_from_card = 0
 
     entries_by_school: dict[str, dict] = {}
     coordinator_emails: dict[str, str | None] = {}
@@ -1857,8 +1927,30 @@ def _check_meeting_problems(
         # concrete slots (tichon/chativa) per this school's stage_scope-aware resolution and
         # their own *_same_person flag — any other role stays a flat 1:1 pass-through.
         participant_roles_needed: set[str] = set()
+        req_roles: dict[int, list[str]] = {}
+        card_participant_missing: list[str] = []
+        used_card = False
         for req in meeting_requirements:
-            for role in req.participant_roles:
+            roles, info = _effective_participant_roles(
+                {"participant_source": req.participant_source, "participant_roles": req.participant_roles,
+                 "meeting_service_type": req.meeting_service_type},
+                school, card_participants.get(school["id"]),
+            )
+            req_roles[id(req)] = roles
+            for name in info["missing"]:
+                if name not in card_participant_missing:
+                    card_participant_missing.append(name)
+            if info["source"] == "card":
+                used_card = True
+            elif info["source"] == "fallback" and req.meeting_service_type in _MEETING_TYPE_LABELS:
+                fb = participants_fallback.setdefault(req.meeting_service_type, {
+                    "meeting_service_type": req.meeting_service_type, "roles": list(req.participant_roles), "schools": [],
+                })
+                if not any(x["school_id"] == school["id"] for x in fb["schools"]):
+                    fb["schools"].append({"school_id": school["id"], "school_name": school["name"]})
+            for role in roles:
+                if role.startswith("extra_"):
+                    continue  # checked below — fixable only in the card
                 if role in _CHATIVA_ROLE:
                     participant_roles_needed.update(_role_slots_for_school(school, role, _req_stage_scope(req, school)))
                 else:
@@ -1881,9 +1973,18 @@ def _check_meeting_problems(
         # Extra-contact coordinators can only be fixed in the card, so they are a non-blocking
         # notice (like opted_out) — a blocking one would hold a scheduled task back for good.
         card_only: dict[str, dict] = {}
+        # A card's fixed participant from "אנשי קשר נוספים" with no email/phone: invited, not reminded.
+        for req in meeting_requirements:
+            for role in req_roles[id(req)]:
+                ec = _extra_contact(school, role) if role.startswith("extra_") else None
+                if ec and not (ec.get("phone") if needs_phone else ec.get("email")):
+                    label = f"משתתף/ת קבוע/ה — {ec.get('role') or 'איש קשר נוסף'}"
+                    card_only.setdefault(role, {"label": label, "name": ec.get("name")})
+        if used_card:
+            participants_from_card += 1
         if not coordinator:
             for req in meeting_requirements:
-                if MEETING_COORDINATOR_PARTICIPANT not in req.participant_roles or req.meeting_service_type not in _MEETING_TYPE_LABELS:
+                if MEETING_COORDINATOR_PARTICIPANT not in req_roles[id(req)] or req.meeting_service_type not in _MEETING_TYPE_LABELS:
                     continue
                 scope = _req_stage_scope(req, school)
                 type_label = _MEETING_TYPE_LABELS[req.meeting_service_type]
@@ -2048,7 +2149,7 @@ def _check_meeting_problems(
         open_advisor_choice = any(not q["chosen"] for q in advisor_choice.values())
         if (coordinator or participants or meeting_defaults or advisor_access or coordinator_conflict
                 or coordinator_missing_contact or missing_service_type or missing_field_days or open_advisor_choice
-                or advisor_pending_types):
+                or advisor_pending_types or card_participant_missing):
             entries_by_school[school["id"]] = {
                 "school_id": school["id"], "school_name": school["name"],
                 "symbol": school.get("symbol"), "authority": school.get("authority"),
@@ -2062,6 +2163,8 @@ def _check_meeting_problems(
                 "advisor_choice": list(advisor_choice.values()) or None,
                 # Informational only (never blocks) — see card_only above.
                 "coordinator_missing_contact": coordinator_missing_contact,
+                # Informational: a fixed participant (extra contact) that left the card — not invited.
+                "card_participant_missing": card_participant_missing or None,
             }
 
     # Purely informational (never a blocking leaf) — an opted-out coordinator is added even to
@@ -2127,7 +2230,10 @@ def _check_meeting_problems(
             c["advisor_name"] = names.get(c["advisor_id"]) or ""
     blocking_count = sum(1 for r in results if _has_blocking_meeting_problem(r))
     return {"schools": results, "total_schools": len(matched), "ok_schools": len(matched) - blocking_count,
-            "self_scheduled": self_scheduled}
+            "self_scheduled": self_scheduled,
+            # "לפי כרטיס בית הספר": who goes by "עדיפות 2" (informational, never blocks).
+            "participants_fallback": list(participants_fallback.values()),
+            "participants_from_card": participants_from_card}
 
 
 class RoundRequestsPreviewIn(BaseModel):
@@ -2150,7 +2256,7 @@ def round_requests_preview(body: RoundRequestsPreviewIn, user: Annotated[dict, D
     each school — the very send path (_queue_messages_for_schools, preview mode) on a task that
     isn't created yet, prepared and stamped like create_task does. Nothing is written, no link
     is minted, nothing is sent. Schools outside the round are dropped (404 for another org's round)."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     org_id = user["org_id"]
     db = get_admin_client()
     members = _round_member_ids(db, org_id, body.round_id)
@@ -2181,7 +2287,7 @@ def round_requests_preview(body: RoundRequestsPreviewIn, user: Annotated[dict, D
 def check_meetings(body: MeetingsCheckIn, user: Annotated[dict, Depends(get_current_user)]):
     """Pre-creation check, driven by TaskMeetingResolutionModal in the task-creation wizard.
     See _check_meeting_problems for the actual problem-detection logic."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     criteria = body.criteria.model_dump() if body.criteria else {}
     return _check_meeting_problems(
         user["org_id"], criteria, body.manual_school_ids, body.meeting_requirements,
@@ -2203,7 +2309,7 @@ def check_task_meeting_problems(task_id: str, user: Annotated[dict, Depends(get_
     """Live re-check of an already-created meeting-scheduling task's current problems — used
     by the 'בעיות' screen opened from a red task-card badge or a task_send_problems
     notification (see has_meeting_send_problems / _try_activate_scheduled_task)."""
-    _require_manager(user)
+    _require_tasks_view(user)
     db = get_admin_client()
     task_row = db.table("org_tasks").select("*").eq("id", task_id).eq("org_id", user["org_id"]).execute().data
     if not task_row:
@@ -2231,7 +2337,7 @@ def get_task_advisor_choice_questions(task_id: str, user: Annotated[dict, Depend
     was added to its card. Meeting tasks: _check_meeting_problems' advisor_choice; a general task
     with {booking_link}: _check_contact_problems' (its plain link). Answers are saved through
     PATCH /{task_id}/meeting-overrides/{school_id}."""
-    _require_manager(user)
+    _require_tasks_view(user)
     db = get_admin_client()
     task = _get_task_or_404(db, task_id, user["org_id"])
     year = task.get("academic_year") or DEFAULT_ACADEMIC_YEAR
@@ -2277,7 +2383,7 @@ def set_task_meeting_override(
     creation instead. Also saves which of a school's several card advisors of a type a meeting is
     for (advisor_choice_key + advisor_ids, only advisors on that card list), and remembers it on
     the task's round."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     is_advisor_choice = body.advisor_choice_key is not None
     if is_advisor_choice:
         part, _, scope = body.advisor_choice_key.partition("@")
@@ -2372,7 +2478,7 @@ def set_task_advisor_exclusions(
     and the pre-check follow it at once; the requests its links still offer for excluded advisors
     are removed (_drop_self_scheduled_ranges). The audience (matched_school_ids) is unchanged: a
     school left with nothing to ask counts as done (task_logic.expand_for_school_detail)."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     task = _get_task_or_404(db, task_id, user["org_id"])
     if not task.get("is_meeting_task"):
@@ -2432,7 +2538,7 @@ def export_missing_meetings(body: ExportMissingMeetingsIn, user: Annotated[dict,
     """Excel export of the TaskMeetingResolutionModal's unified problem list — one row per
     issue (a school can appear more than once if it has several gaps), mirrors
     export_missing_contacts' pattern."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     wb = Workbook()
     ws = wb.active
     ws.title = "בעיות תיאום פגישה"
@@ -2499,6 +2605,11 @@ def _prepare_meeting_conditions(success_criteria: dict | None, org_id: str, advi
                 if c.get("start_grid_minutes") is not None and c["start_grid_minutes"] not in slot_policy.START_GRID_OPTIONS:
                     raise HTTPException(status_code=422, detail="ערך לא תקין בשאלה \"שעת התחלה של הפגישה\"")
                 c["ask_advisor_choice"] = True  # see MeetingRequirementIn.ask_advisor_choice
+                if c.get("participant_source") not in (None, "roles", "card"):
+                    raise HTTPException(status_code=422, detail="ערך לא תקין בשאלה \"משתתפים מצד בית הספר\"")
+                if c.get("participant_source") == "card" and not c.get("participant_roles"):
+                    # "עדיפות 2" is what a school with no fixed participants for the type gets.
+                    raise HTTPException(status_code=422, detail="יש לבחור את מי להזמין בבתי ספר שלא הוגדרו להם משתתפים קבועים")
                 if c.get("use_field_days"):
                     c["meeting_type"] = "physical"  # field days are for in-person meetings only
                 if c.get("meeting_service_type") == task_logic.BY_SERVICE:
@@ -2610,7 +2721,7 @@ def create_task(body: TaskCreateIn, user: Annotated[dict, Depends(get_current_us
     BEFORE this endpoint is called, so by the time we get here the manager has already
     resolved/skipped/completed missing contacts — this endpoint doesn't need to know about
     that flow, it just queues to whatever final audience it's given."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     client_request_id = str(body.client_request_id) if body.client_request_id else None
     existing = _task_by_client_request_id(user["org_id"], client_request_id)
     if existing:
@@ -2759,7 +2870,7 @@ def list_tasks(
     column `.eq()`/range chains or (for `channel`, nested inside the message_config JSONB) a
     post-fetch Python filter over the single already org-scoped result set — never a per-row
     query loop."""
-    _require_manager(user)
+    _require_tasks_view(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -2866,7 +2977,7 @@ def opt_out_task_contact(body: TaskOptOutIn):
 
 @router.get("/{task_id}")
 def get_task(task_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_view(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
@@ -2998,7 +3109,7 @@ def get_task(task_id: str, user: Annotated[dict, Depends(get_current_user)]):
 
 @router.patch("/{task_id}")
 def patch_task(task_id: str, body: TaskPatchIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     task = _get_task_or_404(db, task_id, user["org_id"])
     patch = {}
@@ -3020,7 +3131,7 @@ def patch_task(task_id: str, body: TaskPatchIn, user: Annotated[dict, Depends(ge
 
 @router.delete("/{task_id}")
 def delete_task(task_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     _get_task_or_404(db, task_id, user["org_id"])
     db.table("org_tasks").delete().eq("id", task_id).eq("org_id", user["org_id"]).execute()
@@ -3155,6 +3266,13 @@ _RICH_EMAIL_STYLES = {
     "mark": "padding: 0 2px;",
 }
 _VOID_TAGS = {"br", "hr", "img", "input", "col"}
+_RGB_RE = re.compile(r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*[\d.]+\s*)?\)")
+_HEX_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
+
+
+def _rgb_to_hex(style: str) -> str:
+    """The browser stores picked colours as rgb(r, g, b), which not every Outlook version reads."""
+    return _RGB_RE.sub(lambda m: "#%02x%02x%02x" % tuple(min(int(v), 255) for v in m.groups()), style)
 
 
 class _RichEmailRewriter(HTMLParser):
@@ -3172,11 +3290,25 @@ class _RichEmailRewriter(HTMLParser):
     def _emit_start(self, tag, attrs, self_closing=False):
         attrs = dict(attrs)
         base = _RICH_EMAIL_STYLES.get(tag, "")
+        if tag == "mark":
+            # A highlight goes out as a <span> with its background: Outlook (Word renderer) and
+            # Exchange drop <mark>, so the highlight vanished there (2026-12-25, גפני שלו).
+            tag = "span"
+            color = (attrs.pop("data-color", None) or "").strip()
+            own_style = attrs.get("style") or ""
+            if "background" not in own_style:
+                bg = color if _HEX_RE.match(color) else "#fef08a"
+                attrs["style"] = f"background-color: {bg};" + (f" {own_style}" if own_style else "")
         if tag == "ul" and attrs.get("data-type") == "taskList":
             base = "margin: 4px 0 8px 0; padding: 0; list-style: none;"
         if tag == "div" and attrs.get("data-task-checked") == "true":
             base = "color: #94a3b8; text-decoration: line-through;"
-        own = (attrs.pop("style", None) or "").strip()
+        if tag == "div" and attrs.get("data-type") == "signature":
+            # The sender's signature (NoteEmailComposer): set apart by a light line, like Outlook.
+            base = "margin-top: 12px; padding-top: 8px; border-top: 1px solid #cbd5e1;"
+        own = _rgb_to_hex((attrs.pop("style", None) or "").strip())
+        # "color: inherit" (TipTap's highlight) isn't understood by every email client.
+        own = re.sub(r"(?:^|(?<=;))\s*color\s*:\s*inherit\s*;?", "", own).strip()
         style = " ".join(x for x in (base, own + (";" if own and not own.endswith(";") else "")) if x)
         attrs.pop("class", None)
         attrs.pop("data-task-checked", None)
@@ -3225,7 +3357,7 @@ class _RichEmailRewriter(HTMLParser):
             self._task_stack.pop()
         if tag == "li":
             self._pending_mark = None
-        self.out.append(f"</{tag}>")
+        self.out.append(f"</{'span' if tag == 'mark' else tag}>")
 
     def handle_data(self, data):
         if not self._skip_depth:
@@ -3448,6 +3580,7 @@ def _build_meeting_ranges(
     advisor_map: dict[str, list[str]], duration_row: dict, school_overrides: dict | None = None,
     field_days: dict[str, list[str]] | None = None, field_exempt: set[str] | None = None,
     field_visitors: list[str] | None = None, advisor_choices: dict | None = None,
+    card_participants: dict | None = None,
 ) -> list[dict] | None:
     """Structured, per-meeting-requirement booking link for 'קביעת פגישות' tasks (round 5) —
     mirrors schools_router.send_direct_coordination_request's ranges_data construction
@@ -3505,7 +3638,9 @@ def _build_meeting_ranges(
                     continue
                 duration_minutes = 60
 
-        roles = c.get("participant_roles") or []
+        # The school's own fixed participants when the condition asks "לפי כרטיס בית הספר"
+        # (card_participants = meeting_participants of this school, inherited across years).
+        roles, participants_info = _effective_participant_roles(c, school, card_participants)
         stage_scope = task_logic.effective_stage_scope(c, school)
         # Round 16 — "separate" builds TWO independent ranges (one per principal) instead of one
         # merged range with both principals as participants, mirroring StageScopeModal.jsx's
@@ -3579,6 +3714,10 @@ def _build_meeting_ranges(
                     range_start, range_end = range_segments[0]["start_date"], range_segments[-1]["end_date"]
 
             participants = _build_school_contacts(school, roles, split_scope, service_type)
+            if not participants and participants_info["source"] == "card":
+                # Nobody of the card's fixed participants can be invited any more (e.g. the card
+                # changed after a scheduled task was checked): "עדיפות 2", never a silently dropped meeting.
+                participants = _build_school_contacts(school, list(c.get("participant_roles") or []), split_scope, service_type)
             if not participants:
                 continue
 
@@ -3917,6 +4056,12 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
     round_choices = _round_advisor_choices(db, task.get("org_id"), task.get("round_id")) if needs_booking_link else {}
     filter_choices = _task_filter_choices(task) if needs_booking_link else {}
     access_map = _access_advisor_map(db, school_ids) if needs_booking_link and not meeting_conditions else {}
+    # "לפי המשתתפים הקבועים בכרטיס בית הספר" — each school's fixed participants (one query; a
+    # failure fails the send rather than quietly inviting everyone by "עדיפות 2").
+    card_participants = (
+        {sid: v["participants"] for sid, v in meeting_participants.effective_for_schools(db, school_ids, academic_year).items()}
+        if needs_booking_link and any(c.get("participant_source") == "card" for c in meeting_conditions) else {}
+    )
     # What each school already booked — a reminder's link asks only for what's still missing.
     booked = _booked_meetings_for_send(task, org_id, school_ids) if needs_booking_link and meeting_conditions else None
     # A task of a round "לפי תוכנית": each school is asked its own number of meetings, each with its dates.
@@ -4063,7 +4208,7 @@ def _queue_messages_for_schools(db, task: dict, org_id: str, school_ids: list[st
                 school, school_conditions,
                 advisor_map.get(school["id"], {}), duration_map.get(school["id"], {}),
                 meeting_overrides.get(school["id"]), field_days, field_exempt, field_visitors.get(school["id"]),
-                school_choices,
+                school_choices, card_participants.get(school["id"]),
             )
             caps = (meeting_overrides.get(school["id"]) or {}).get("request_caps")
             if ranges_data and caps:
@@ -4442,7 +4587,7 @@ def _send_in_background(task: dict, org_id: str, school_ids: list[str],
 
 @router.post("/{task_id}/send")
 def send_task_bulk(task_id: str, body: SendIn, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     task = _get_task_or_404(db, task_id, user["org_id"])
     scheduled_at = _parse_dt(body.scheduled_at)
@@ -4525,7 +4670,7 @@ def retry_failed_messages(task_id: str, user: Annotated[dict, Depends(get_curren
     a second email. Per recipient only the latest failed row is retried, and only when no other
     message of this task reached that recipient; schools that already meet the task's success
     condition are left alone. Sending runs in the background (_drain_task_messages)."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     task = _get_task_or_404(db, task_id, user["org_id"])
     _require_open_round(db, task, user["org_id"])
@@ -4560,7 +4705,7 @@ def retry_failed_messages(task_id: str, user: Annotated[dict, Depends(get_curren
 
 @router.post("/{task_id}/schools/{school_id}/send")
 def send_task_single(task_id: str, school_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     task = _get_task_or_404(db, task_id, user["org_id"])
     if school_id not in set(task.get("matched_school_ids") or []):
@@ -4659,7 +4804,7 @@ def put_school_contact_info(task_id: str, school_id: str, body: ContactInfoIn, u
     resolves to on this school — needed because 'meeting_coordinator' is an indirection (it
     points at a *different* fixed role per school), so the missing-contact modal can't know
     which schools.<role>_email/<role>_phone column to write to without asking the backend."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     task = _get_task_or_404(db, task_id, user["org_id"])
     school_rows = db.table("schools").select("*").eq("id", school_id).eq("org_id", user["org_id"]).execute().data or []
@@ -4717,7 +4862,7 @@ def put_task_school_note(task_id: str, school_id: str, body: TaskSchoolNoteIn, u
     """Upserts per-(task, school) free-text notes and/or excluded-email addresses. Both fields
     share one row (org_task_school_notes) since they're both small per-task-per-school
     manager-entered annotations — only the fields provided in the body are updated."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     _get_task_or_404(db, task_id, user["org_id"])
     patch = {"task_id": task_id, "school_id": school_id, "updated_by": user["id"], "updated_at": "now()"}
@@ -4739,7 +4884,7 @@ def put_broadcast_skip(task_id: str, school_id: str, body: BroadcastSkipIn, user
     """Sets (or clears, mode=None) a per-(task, school) exclusion from broadcast reminder sends.
     Separate from PUT .../note so a NULL can be written explicitly. Purely about reminder
     delivery — never affects task progress/completion."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     if body.mode not in (None, "once", "until", "forever"):
         raise HTTPException(status_code=422, detail="ערך לא חוקי")
     until_val = None
@@ -4777,8 +4922,8 @@ def filter_task_schools(task_id: str, body: TaskSchoolFilterIn, user: Annotated[
     exactly as-is (same evaluate_tree pass over every org school) and intersects the result with
     this task's own matched_school_ids — no duplicated evaluation logic, no per-school-in-a-loop
     queries beyond what find_matching_schools already does for a single compute_task_progress-
-    equivalent call."""
-    _require_manager(user)
+    equivalent call. A read (POST only for the criteria body) — open to view-only access too."""
+    _require_tasks_view(user)
     db = get_admin_client()
     task = _get_task_or_404(db, task_id, user["org_id"])
     matched_ids = set(task.get("matched_school_ids") or [])
@@ -4793,7 +4938,7 @@ def filter_task_schools(task_id: str, body: TaskSchoolFilterIn, user: Annotated[
 def pin_task(task_id: str, user: Annotated[dict, Depends(get_current_user)]):
     """Personal per-manager pin (task_pins) — floats a task to the very top of the redesigned
     Tasks table regardless of its status tier, visible only to the manager who pinned it."""
-    _require_manager(user)
+    _require_tasks_view(user)
     db = get_admin_client()
     _get_task_or_404(db, task_id, user["org_id"])
     db.table("task_pins").upsert({"task_id": task_id, "user_id": user["id"]}, on_conflict="task_id,user_id").execute()
@@ -4802,7 +4947,7 @@ def pin_task(task_id: str, user: Annotated[dict, Depends(get_current_user)]):
 
 @router.delete("/{task_id}/pin")
 def unpin_task(task_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    _require_manager(user)
+    _require_tasks_view(user)
     db = get_admin_client()
     db.table("task_pins").delete().eq("task_id", task_id).eq("user_id", user["id"]).execute()
     return {"ok": True}
@@ -4825,7 +4970,7 @@ async def upload_task_attachment(
     Hebrew (routine in this app) produces. The real filename is returned separately in the
     response and threaded through as message_config.attachment_keys' own {key, filename} shape
     (see _send_message_now) instead of being embedded in the storage path."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
 
     run_dir = Path(tempfile.mkdtemp(prefix="task_attachment_"))
@@ -5297,6 +5442,14 @@ def recompute_tasks_progress(request: Request):
             logger.info("recompute_tasks_progress: overdue status alerts %s", overdue)
     except Exception as exc:
         logger.warning("recompute_tasks_progress: overdue status alerts failed (non-fatal): %s", exc)
+    # Daily "שעון נוכחות" reminder for past days of the month (opt-in per org; attendance_reminders.py) — non-fatal.
+    try:
+        import attendance_reminders
+        attendance = attendance_reminders.run_attendance_reminders(get_admin_client())
+        if attendance.get("sent") or attendance.get("failed_orgs"):
+            logger.info("recompute_tasks_progress: attendance reminders %s", attendance)
+    except Exception as exc:
+        logger.warning("recompute_tasks_progress: attendance reminders failed (non-fatal): %s", exc)
     # "יועץ מלווה טרם הוגדר" daily alert to owners/managers (always on; advisor_pending_alerts.py) — non-fatal.
     try:
         pending = advisor_pending_alerts.run_advisor_pending_alerts(get_admin_client())
@@ -5398,7 +5551,7 @@ def retry_task_now(task_id: str, user: Annotated[dict, Depends(get_current_user)
     problems — called right after the manager fixes the underlying issue via the 'בעיות' screen,
     so they don't have to wait for the next cron tick even though the scheduled time already
     passed. No-op (returns current state) if the task isn't in 'scheduled' status."""
-    _require_manager(user)
+    _require_tasks_manage(user)
     db = get_admin_client()
     task_row = db.table("org_tasks").select("*").eq("id", task_id).eq("org_id", user["org_id"]).execute().data
     if not task_row:

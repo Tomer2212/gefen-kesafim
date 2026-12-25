@@ -97,8 +97,78 @@ function participantRoleLabel(opt, serviceType) {
 // only, or a manager could never express "only the תיכון secretary" for that participant.
 export function needsStageScope(cond) {
   return cond.meeting_service_type && cond.meeting_service_type !== "current"
-    && (cond.participant_roles || []).some(r => ["principal", "secretary", "finance_contact", "meeting_coordinator"].includes(r));
+    && (cond.participant_source === "card"  // a school's card may name any of them
+      || (cond.participant_roles || []).some(r => ["principal", "secretary", "finance_contact", "meeting_coordinator"].includes(r)));
 }
+// "משתתפים מצד בית הספר": "card" = each school's fixed participants from its work plan
+// (tasks_router._effective_participant_roles), participant_roles = "עדיפות 2" for schools with none
+// for the type; "roles" = the same roles everywhere. A condition saved before the choice existed has
+// roles and no source = "roles".
+export const PARTICIPANT_SOURCE_OPTIONS = [
+  { value: "card", label: "לפי המשתתפים הקבועים בכרטיס בית הספר",
+    hint: "כל בית ספר יוזמן לפי מי שהוגדר בתוכנית העבודה שלו לסוג הפגישה הזה" },
+  { value: "roles", label: "אותם תפקידים לכל בתי הספר", hint: "בוחרים כאן תפקידים, והם יוזמנו מכל בית ספר" },
+];
+export function participantSource(cond) {
+  return cond.participant_source || ((cond.participant_roles || []).length ? "roles" : null);
+}
+function ParticipantsQuestion({ cond, onChange, showErrors, labelClassName, legend }) {
+  const source = participantSource(cond);
+  const roles = cond.participant_roles || [];
+  const missingSource = showErrors && !source;
+  const missingRoles = showErrors && source && roles.length === 0;
+  return (
+    <fieldset className="flex flex-col gap-1.5">
+      <legend className={labelClassName}>{legend} <span className="text-red-600">(שדה חובה)</span></legend>
+      <div className={`flex flex-wrap gap-2 ${missingSource ? "border border-red-400 rounded-lg p-1.5 -m-1.5" : ""}`}>
+        {PARTICIPANT_SOURCE_OPTIONS.map(opt => (
+          <button key={opt.value} type="button" aria-pressed={source === opt.value} title={opt.hint}
+            onClick={() => onChange({ participant_source: opt.value })}
+            className={`text-sm px-3 py-1.5 rounded-lg border transition-colors ${
+              source === opt.value ? "bg-blue-600 border-blue-600 text-white font-semibold" : "border-black text-black hover:bg-slate-50"}`}>
+            {opt.label}
+          </button>
+        ))}
+      </div>
+      {source === "card" && (
+        <p className="text-xs text-slate-600">
+          כל בית ספר יוזמן לפי מי שהוגדר בתוכנית העבודה שלו (בכרטיס בית הספר) לסוג הפגישה הזה. לפני השליחה תוצג רשימה של בתי הספר שאין להם הגדרה.
+        </p>
+      )}
+      {source && (
+        <>
+          <p className="text-xs font-medium text-black mt-1">
+            {source === "card"
+              ? <>עדיפות 2 — בבתי ספר שלא הוגדרו להם משתתפים קבועים לפגישה הזו, הזמן את:</>
+              : "הזמן מכל בית ספר את:"}
+          </p>
+          <div className={`flex flex-wrap gap-2 ${missingRoles ? "border border-red-400 rounded-lg p-1.5 -m-1.5" : ""}`}>
+            {PARTICIPANT_ROLE_OPTIONS.map(opt => {
+              const checked = roles.includes(opt.value);
+              return (
+                <label key={opt.value} className="relative group flex items-center gap-1.5 text-sm border border-black rounded-lg px-2.5 py-1.5 cursor-pointer hover:bg-slate-50">
+                  <input type="checkbox" checked={checked}
+                    onChange={() => onChange({
+                      participant_source: source,
+                      participant_roles: checked ? roles.filter(r => r !== opt.value) : [...roles, opt.value],
+                    })}
+                    className="w-3.5 h-3.5 rounded accent-blue-600" />
+                  <span>{participantRoleLabel(opt, cond.meeting_service_type)}</span>
+                  {opt.tooltip && (
+                    <span className="pointer-events-none absolute -top-7 right-0 opacity-0 group-hover:opacity-100 transition-opacity bg-amber-400 text-amber-950 text-[11px] font-medium px-2 py-1 rounded-md shadow-lg whitespace-nowrap z-10">
+                      {opt.tooltip}
+                    </span>
+                  )}
+                </label>
+              );
+            })}
+          </div>
+        </>
+      )}
+    </fieldset>
+  );
+}
+
 // Up to 5 hours — a combined "גפן+שוטף" meeting is the sum of two lengths.
 // The booking questions of a "פגישה" card that a round doesn't answer — who attends, extra times,
 // "יומן יעיל". Shared by the full card below and the "צור משימה לסבב" window (TaskCreateWizard).
@@ -106,29 +176,8 @@ export function needsStageScope(cond) {
 export function MeetingBookingQuestions({ cond, onChange, idPrefix, showErrors = false, labelClassName = "text-xs font-medium text-black", labels = {} }) {
   return (
     <>
-      <fieldset className="flex flex-col gap-1.5">
-        <legend className={labelClassName}>{labels.participants || "משתתפים מצד בית הספר"}</legend>
-        <div className={`flex flex-wrap gap-2 ${showErrors && (cond.participant_roles || []).length === 0 ? "border border-red-400 rounded-lg p-1.5 -m-1.5" : ""}`}>
-          {PARTICIPANT_ROLE_OPTIONS.map(opt => {
-            const checked = (cond.participant_roles || []).includes(opt.value);
-            return (
-              <label key={opt.value} className="relative group flex items-center gap-1.5 text-sm border border-black rounded-lg px-2.5 py-1.5 cursor-pointer hover:bg-slate-50">
-                <input type="checkbox" checked={checked}
-                  onChange={() => onChange({
-                    participant_roles: checked ? (cond.participant_roles || []).filter(r => r !== opt.value) : [...(cond.participant_roles || []), opt.value],
-                  })}
-                  className="w-3.5 h-3.5 rounded accent-blue-600" />
-                <span>{participantRoleLabel(opt, cond.meeting_service_type)}</span>
-                {opt.tooltip && (
-                  <span className="pointer-events-none absolute -top-7 right-0 opacity-0 group-hover:opacity-100 transition-opacity bg-amber-400 text-amber-950 text-[11px] font-medium px-2 py-1 rounded-md shadow-lg whitespace-nowrap z-10">
-                    {opt.tooltip}
-                  </span>
-                )}
-              </label>
-            );
-          })}
-        </div>
-      </fieldset>
+      <ParticipantsQuestion cond={cond} onChange={onChange} showErrors={showErrors} labelClassName={labelClassName}
+        legend={labels.participants || "משתתפים מצד בית הספר"} />
 
       <fieldset className="flex flex-col gap-1.5">
         <legend className={labelClassName}>
@@ -188,6 +237,7 @@ export function isMeetingDateSegmentsComplete(cond) {
 export function isMeetingRequirementComplete(cond, hasSixYearSchool = true) {
   return !!(
     cond.meeting_service_type && isMeetingDateSegmentsComplete(cond) && (cond.participant_roles || []).length > 0 &&
+    !!participantSource(cond) &&
     (cond.meeting_service_type !== BY_SERVICE || cond.gefen_current_split) &&
     (!needsStageScope(cond) || !hasSixYearSchool || cond.stage_scope) &&
     cond.allow_time_range_search !== null && cond.allow_time_range_search !== undefined &&

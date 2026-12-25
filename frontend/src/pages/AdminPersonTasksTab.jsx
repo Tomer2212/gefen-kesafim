@@ -15,7 +15,7 @@ const COL_STORAGE_KEY = "admin_person_tasks_col_visible";
 
 // "אנשי הארגון" sub-tab of ניהול -> משימות — same table/filter/pin/expand conventions as the
 // school-tasks tab, reused via the generic ColumnFilterButton/ColumnPickerButton components.
-export default function AdminPersonTasksTab() {
+export default function AdminPersonTasksTab({ canManage = true }) {
   const { openTask } = useTasks();
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -54,6 +54,7 @@ export default function AdminPersonTasksTab() {
         <div className="flex items-center gap-2">
           <AcademicYearSelector value={academicYear} onChange={setAcademicYear} />
           <ColumnPickerButton colVisible={colVisible} setColVisible={setColVisible} size="md" columns={ALL_PERSON_TASK_COLUMNS} storageKey={COL_STORAGE_KEY} />
+          {canManage && (
           <button
             type="button"
             onClick={() => setChoosingType(true)}
@@ -61,6 +62,7 @@ export default function AdminPersonTasksTab() {
           >
             + יצירת משימה חדשה
           </button>
+          )}
         </div>
       </div>
 

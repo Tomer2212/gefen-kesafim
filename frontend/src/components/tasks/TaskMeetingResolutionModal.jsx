@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import axios from "axios";
+import { ParticipantsFallbackList } from "./participantsFallback";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { MEETING_SERVICE_TYPE_LABELS, formatDateDMY } from "./taskShared";
 import { DURATION_OPTIONS, formatDuration } from "./ConditionGroupsEditor";
@@ -622,6 +623,12 @@ export default function TaskMeetingResolutionModal({
               {` (${result.self_scheduled.slice(0, 8).map(s => s.school_name).join(", ")}${result.self_scheduled.length > 8 ? "..." : ""}).`}
             </p>
           )}
+          {!checking && result?.participants_fallback?.length > 0 && (
+            <div className="bg-slate-50 rounded-lg px-3 py-2 space-y-1">
+              <p className="text-slate-700">לתשומת לב (לא חוסם): בתי ספר בלי משתתפים קבועים בכרטיס יוזמנו לפי עדיפות 2.</p>
+              <ParticipantsFallbackList groups={result.participants_fallback} />
+            </div>
+          )}
           {checking ? (
             <p role="status" className="text-slate-500">בודק...</p>
           ) : !result ? (
@@ -724,6 +731,15 @@ export default function TaskMeetingResolutionModal({
                             {school.capacity_short.map(c => (
                               <p key={`${c.advisor_id}|${c.month}|${c.kind}`} className="text-xs text-slate-600">
                                 <b>לתשומת לב:</b> ל{c.advisor_name || "יועץ"} חסר זמן ב{MONTH_NAMES[c.month] || c.month}{c.kind === "physical" ? " (פגישות פיזיות)" : ""}. הבקשה לבית הספר הזה לא תישלח עד שתאשרו בלוח הסבב, באזור "שעות ליועצים". זו הערה בלבד ואינה חוסמת את יצירת המשימה.
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                        {school.card_participant_missing && (
+                          <div className="bg-slate-50 rounded-lg border border-slate-200 p-3 space-y-1">
+                            {school.card_participant_missing.map(name => (
+                              <p key={name} className="text-xs text-slate-600">
+                                <b>לתשומת לב:</b> {name} מוגדר/ת כמשתתף/ת קבוע/ה בתוכנית העבודה, אבל כבר לא מופיע/ה באנשי הקשר של הכרטיס, ולכן לא יוזמן/תוזמן. אפשר לעדכן בכרטיס בית הספר, בתוכנית העבודה. זו הערה בלבד ואינה חוסמת את יצירת המשימה.
                               </p>
                             ))}
                           </div>

@@ -17,7 +17,8 @@ function weekday(iso) {
 // refreshKey: the round's updated_at — a round edit (physical schools, who visits) reloads this.
 // onData / onError: every (re)load is reported to the dashboard, so its physical-task buttons know
 // at once whether field days are missing, without a request of their own on click.
-export default function RoundFieldDays({ roundId, exemptIds = [], onExemptChange, refreshKey, onData, onError }) {
+// readOnly: view-only access to the round ("הרשאות ניהול") — the board without its controls.
+export default function RoundFieldDays({ readOnly = false, roundId, exemptIds = [], onExemptChange, refreshKey, onData, onError }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [draftDay, setDraftDay] = useState({}); // {advisor_id: "YYYY-MM-DD"}
@@ -92,8 +93,8 @@ export default function RoundFieldDays({ roundId, exemptIds = [], onExemptChange
                 <span className="text-slate-500">
                   <b className="text-slate-700">{a.name}</b> — הוסר/ה מימי השטח (לא מגיע/ה לבתי הספר; צריך/ה רק להיות פנוי/ה בזמן הפגישה)
                 </span>
-                <button type="button" disabled={busyId === a.advisor_id} onClick={() => setExempt(a.advisor_id, false)}
-                  className="text-xs text-blue-600 hover:underline whitespace-nowrap">החזר לימי השטח</button>
+                {!readOnly && <button type="button" disabled={busyId === a.advisor_id} onClick={() => setExempt(a.advisor_id, false)}
+                  className="text-xs text-blue-600 hover:underline whitespace-nowrap">החזר לימי השטח</button>}
               </div>
             );
           }
@@ -105,7 +106,7 @@ export default function RoundFieldDays({ roundId, exemptIds = [], onExemptChange
                   <span className="text-xs text-slate-600">
                     {a.schools.length} בתי ספר פיזיים · {Math.round(a.minutes / 6) / 10} שעות פגישות שעוד לא נקבעו · מומלץ {a.suggested_days} ימים · הוגדרו {a.days.length}
                   </span>
-                  {a.advisor_id !== "__none__" && (
+                  {!readOnly && a.advisor_id !== "__none__" && (
                     <button type="button" disabled={busyId === a.advisor_id} onClick={() => setExempt(a.advisor_id, true)}
                       aria-label={`הסרת ${a.name} מימי השטח`}
                       className="text-xs px-2 py-1 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-50 whitespace-nowrap">
@@ -123,11 +124,11 @@ export default function RoundFieldDays({ roundId, exemptIds = [], onExemptChange
                   {a.days.map(d => (
                     <span key={d.id} className="inline-flex items-center gap-1 text-xs bg-violet-50 text-violet-800 rounded-full px-2 py-1">
                       יום {weekday(d.day)} <bdi>{formatDateDMY(d.day)}</bdi>
-                      <button type="button" aria-label={`הסרת יום השטח ${formatDateDMY(d.day)}`} disabled={busyId === d.id}
-                        onClick={() => setDeleting({ id: d.id, day: d.day, name: a.name })} className="text-violet-500 hover:text-red-600">✕</button>
+                      {!readOnly && <button type="button" aria-label={`הסרת יום השטח ${formatDateDMY(d.day)}`} disabled={busyId === d.id}
+                        onClick={() => setDeleting({ id: d.id, day: d.day, name: a.name })} className="text-violet-500 hover:text-red-600">✕</button>}
                     </span>
                   ))}
-                  <span className="flex items-end gap-1.5">
+                  {!readOnly && <span className="flex items-end gap-1.5">
                     <span className="flex flex-col gap-0.5">
                       <label htmlFor={`field-day-${a.advisor_id}`} className="text-[11px] text-slate-500">הוספת יום</label>
                       <DirectStyleDateInput id={`field-day-${a.advisor_id}`} value={draftDay[a.advisor_id] || ""}
@@ -135,7 +136,7 @@ export default function RoundFieldDays({ roundId, exemptIds = [], onExemptChange
                     </span>
                     <button type="button" disabled={!draftDay[a.advisor_id] || busyId === a.advisor_id} onClick={() => addDay(a.advisor_id)}
                       className="text-xs px-3 py-1.5 rounded-lg bg-blue-600 text-white disabled:opacity-40">הוסף</button>
-                  </span>
+                  </span>}
                 </div>
               )}
             </div>
