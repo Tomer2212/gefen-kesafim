@@ -3,7 +3,7 @@
 // Also the few school-field option lists they need, which AdminPage uses too.
 import { MINISTRY_STAGE_OPTIONS, MINISTRY_STAGE_OTHER } from "../../constants/ministryStages";
 import { DISTRICT_OPTIONS } from "../../constants/clientEntities";
-import { CLIENT_STATUS_OPTIONS, FINANCE_SOFTWARE_OPTIONS, SERVICE_TYPE_OPTIONS } from "../admin/schoolFieldColumns";
+import { CLIENT_STATUS_OPTIONS, FINANCE_SOFTWARE_OPTIONS, FUNDING_METHOD_OPTIONS, SERVICE_TYPE_OPTIONS } from "../admin/schoolFieldColumns";
 import { PROFILE_OTHER, PROFILE_SELECT_KEYS, profileOptions } from "../../constants/schoolProfileFields";
 import { GRADE_ORDER } from "../../constants/gradeLevels";
 
@@ -127,6 +127,8 @@ export const IMPORT_FIELDS_BASE = [
   { key: "coordinator_current_beinayim", label: 'מתאם פגישות — שוטף חט"ב',          required: false, ranked: 3, hint: "כנ\"ל — בית ספר שש-שנתי, חטיבת ביניים" },
   { key: "coordinator_district",         label: "מתאם פגישות — מחוז",               required: false, ranked: 3, hint: "כנ\"ל — סוג שירות מחוז (אף פעם לא מתפצל לפי חטיבה)" },
   { key: "service_type",          label: "סוג שירות",             required: true, hint: "גפן / שוטף / גפן+שוטף / מחוז / תקומה" },
+  { key: "order_method",          label: "אמצעי הזמנה",           required: false, hint: "פרטי / רשות / מחוז / אחר — כמה ערכים מפרידים בפסיק; פירוט ל\"אחר\" אחרי מקף (אחר - דרך העמותה)" },
+  { key: "order_amount_gefen",    label: "מחיר כולל מע\"מ",       required: false, hint: "מספר בלבד" },
   { key: "client_status",         label: "סטטוס לקוח",            required: true, hint: "פעיל / לא פעיל / בתהליך / לקוח עבר" },
   { key: "advisor_gefen",         label: "יועץ מלווה — גפן",      required: false, requiredOneOf: "advisors", requiredOneOfLabel: "יועץ מלווה", hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
   { key: "advisor_current",       label: "יועץ מלווה — שוטף",     required: false, requiredOneOf: "advisors", requiredOneOfLabel: "יועץ מלווה", hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
@@ -214,6 +216,8 @@ export const IMPORT_FIELD_EXTRAS = {
   ...Object.fromEntries(PROFILE_SELECT_KEYS.map(k => [k, { section: "school", fixed: { kind: "select", options: withoutOther(profileOptions(k)) } }])),
   service_type: { section: "service", fixed: { kind: "select", options: SERVICE_TYPE_OPTIONS } },
   client_status: { section: "service", fixed: { kind: "select", options: CLIENT_STATUS_OPTIONS } },
+  order_method: { section: "service", fixed: { kind: "select", options: withoutOther(FUNDING_METHOD_OPTIONS) } },
+  order_amount_gefen: { section: "service", fixed: { kind: "number" } },
   ...Object.fromEntries(["gefen", "current", "district"].flatMap(t => [
     [`advisor_${t}`, { section: "service", table: "liaison", row: t, col: "advisor", fixed: { kind: "users" } }],
     [`meeting_allocation_${t}`, { section: "service", table: "liaison", row: t, col: "allocation", fixed: { kind: "number" } }],
@@ -444,6 +448,37 @@ export function matchTokenList(raw, order, normTok) {
 }
 export const matchGradeLevels = (raw) => matchTokenList(raw, GRADE_ORDER, normGradeToken);
 export const matchStudyDays = (raw) => matchTokenList(raw, DAY_ORDER, normDayToken);
+
+// "אמצעי הזמנה" (school_year_admin_data.order_method, several values): only the card's exact
+// words are recognized — anything else is asked once per value in the problems window (decided
+// 2026-12-27). "אחר - דרך העמותה" / "אחר: ..." = "אחר" + its free text.
+export function matchOrderMethod(raw) {
+  if (isBlankOrError(raw)) return { value: [], status: "ok", unknown: [], otherText: "" };
+  const byLabel = Object.fromEntries(FUNDING_METHOD_OPTIONS.map(o => [normFinanceKey(o.label), o.value]));
+  const out = [];
+  const unknown = [];
+  let otherText = "";
+  for (const part of String(raw).split(/[,;/+]/).map(t => t.trim()).filter(Boolean)) {
+    const other = part.match(/^אחר\s*[-–—:(]\s*(.*?)\)?$/);
+    if (other) {
+      out.push("other");
+      if (other[1].trim()) otherText = otherText ? `${otherText}, ${other[1].trim()}` : other[1].trim();
+      continue;
+    }
+    const v = byLabel[normFinanceKey(part)];
+    if (v) out.push(v); else unknown.push(part);
+  }
+  const value = FUNDING_METHOD_OPTIONS.map(o => o.value).filter(v => out.includes(v));
+  return { value, status: unknown.length ? "none" : "ok", unknown: [...new Set(unknown)], otherText };
+}
+
+// "מחיר כולל מע\"מ": "12,500" · "₪12,500" · "12500 ש\"ח". Not a number → asked in the problems window.
+export function matchOrderAmount(raw) {
+  if (isBlankOrError(raw)) return { value: null, status: "ok" };
+  const s = String(raw).replace(/[^\d.]/g, "");
+  const n = parseFloat(s);
+  return s && Number.isFinite(n) ? { value: n, status: "ok" } : { value: null, status: "none" };
+}
 
 // --- numeric columns: meeting allocation (count) & duration (minutes) -------
 export function matchMeetingAllocation(raw) {

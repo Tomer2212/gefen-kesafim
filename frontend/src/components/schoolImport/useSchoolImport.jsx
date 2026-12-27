@@ -7,13 +7,14 @@ import { DEFAULT_ACADEMIC_YEAR } from "../../constants/academicYears";
 import { slotsForSchool } from "../meetings/meetingCoordinatorSlots";
 import { matchMinistryStage, stageSuggestionForMinistryStage } from "../../constants/ministryStages";
 import { DISTRICT_OPTIONS } from "../../constants/clientEntities";
-import { CLIENT_STATUS_OPTIONS, SERVICE_TYPE_OPTIONS } from "../admin/schoolFieldColumns";
+import { CLIENT_STATUS_OPTIONS, FUNDING_METHOD_OPTIONS, SERVICE_TYPE_OPTIONS } from "../admin/schoolFieldColumns";
 import { PROFILE_SELECT_KEYS, isValidFoundedYear, matchProfileSelect } from "../../constants/schoolProfileFields";
 import { GRADE_LEVEL_OPTIONS } from "../../constants/gradeLevels";
 import {
   IMPORT_FIELD_CONFIG, IMPORT_LAYOUT, SCHOOL_STAGE_OPTIONS, SECTOR_OPTIONS, SERVICE_TYPE_TABS, STUDY_DAY_OPTIONS,
   SUPERVISION_OPTIONS, activeServiceTypes, buildUserMatchIndex, isBlankOrError, isEmptyImportValue,
   matchClientStatus, matchDistrict, matchFinanceSoftware, matchGradeLevels, matchMeetingAllocation, matchMeetingDuration,
+  matchOrderAmount, matchOrderMethod,
   matchSector, matchServiceType, matchStage, matchStudyDays, matchSupervision, normalizeImportedPhone,
   resolveAdvisorCell, resolveCoordinator,
 } from "./schoolImportConfig";
@@ -79,7 +80,7 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
       "symbol",
       ...IMPORT_FIELD_CONFIG.filter(f => f.section === "school" && f.key !== "symbol").map(f => f.key),
       ...contactKeys(""), ...contactKeys("_chativa"),
-      "service_type", "client_status",
+      "service_type", "client_status", "order_method", "order_amount_gefen",
       ...["gefen", "current", "district"].flatMap(t => [`advisor_${t}`, `meeting_allocation_${t}`, `meeting_duration_${t}`]),
       "general_notes",
       "coordinator_gefen", "coordinator_current", "coordinator_district",
@@ -152,6 +153,9 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
     supervision:     { label: "פיקוח",     target: "school",    match: matchSupervision, kind: "select", allowEmpty: true,  options: () => SUPERVISION_OPTIONS.filter(o => o.value) },
     service_type:    { label: "סוג שירות", target: "yearAdmin", match: matchServiceType, kind: "select", allowEmpty: false, options: () => SERVICE_TYPE_OPTIONS },
     client_status:   { label: "סטטוס לקוח", target: "yearAdmin", match: matchClientStatus, kind: "select", allowEmpty: false, options: () => CLIENT_STATUS_OPTIONS },
+    // "tokens": each unrecognized value is asked once in the problems window, for every row it is in.
+    order_method:    { label: "אמצעי הזמנה", target: "yearAdmin", match: matchOrderMethod, kind: "tokens", options: () => FUNDING_METHOD_OPTIONS },
+    order_amount_gefen: { label: "מחיר כולל מע\"מ", target: "yearAdmin", match: matchOrderAmount, kind: "number" },
     grade_levels:    { label: "שכבות לימוד", target: "school",  match: matchGradeLevels, kind: "chips",  options: () => GRADE_LEVEL_OPTIONS },
     study_days:      { label: "ימי לימוד", target: "school",    match: matchStudyDays,   kind: "chips",  options: () => STUDY_DAY_OPTIONS },
     meeting_allocation_gefen:    { label: "הקצאת פגישות [גפן]",  target: "yearAdmin", match: matchMeetingAllocation, kind: "number" },
@@ -226,6 +230,7 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
         const v = fixed[f.key];
         if (f.key === "finance_software") fixedFinance = v;
         else if (IMPORT_ADVISOR_KEYS[f.key]) fixedAdvisors[IMPORT_ADVISOR_KEYS[f.key]] = v;
+        else if (f.key === "order_method") yearAdmin.order_method = Array.isArray(v) ? v : [v];
         else if (CLOSED_FIELD_SPECS[f.key]) (CLOSED_FIELD_SPECS[f.key].target === "yearAdmin" ? yearAdmin : school)[f.key] = v;
         else school[f.key] = v; // ministry_stage / profile selects
         return;
@@ -265,6 +270,7 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
       const res = spec.match(rawByKey[key]);
       const bucket = spec.target === "yearAdmin" ? yearAdmin : school;
       bucket[key] = res.value;
+      if (res.otherText) bucket[`${key}_other_text`] = res.otherText;
       if (res.status === "none") {
         fieldIssues.push({
           field: key, label: spec.label, target: spec.target, kind: spec.kind,
@@ -563,7 +569,7 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
           try {
             await axios.put(`/schools/${newId}/year-admin-data`, yearAdmin, { params: { academic_year: DEFAULT_ACADEMIC_YEAR }, ...surface("import") });
           } catch {
-            errors.push(`שורה ${r.excelRow} (${school.name}): שמירת נתוני השנה (סוג שירות / סטטוס / הקצאות) נכשלה`);
+            errors.push(`שורה ${r.excelRow} (${school.name}): שמירת פרטי הליווי (סוג שירות / סטטוס / הקצאות / אמצעי הזמנה / מחיר) נכשלה`);
           }
         }
         await assignAdvisors(newId, advisorIds, r, school.name, errors);
@@ -652,7 +658,7 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
         await axios.put(`/schools/${id}/year-admin-data`, patch.year, { params: { academic_year: DEFAULT_ACADEMIC_YEAR }, ...surface("import") });
         changed = true;
       } catch {
-        errors.push(`שורה ${r.excelRow} (${name}): שמירת נתוני השנה (סוג שירות / סטטוס / הקצאות) נכשלה`);
+        errors.push(`שורה ${r.excelRow} (${name}): שמירת פרטי הליווי (סוג שירות / סטטוס / הקצאות / אמצעי הזמנה / מחיר) נכשלה`);
       }
     }
     if (Object.values(patch.advisors).some(ids => ids.length)) {

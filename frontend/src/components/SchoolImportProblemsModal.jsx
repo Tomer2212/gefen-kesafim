@@ -182,6 +182,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
       coordDrafts: {},  // slot -> {role, name}, only for slots in row.requiredSlots missing a coordinator
       financeSoftware: undefined, // undefined = not chosen; "" = leave empty; canonical = chosen
       fields: {},  // field key -> resolved value (select string / number|null / minutes|null / array)
+      tokens: {},  // "tokens" fields (אמצעי הזמנה): "field|value" -> the option it means ("" = ignore it)
       drafts: {},  // field key -> working value before "אישור"
       picks: {}, adds: { gefen: [], current: [], district: [] },
       pending: [], // advisor types marked "טרם הוגדר" (schools.advisor_pending_types)
@@ -253,6 +254,23 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
     return "";
   }
 
+  // A "tokens" field (אמצעי הזמנה): each value the file has that isn't one of the options is asked
+  // once — the answer holds for every row with that value. undefined = some value still unanswered.
+  const tokenKey = (fi, tok) => `${fi.field}|${normToken(tok)}`;
+  function tokenResolution(row, fi) {
+    const answers = getRes(row).tokens || {};
+    if ((fi.unknown || []).some(tok => answers[tokenKey(fi, tok)] === undefined)) return undefined;
+    const picked = (fi.unknown || []).map(tok => answers[tokenKey(fi, tok)]).filter(Boolean);
+    const all = new Set([...(fi.recognized || []), ...picked]);
+    const value = fi.options.map(o => o.value).filter(v => all.has(v));
+    // A value answered "אחר" keeps its own wording as the free text ("עמותה" → "אחר — עמותה").
+    const otherWords = (fi.unknown || []).filter(tok => answers[tokenKey(fi, tok)] === "other");
+    const otherText = [row.yearAdmin?.[`${fi.field}_other_text`], ...otherWords].filter(Boolean).join(", ");
+    return { value, otherText };
+  }
+  const setTokenAnswer = (members, key, value) =>
+    patchMany(members, (cur) => ({ tokens: { ...(cur.tokens || {}), [key]: value } }));
+
   const advisorProblemList = (row) =>
     ["gefen", "current", "district"].flatMap(t => (row.advisorProblems[t] || []).map((p, i) => ({ ...p, _key: `${t}::${i}` })));
 
@@ -285,7 +303,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
     });
   }
   function buildGroups() {
-    const adv = new Map(), fld = new Map(), fin = new Map(), crd = new Map(), req = new Map();
+    const adv = new Map(), fld = new Map(), fin = new Map(), crd = new Map(), req = new Map(), tok = new Map();
     const add = (map, key, base, member) => {
       if (!map.has(key)) map.set(key, { key, ...base, members: [] });
       map.get(key).members.push(member);
@@ -298,6 +316,10 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
           { row, pickKey: p._key });
       }
       for (const fi of (row.fieldIssues || [])) {
+        if (fi.kind === "tokens") {
+          for (const t of (fi.unknown || [])) add(tok, tokenKey(fi, t), { label: fi.label, token: t, options: fi.options }, { row });
+          continue;
+        }
         if (fi.kind !== "select" || !(fi.raw || fi.missing)) continue;
         // A value missing from the file (e.g. no service type) is grouped too — one answer for all.
         add(fld, `${fi.field}|${fi.missing ? "__missing__" : normToken(fi.raw)}`,
@@ -318,7 +340,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
       }
     }
     const repeated = (map) => [...map.values()].filter(g => g.members.length >= 2);
-    return { allAdvisor: [...adv.values()], advisor: repeated(adv), field: repeated(fld), finance: repeated(fin), coordinator: repeated(crd), required: repeated(req) };
+    return { allAdvisor: [...adv.values()], advisor: repeated(adv), field: repeated(fld), finance: repeated(fin), coordinator: repeated(crd), required: repeated(req), tokens: repeated(tok) };
   }
   const groups = buildGroups();
   // The same name in the other advisor columns (e.g. "יוסקלה" also under יועץ מלווה שוטף).
@@ -342,7 +364,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
     }
     if (row.financeSoftwareIssue && r.financeSoftware === undefined) items.push("finance_software");
     for (const fi of (row.fieldIssues || [])) {
-      if (r.fields[fi.field] === undefined) items.push(`field:${fi.field}`);
+      if (fi.kind === "tokens" ? tokenResolution(row, fi) === undefined : r.fields[fi.field] === undefined) items.push(`field:${fi.field}`);
     }
     for (const p of advisorProblemList(row)) {
       if (!isPickDone(r.picks[p._key])) items.push(p._key);
@@ -406,6 +428,15 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
       if (school.finance_software === "other") school.finance_software_other_text = (row.financeSoftwareRaw || "").trim();
     }
     for (const fi of (row.fieldIssues || [])) {
+      if (fi.kind === "tokens") {
+        const res = tokenResolution(row, fi);
+        if (!res) continue;
+        const bucket = fi.target === "yearAdmin" ? yearAdmin : school;
+        bucket[fi.field] = res.value;
+        if (res.value.includes("other") && res.otherText) bucket[`${fi.field}_other_text`] = res.otherText;
+        else delete bucket[`${fi.field}_other_text`];
+        continue;
+      }
       const val = r.fields[fi.field];
       if (val === undefined) continue;
       (fi.target === "yearAdmin" ? yearAdmin : school)[fi.field] = val;
@@ -586,7 +617,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
             </div>
           )}
 
-          {(groups.advisor.length + groups.field.length + groups.finance.length + groups.coordinator.length + groups.required.length) > 0 && (
+          {(groups.advisor.length + groups.field.length + groups.finance.length + groups.coordinator.length + groups.required.length + groups.tokens.length) > 0 && (
             <div className="border border-blue-200 bg-blue-50/50 rounded-xl p-3 space-y-2.5">
               <div>
                 <p className="text-sm font-semibold text-slate-800">ערכים שחוזרים בכמה שורות</p>
@@ -670,6 +701,35 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
                           <option value="">{`בחר — יחול על ${g.members.length} השורות...`}</option>
                           {g.options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
                           {g.allowEmpty && <option value={EMPTY}>השאר ריק</option>}
+                        </select>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+
+              {groups.tokens.map((g, gi) => {
+                const answers = g.members.map(m => (getRes(m.row).tokens || {})[g.key]);
+                const chosen = commonValue(answers.map(a => (a === "" ? EMPTY : a)));
+                const done = chosen !== undefined;
+                return (
+                  <div key={g.key} className={`rounded-lg border p-2.5 space-y-1.5 ${done ? "bg-emerald-50 border-emerald-200" : "bg-white border-amber-100"}`}>
+                    <p className="text-xs text-slate-700">
+                      בעמודה <b>{g.label}</b> הערך <b>"{g.token}"</b> לא זוהה ({g.members.length} שורות). למה הכוונה?
+                    </p>
+                    {done ? (
+                      <p className="text-xs text-emerald-800">
+                        נבחר: {chosen === EMPTY ? "התעלם מהערך" : g.options.find(o => o.value === chosen)?.label} ב-{g.members.length} שורות{" "}
+                        <button type="button" onClick={() => setTokenAnswer(g.members, g.key, undefined)} className="text-slate-400 hover:text-slate-700 underline">שנה</button>
+                      </p>
+                    ) : (
+                      <>
+                        <label htmlFor={`imp-grptok-${gi}`} className="sr-only">{g.label} — "{g.token}" בכל השורות</label>
+                        <select id={`imp-grptok-${gi}`} value="" onChange={e => { if (e.target.value !== "") setTokenAnswer(g.members, g.key, e.target.value === EMPTY ? "" : e.target.value); }}
+                          className="text-xs border border-amber-300 rounded-lg px-2 py-1.5 bg-white">
+                          <option value="">{`בחר — יחול על ${g.members.length} השורות...`}</option>
+                          {g.options.map(o => <option key={o.value} value={o.value}>{o.value === "other" ? `אחר (הפירוט יהיה "${g.token}")` : o.label}</option>)}
+                          <option value={EMPTY}>התעלם מהערך</option>
                         </select>
                       </>
                     )}
@@ -990,6 +1050,34 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
                     )}
 
                     {(row.fieldIssues || []).map(fi => {
+                      if (fi.kind === "tokens") {
+                        const done = tokenResolution(row, fi) !== undefined;
+                        return (
+                          <div key={fi.field} className={`rounded-lg border p-2.5 space-y-1.5 ${done ? "bg-emerald-50 border-emerald-200" : "bg-white border-amber-100"}`}>
+                            <p className="text-xs text-slate-700">
+                              <b>{fi.label} — לא זוהה</b>
+                              <span className="text-slate-400"> — בקובץ: "{fi.raw}"</span>
+                            </p>
+                            {(fi.unknown || []).map((tok, ti) => {
+                              const key = tokenKey(fi, tok);
+                              const answer = (r.tokens || {})[key];
+                              const selId = `imp-tok-${row.rowIndex}-${fi.field}-${ti}`;
+                              return (
+                                <div key={key} className="flex items-center gap-2 flex-wrap">
+                                  <label htmlFor={selId} className="text-xs text-slate-600">"{tok}" =</label>
+                                  <select id={selId} value={answer === undefined ? "" : answer === "" ? EMPTY : answer}
+                                    onChange={e => { if (e.target.value !== "") setTokenAnswer([{ row }], key, e.target.value === EMPTY ? "" : e.target.value); }}
+                                    className="text-xs border border-amber-300 rounded-lg px-2 py-1.5 bg-white">
+                                    <option value="">בחר...</option>
+                                    {fi.options.map(o => <option key={o.value} value={o.value}>{o.value === "other" ? `אחר (הפירוט יהיה "${tok}")` : o.label}</option>)}
+                                    <option value={EMPTY}>התעלם מהערך</option>
+                                  </select>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      }
                       const done = r.fields[fi.field] !== undefined;
                       const inputId = `imp-fld-${row.rowIndex}-${fi.field}`;
                       const selVal = r.fields[fi.field] === undefined ? "" : r.fields[fi.field] === "" ? EMPTY : r.fields[fi.field];

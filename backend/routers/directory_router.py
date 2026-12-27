@@ -211,7 +211,7 @@ def change_client_list(school_id: str, body: ClientListIn, user: Annotated[dict,
         try:
             onboarding = schools_router.OnboardingIn(
                 client_status=body.client_status, service_type=body.service_type, typed_advisors=body.typed_advisors,
-                **{k: getattr(body, k) for k in schools_router._ONBOARDING_PLAN_FIELDS},
+                **{k: getattr(body, k, None) for k in schools_router._ONBOARDING_PLAN_FIELDS},
             )
         except ValueError:
             raise HTTPException(status_code=400, detail="הקצאת פגישות או זמן לפגישה לא תקינים")

@@ -251,6 +251,9 @@ def _shift_goal_date(goal_def: dict, academic_year: str) -> str:
 # Request models
 # ---------------------------------------------------------------------------
 
+_ONBOARDING_ORDER_METHODS = {"private", "authority", "district", "other"}  # FUNDING_METHOD_OPTIONS
+
+
 class OnboardingIn(BaseModel):
     """"פרטי ליווי" chosen while a school is being added — a manual add (POST /schools/) or a
     directory copy joining the client list (POST /directory/client-list/{id}). The only place an
@@ -265,6 +268,26 @@ class OnboardingIn(BaseModel):
     meeting_duration_gefen: int | None = None
     meeting_duration_current: int | None = None
     meeting_duration_district: int | None = None
+    # "אמצעי הזמנה" / "מחיר כולל מע\"מ" — also set while adding (an Excel import, decided 2026-12-27).
+    order_method: list[str] | None = None
+    order_method_other_text: str | None = None
+    order_amount_gefen: float | None = None
+
+    @field_validator("order_method")
+    @classmethod
+    def _check_order_method(cls, v):
+        if v is None:
+            return None
+        if any(m not in _ONBOARDING_ORDER_METHODS for m in v):
+            raise ValueError("אמצעי הזמנה לא תקין")
+        return list(dict.fromkeys(v)) or None
+
+    @field_validator("order_amount_gefen")
+    @classmethod
+    def _check_order_amount(cls, v):
+        if v is not None and not 0 <= v <= 100_000_000:
+            raise ValueError("מחיר לא תקין")
+        return v
 
     @field_validator("meeting_allocation_gefen", "meeting_allocation_current", "meeting_allocation_district")
     @classmethod
@@ -865,6 +888,7 @@ _ONBOARDING_CLIENT_STATUSES = {"active", "inactive", "in_progress", "former"}
 _ONBOARDING_PLAN_FIELDS = (
     "meeting_allocation_gefen", "meeting_allocation_current", "meeting_allocation_district",
     "meeting_duration_gefen", "meeting_duration_current", "meeting_duration_district",
+    "order_method", "order_method_other_text", "order_amount_gefen",
 )
 _ONBOARDING_SERVICE_TYPES = {"gefen", "current", "district", "gefen_current", "takuma", "other"}
 MISSING_ADVISOR_MESSAGE = "יש לבחור לפחות יועץ מלווה אחד עבור כל סוג שירות פעיל (גפן/שוטף/מחוז), או לסמן \"טרם הוגדר\"."
@@ -912,6 +936,11 @@ def _apply_onboarding(db, user: dict, school_id: str, onboarding: OnboardingIn, 
     (+ access rows), logging both to school_activity and notifying newly assigned advisors."""
     year_fields = {k: getattr(onboarding, k) for k in ("client_status", "service_type") if getattr(onboarding, k)}
     year_fields.update({k: getattr(onboarding, k) for k in _ONBOARDING_PLAN_FIELDS if getattr(onboarding, k) is not None})
+    if "order_method_other_text" in year_fields and "other" not in (year_fields.get("order_method") or []):
+        year_fields.pop("order_method_other_text")
+    if year_fields.get("order_amount_gefen") is not None:
+        year_fields["order_amount_gefen_updated_by"] = user["id"]
+        year_fields["order_amount_gefen_updated_at"] = datetime.now(timezone.utc).isoformat()
     if year_fields:
         old = (
             db.table("school_year_admin_data")
@@ -927,7 +956,7 @@ def _apply_onboarding(db, user: dict, school_id: str, onboarding: OnboardingIn, 
         school_activity.log_school_activity(
             db, school_id=school_id, org_id=user["org_id"], actor_id=user["id"], source=source,
             action="updated", before=before, after={**before, **year_fields},
-            fields=tuple(year_fields), academic_year=academic_year,
+            fields=tuple(k for k in year_fields if k in school_activity.TRACKED_YEAR_FIELDS), academic_year=academic_year,
         )
     newly_assigned: set[str] = set()
     for t, ids in typed.items():
@@ -1708,6 +1737,7 @@ _IMPORT_YEAR_FIELDS = (
     "service_type", "client_status",
     "meeting_allocation_gefen", "meeting_allocation_current", "meeting_allocation_district",
     "meeting_duration_gefen", "meeting_duration_current", "meeting_duration_district",
+    "order_method", "order_method_other_text", "order_amount_gefen",
 )
 
 

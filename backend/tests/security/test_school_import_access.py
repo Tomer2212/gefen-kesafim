@@ -140,6 +140,33 @@ def test_advisor_add_sets_allocation_and_meeting_length(make_client, overrides, 
     assert year and year[0]["meeting_allocation_gefen"] == 7 and year[0]["meeting_duration_gefen"] == 45
 
 
+def test_advisor_add_sets_order_method_and_price(make_client, overrides, temp_schools, admin_db):
+    _, created = temp_schools
+    overrides(can_add_school=True)
+    sym = str(800000 + uuid.uuid4().int % 99999)
+    res = make_client(ORG_B_AS_ADVISOR).post("/schools/", json={
+        "name": f"הוספת יועץ {sym}", "symbol": sym, "principal_name": "מנהלת",
+        "meeting_coordinators": {"gefen": "principal"},
+        "onboarding": {"client_status": "in_progress", "service_type": "gefen",
+                       "order_method": ["private", "other"], "order_method_other_text": "עמותה",
+                       "order_amount_gefen": 12500},
+    })
+    assert res.status_code == 200, res.text
+    created.append(res.json()["id"])
+    year = admin_db.table("school_year_admin_data").select("order_method, order_method_other_text, order_amount_gefen")         .eq("school_id", res.json()["id"]).execute().data
+    assert year and year[0]["order_method"] == ["private", "other"]
+    assert year[0]["order_method_other_text"] == "עמותה" and year[0]["order_amount_gefen"] == 12500
+
+
+def test_add_rejects_an_unknown_order_method(make_client, overrides):
+    overrides(can_add_school=True)
+    res = make_client(ORG_B_AS_ADVISOR).post("/schools/", json={
+        "name": "x", "symbol": "800001", "meeting_coordinators": {"gefen": "principal"},
+        "onboarding": {"order_method": ["bank"]},
+    })
+    assert res.status_code == 422
+
+
 def test_add_rejects_an_impossible_meeting_length(make_client, overrides):
     overrides(can_add_school=True)
     res = make_client(ORG_B_AS_ADVISOR).post("/schools/", json={

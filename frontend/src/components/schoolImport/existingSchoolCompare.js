@@ -3,12 +3,12 @@
 // exactly what to update). One module for the problems window (what is shown) and useSchoolImport
 // (what is written), so the two always agree. An empty cell in the file never changes anything.
 import { SLOT_LABELS } from "../meetings/meetingCoordinatorSlots";
-import { CLIENT_STATUS_OPTIONS, FINANCE_SOFTWARE_OPTIONS, SERVICE_TYPE_OPTIONS, optionLabel } from "../admin/schoolFieldColumns";
+import { CLIENT_STATUS_OPTIONS, FINANCE_SOFTWARE_OPTIONS, FUNDING_METHOD_OPTIONS, SERVICE_TYPE_OPTIONS, optionLabel } from "../admin/schoolFieldColumns";
 import { IMPORT_FIELD_CONFIG, SCHOOL_STAGE_OPTIONS, SERVICE_TYPE_TABS, STUDY_DAY_OPTIONS, isEmptyImportValue } from "./schoolImportConfig";
 
 const LABELS = Object.fromEntries(IMPORT_FIELD_CONFIG.map(f => [f.key, f.label]));
 const YEAR_KEYS = [
-  "service_type", "client_status",
+  "service_type", "client_status", "order_method", "order_amount_gefen",
   ...["gefen", "current", "district"].flatMap(t => [`meeting_allocation_${t}`, `meeting_duration_${t}`]),
 ];
 // Card columns the comparison never offers: identity, internal flags, and what other fields carry.
@@ -52,6 +52,11 @@ function valueText(key, value, other) {
     const label = optionLabel(FINANCE_SOFTWARE_OPTIONS, value);
     return value === "other" && other ? `${label} — ${other}` : label;
   }
+  if (key === "order_method") {
+    const list = Array.isArray(value) ? value : [value];
+    return list.map(v => (v === "other" && other ? `אחר — ${other}` : optionLabel(FUNDING_METHOD_OPTIONS, v))).join(", ");
+  }
+  if (key === "order_amount_gefen") return `${Number(value).toLocaleString("he-IL")} ₪`;
   if (key.startsWith("meeting_duration_")) return durationText(value);
   if (key === "study_days") {
     const list = Array.isArray(value) ? value : [value];
@@ -111,8 +116,14 @@ export function compareItems(final, current, { isStaff, editMode, users }) {
 
   for (const key of YEAR_KEYS) {
     const fileVal = final.yearAdmin?.[key];
-    if (isEmptyImportValue(fileVal) || norm(fileVal) === norm(cur.year?.[key])) continue;
-    push({ key, label: LABELS[key] || key, currentText: valueText(key, cur.year?.[key]), fileText: valueText(key, fileVal), locked: lockYear });
+    const fileOther = final.yearAdmin?.[`${key}_other_text`];
+    const curOther = cur.year?.[`${key}_other_text`];
+    if (isEmptyImportValue(fileVal) || (norm(fileVal) === norm(cur.year?.[key]) && (isEmptyImportValue(fileOther) || norm(fileOther) === norm(curOther)))) continue;
+    // An advisor may change the price on the card itself (any advisor with access), so a direct
+    // update may too — only an update request can't carry it (decided 2026-12-27).
+    const locked = key === "order_amount_gefen" ? (editMode === "request" ? LOCKED_REQUEST : null) : lockYear;
+    push({ key, label: LABELS[key] || key, currentText: valueText(key, cur.year?.[key], curOther),
+      fileText: valueText(key, fileVal, fileOther), locked });
   }
 
   for (const { key: t, label: typeLabel } of SERVICE_TYPE_TABS) {
@@ -150,7 +161,12 @@ export function existingSchoolPatch(final, pickedKeys) {
       school.meeting_coordinator = Object.values(merged).find(Boolean) || null;
       continue;
     }
-    if (YEAR_KEYS.includes(key)) { year[key] = final.yearAdmin[key]; continue; }
+    if (YEAR_KEYS.includes(key)) {
+      year[key] = final.yearAdmin[key];
+      const otherKey = `${key}_other_text`;
+      if (!isEmptyImportValue(final.yearAdmin[otherKey])) year[otherKey] = final.yearAdmin[otherKey];
+      continue;
+    }
     if (key.startsWith("advisors_")) {
       const t = key.slice("advisors_".length);
       const have = cur.advisors?.[t] || [];
