@@ -21,6 +21,7 @@ import { existingSchoolPatch } from "./existingSchoolCompare";
 import { ContactChangeMeetingsModal, applyContactChangeDecisions, previewContactChange } from "../meetings/ContactChangeMeetingsModal";
 
 const surface = (name) => ({ headers: { "X-Client-Surface": name } });
+const FIELD_LABELS = { ...Object.fromEntries(IMPORT_FIELD_CONFIG.map(f => [f.key, f.label])), name: "שם בית ספר" };
 
 // "ייבוא מאקסל" of schools — the same flow from ניהול → בתי ספר and from the home screen's
 // "+ הוסף בית ספר": file → mapping window → problems window (incl. the "עכשיו בכרטיס ↔ בקובץ" choice
@@ -501,7 +502,16 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
     const errors = [];
     const errText = (err) => {
       const rawDetail = err?.response?.data?.detail;
-      return typeof rawDetail === "string" ? rawDetail : (rawDetail?.message || "שגיאה לא ידועה");
+      if (typeof rawDetail === "string") return rawDetail;
+      // A 422 lists the fields the server refused — name them in Hebrew.
+      if (Array.isArray(rawDetail) && rawDetail.length) {
+        return rawDetail.map(d => {
+          const field = [...(d?.loc || [])].reverse().find(p => typeof p === "string" && p !== "body") || "";
+          const label = FIELD_LABELS[field] || field || "פרט";
+          return d?.type === "missing" ? `חסר ${label}` : `${label} לא תקין`;
+        }).join(", ");
+      }
+      return rawDetail?.message || (err?.response ? "שגיאה לא ידועה" : "אין חיבור לשרת — נסו שוב");
     };
     for (let n = 0; n < resolvedRows.length; n++) {
       const r = resolvedRows[n];
@@ -523,6 +533,9 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
       // Always: the server turns the org's directory copy into the client only when one exists —
       // also for a symbol typed in the problems modal, which the preview never saw.
       school.use_directory_copy = true;
+      // A row without a name (left to "השלם מהמאגר") of a school the org already has: the card's own
+      // name — "השלם מהמאגר" fills only a school the org never opened (2026-12-27: 38 rows refused).
+      if (!String(school.name || "").trim() && r.name) school.name = r.name;
       if (r.fillFromDirectory) school.fill_from_directory = true;
       const missingCoordinatorSlots = (r.requiredSlots || []).some(slot => !school.meeting_coordinators?.[slot]);
       const hasName = school.name || r.useDirectoryCopy || (r.fillFromDirectory && r.directoryMatch === "directory_only");

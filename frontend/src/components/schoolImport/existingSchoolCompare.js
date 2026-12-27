@@ -124,9 +124,10 @@ export function compareItems(final, current, { isStaff, editMode, users }) {
       fileText: `+ ${added.map(id => userName(users, id)).join(", ")}`, locked: lockYear });
   }
 
+  // Not ticked by default: re-importing the same file would add the same note again every time.
   if (String(final.generalNotes || "").trim()) {
     items.push({ key: "general_note", label: "הערה כללית (תתווסף לאזור ההערות)", currentText: "",
-      fileText: String(final.generalNotes).trim(), locked: null, defaultOn: true });
+      fileText: String(final.generalNotes).trim(), locked: null, defaultOn: false });
   }
   return items;
 }

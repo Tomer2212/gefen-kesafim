@@ -212,3 +212,23 @@ def test_create_school_onboarding_rejects_foreign_advisors(make_client):
         "onboarding": {"client_status": "in_progress", "typed_advisors": {"gefen": [ORG_A_MANAGER_USER["id"]]}},
     })
     assert res.status_code == 400, res.text
+
+
+def test_advisor_import_activates_an_org_copy_with_its_details(make_client, admin_db, org_b_copy, add_school_override):
+    """Excel import of a school the org already holds as a directory copy (2026-12-27, 38 rows
+    refused): the row carries the copy's own name, and an advisor's "פרטי ליווי" go with it."""
+    entry, created = org_b_copy
+    copy_id = _adopt(make_client(ORG_B_MANAGER_USER), entry, created)
+    name = admin_db.table("schools").select("name").eq("id", copy_id).execute().data[0]["name"]
+    add_school_override(True)
+    res = make_client(ORG_B_FAKE_ADVISOR).post("/schools/", json={
+        "name": name, "symbol": entry["symbol"], "use_directory_copy": True,
+        "principal_name": "מנהלת", "meeting_coordinators": {"gefen": "principal"},
+        "onboarding": {"client_status": "in_progress", "service_type": "gefen", "meeting_allocation_gefen": 6},
+    }, headers={"X-Client-Surface": "import"})
+    assert res.status_code == 200, res.text
+    assert res.json()["id"] == copy_id  # the same card — never a second one
+    row = admin_db.table("schools").select("status, name").eq("id", copy_id).execute().data[0]
+    assert row["status"] == "active" and row["name"] == name
+    year = admin_db.table("school_year_admin_data").select("meeting_allocation_gefen, service_type").eq("school_id", copy_id).execute().data
+    assert year and year[0]["meeting_allocation_gefen"] == 6 and year[0]["service_type"] == "gefen"
