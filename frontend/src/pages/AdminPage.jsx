@@ -667,7 +667,8 @@ function validateSecretaryPhone(phone) {
 
 function validateSchoolPhone(phone) {
   if (!phone) return "";
-  if (!/^\d{9,10}$/.test(phone)) return "9 או 10 ספרות בלבד";
+  // Only the digits count: "02-123-4567" is 021234567
+  if (!/^\d{9,10}$/.test(String(phone).replace(/\D/g, ""))) return "9 או 10 ספרות בלבד";
   return "";
 }
 
@@ -2878,13 +2879,17 @@ export default function AdminPage() {
   // Only the latest call's answer is kept: an advisor's first load (their own schools, before
   // their grants were known) can answer after the scoped one and must not overwrite it.
   const loadSchoolsSeqRef = useRef(0);
-  async function loadSchools({ scopeAdmin = false } = {}) {
+  // Every reload (after a failed save, undo, import…) keeps the granted advisor's whole-org list
+  // — a plain reload used to shrink the table to their own schools.
+  async function loadSchools({ scopeAdmin = schoolsTabGranted } = {}) {
     const seq = ++loadSchoolsSeqRef.current;
     setLoadingSchools(true);
     try {
       // scope=admin: every school of the org for an advisor granted ניהול → בתי ספר.
       const res = await axios.get("/schools/?include_deleted=true", scopeAdmin ? { params: { scope: "admin" } } : undefined);
       if (seq === loadSchoolsSeqRef.current) setSchools(Array.isArray(res.data) ? res.data : []);
+    } catch {
+      /* keep the list shown; the next reload retries */
     } finally {
       if (seq === loadSchoolsSeqRef.current) setLoadingSchools(false);
     }
@@ -2901,13 +2906,26 @@ export default function AdminPage() {
     }
   }
 
+  async function sessionRole() {
+    try {
+      const { data } = await supabase.auth.getSession();
+      return data.session?.user?.user_metadata?.role || "";
+    } catch {
+      return "";
+    }
+  }
+
   async function loadUsers() {
     setLoadingUsers(true);
     try {
+      // Override counts and the calls integration are owner/manager data — an advisor with
+      // "הרשאות ניהול" never asks (they answered 403, swallowed). The role is read from the
+      // session here: a tab can mount and call this before `myRole` is set.
+      const managerOnly = (await sessionRole()) === "advisor";
       const [usersRes, countsRes, voicenterSettingsRes] = await Promise.all([
         axios.get("/schools/users/all"),
-        axios.get("/schools/permissions/overrides/counts").catch(() => ({ data: {} })),
-        axios.get("/calls/settings").catch(() => ({ data: { enabled: false } })),
+        managerOnly ? { data: {} } : axios.get("/schools/permissions/overrides/counts").catch(() => ({ data: {} })),
+        managerOnly ? { data: { enabled: false } } : axios.get("/calls/settings").catch(() => ({ data: { enabled: false } })),
       ]);
       setUsers(Array.isArray(usersRes.data) ? usersRes.data : []);
       setOverrideCounts(countsRes.data || {});
@@ -2932,6 +2950,7 @@ export default function AdminPage() {
   // the tab is opened, not just once per page load — otherwise a freshly-seen line/rep never
   // shows up in the picker until a full page reload.
   async function refreshCallsMappingData() {
+    if ((await sessionRole()) === "advisor") return;
     try {
       const settingsRes = await axios.get("/calls/settings").catch(() => ({ data: { enabled: false } }));
       const enabled = !!settingsRes.data?.enabled;

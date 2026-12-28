@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+import admin_access
 import meeting_rules
 import work_hours
 from academic_years import DEFAULT_ACADEMIC_YEAR
@@ -442,11 +443,11 @@ def save_meeting_rules(body: MeetingRulesIn, user: Annotated[dict, Depends(get_c
 
 @router.post("/meeting-rules/preview")
 def preview_meeting_rules(body: MeetingRulesIn, user: Annotated[dict, Depends(get_current_user)]):
-    """What a rule would mean for this year's meetings of the org's clients (nothing is saved)."""
-    if user.get("role") not in ("owner", "manager"):
-        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
-    rule = _clean_rule(body.rule) or meeting_rules.LEGACY_RULE
+    """What a rule would mean for this year's meetings of the org's clients (nothing is saved).
+    Also shown in the round setup, so the tasks tab of "הרשאות ניהול" opens it."""
     db = get_admin_client()
+    admin_access.require_admin_access(db, user, "admin_tab_tasks")
+    rule = _clean_rule(body.rule) or meeting_rules.LEGACY_RULE
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
     rows = (
         db.table("meetings")
@@ -476,11 +477,11 @@ def _org_users(db, org_id: str) -> list[dict]:
 
 @router.get("/work-hours")
 def get_work_hours(user: Annotated[dict, Depends(get_current_user)]):
-    """The org's working hours for booking meetings. Read by every owner/manager (the round
-    setup shows them); editing needs can_edit_org_settings."""
-    if user.get("role") not in ("owner", "manager"):
-        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+    """The org's working hours for booking meetings. Read by every owner/manager and by an
+    advisor granted the tasks tab (the round setup shows them); editing needs
+    can_edit_org_settings."""
     db = get_admin_client()
+    admin_access.require_admin_access(db, user, "admin_tab_tasks")
     wh = work_hours.fetch(db, user["org_id"])
     return {"work_hours": wh, "days": work_hours.org_week(wh), "summary": work_hours.summary(wh),
             "users": _org_users(db, user["org_id"]), "can_edit": _access(db, user)[1]}

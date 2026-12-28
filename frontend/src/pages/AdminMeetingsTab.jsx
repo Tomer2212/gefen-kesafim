@@ -115,6 +115,9 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
   const [blockedDatesOpen, setBlockedDatesOpen] = useState(false);
   const showAutomationsButton = myRole === "owner" || canEditAutomations;
   const showImportMeetingsButton = myRole === "owner" || myRole === "manager";
+  // "איתור יועץ" books a meeting for the advisor found — so an advisor (through "הרשאות ניהול")
+  // gets it only with "עריכת פגישות של יועצים אחרים", like "תיאום עצמי".
+  const showAdvisorFinderButton = showAutomationsButton || (myRole === "advisor" && manageOthers);
   const [advisorFinderOpen, setAdvisorFinderOpen] = useState(false);
   const [importMeetingsOpen, setImportMeetingsOpen] = useState(false);
   const [valueMappingOpen, setValueMappingOpen] = useState(false);
@@ -562,6 +565,8 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
       sessionCreatedMeetingIdsRef.current.add(newMeeting.id);
     } catch (err) {
       console.error("Failed to create meeting from advisor finder:", err);
+      const detail = err?.response?.data?.detail;
+      setError(typeof detail === "string" ? `קביעת הפגישה נכשלה: ${detail}` : "קביעת הפגישה נכשלה — נסה שוב");
     }
   }
 
@@ -860,6 +865,7 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
 
       {advisorFinderOpen && (
         <AdvisorFinderModal schools={schools} users={users} onClose={() => setAdvisorFinderOpen(false)}
+          canEditSettings={myRole === "owner" || myRole === "manager"}
           onBook={createMeetingFromAdvisorFinder} />
       )}
 
@@ -892,7 +898,7 @@ const AdminMeetingsTab = forwardRef(function AdminMeetingsTab({ users, loadingUs
             </button>
           </div>
           )}
-          {showAutomationsButton && (
+          {showAdvisorFinderButton && (
             <div className="relative">
               <button type="button" onClick={() => setAdvisorFinderOpen(true)}
                 className="btn-ghost flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-xl font-medium">

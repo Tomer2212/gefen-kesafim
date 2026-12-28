@@ -409,7 +409,7 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
           <div className="flex items-center justify-center gap-2">
             {c.ai_transcript_available ? (
               <button type="button"
-                onClick={() => openCallNote({ windowLabel: "תמלול שיחה", title: c.contact_name || "שיחה", kind: "transcript", callId: c.call_id })}
+                onClick={() => openCallNote({ windowLabel: "תמלול שיחה", title: c.contact_name || "שיחה", kind: "transcript", callId: c.call_id, callTime: c.call_time })}
                 className="text-slate-400 hover:text-blue-600 transition-colors" aria-label="הצג תמלול שיחה">📝</button>
             ) : <span className="text-slate-300 text-xs">—</span>}
             {otherMeetings.length > 0 && (

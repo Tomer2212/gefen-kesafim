@@ -136,6 +136,13 @@ SCHOOLS_EDIT_YEAR_FIELDS = frozenset(SCHOOLS_TAB_YEAR_FIELDS - {
 })
 
 
+# משימות → ניהול: the card's year fields the tasks screens save — the round setup's "כמה פגישות"
+# (work plan) and a task's "meeting length" fix (decided 2026-12-28). Service type, advisors and
+# contacts keep needing the card's own edit permissions.
+TASKS_EDIT_YEAR_FIELDS = frozenset({
+    "meeting_plan", "meeting_duration_gefen", "meeting_duration_current", "meeting_duration_district",
+})
+
 def opens_every_school_card(db, user: dict) -> bool:
     have = granted_keys(db, user)
     return any(k in have for k in CARD_OPENING_KEYS)

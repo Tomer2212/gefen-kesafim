@@ -1333,6 +1333,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                   </button>
                   {showSchoolPicker && (
                     <SchoolMultiPickerModal
+                      scopeAdmin
                       selectedIds={manualSchoolIds}
                       onChange={setManualSchoolIds}
                       onClose={() => setShowSchoolPicker(false)}
@@ -1559,6 +1560,7 @@ export default function TaskCreateWizard({ isMeetingTask, initialAcademicYear, o
                   </button>
                   {showSchoolPicker && (
                     <SchoolMultiPickerModal
+                      scopeAdmin
                       selectedIds={manualSchoolIds}
                       onChange={setManualSchoolIds}
                       onClose={() => setShowSchoolPicker(false)}

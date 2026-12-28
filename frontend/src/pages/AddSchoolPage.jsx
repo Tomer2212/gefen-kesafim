@@ -190,7 +190,8 @@ function validateSecretaryPhone(phone) {
 
 function validateSchoolPhone(phone) {
   if (!phone) return "";
-  if (!/^\d{9,10}$/.test(phone)) return "9 או 10 ספרות בלבד";
+  // Only the digits count: "02-123-4567" is 021234567
+  if (!/^\d{9,10}$/.test(String(phone).replace(/\D/g, ""))) return "9 או 10 ספרות בלבד";
   return "";
 }
 

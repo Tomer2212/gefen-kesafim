@@ -401,7 +401,7 @@ function CallRowBase({ call, onDelete, hideSchoolColumn, hideAdvisorColumn, show
       <td className="py-2.5 px-2 text-center">
         {call.ai_transcript_available ? (
           <button type="button"
-            onClick={() => openCallNote({ windowLabel: "תמלול שיחה", title: windowTitle, kind: "transcript", callId: call.call_id })}
+            onClick={() => openCallNote({ windowLabel: "תמלול שיחה", title: windowTitle, kind: "transcript", callId: call.call_id, callTime: call.start_time })}
             className="text-slate-400 hover:text-blue-600 transition-colors text-base leading-none" aria-label="הצג תמלול שיחה">
             📝
           </button>

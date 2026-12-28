@@ -2600,6 +2600,9 @@ def _check_year_admin_field_access(db, user: dict, school_id: str, fields: set[s
     if extra and not (extra - admin_access.SCHOOLS_EDIT_YEAR_FIELDS) and admin_access.has_admin_access(
             db, user, "admin_schools_edit"):
         return
+    if extra and not (extra - admin_access.TASKS_EDIT_YEAR_FIELDS) and admin_access.has_admin_access(
+            db, user, "admin_tasks_manage"):
+        return
     if extra and not (card and not (extra - _YEAR_ADMIN_DIRECT_EDIT_FIELDS) and _edits_card_directly(db, user, school_id)):
         raise HTTPException(status_code=403, detail="אין הרשאה לעדכן שדות אלו")
 
@@ -6144,10 +6147,17 @@ def list_blocked_dates(user: Annotated[dict, Depends(get_current_user)]):
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
 
 
+def _require_blocked_dates_editor(user: dict) -> None:
+    """Owner/manager, or an advisor granted משימות → ניהול (the round setup's "פרטים טכניים"
+    step adds and removes blocked dates)."""
+    if user["role"] in ("owner", "manager"):
+        return
+    admin_access.require_admin_access(get_admin_client(), user, "admin_tasks_manage")
+
+
 @router.post("/blocked-dates")
 def create_blocked_date(body: BlockedDateIn, user: Annotated[dict, Depends(get_current_user)]):
-    if user["role"] not in ("owner", "manager"):
-        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+    _require_blocked_dates_editor(user)
     if not body.reason.strip():
         raise HTTPException(status_code=400, detail="יש להזין הערה עבור טווח התאריכים החסום")
     if body.scope_field and body.scope_field not in BLOCKED_DATE_SCOPE_FIELDS:
@@ -6173,8 +6183,7 @@ def create_blocked_date(body: BlockedDateIn, user: Annotated[dict, Depends(get_c
 
 @router.delete("/blocked-dates/{blocked_date_id}")
 def delete_blocked_date(blocked_date_id: str, user: Annotated[dict, Depends(get_current_user)]):
-    if user["role"] not in ("owner", "manager"):
-        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+    _require_blocked_dates_editor(user)
     db = get_admin_client()
     db.table("blocked_dates").delete().eq("id", blocked_date_id).eq("org_id", user["org_id"]).execute()
     return {"ok": True}
@@ -13546,13 +13555,13 @@ class ConfirmSeparateIn(BaseModel):
 
 def _meeting_for_overlap_answer(db, user: dict, school_id: str, meeting_id: str) -> dict:
     """The meeting an overlap question was asked about — answerable by its creator, one of its
-    advisors, or an owner/manager."""
+    advisors, or whoever manages others' meetings (owner/manager, or the admin grant)."""
     _require_school_access_for_meeting_activity(db, user, school_id)
     rows = db.table("meetings").select("*").eq("id", meeting_id).eq("school_id", school_id).execute().data
     if not rows:
         raise HTTPException(status_code=404, detail="פגישה לא נמצאה")
     m = rows[0]
-    if (user["role"] not in ("owner", "manager") and m.get("created_by") != user["id"]
+    if (not _manages_others_meetings(db, user) and m.get("created_by") != user["id"]
             and user["id"] not in meeting_overlaps.advisor_ids(m)):
         raise HTTPException(status_code=403, detail="אין לך הרשאה לערוך פגישה זו — הפגישה משויכת ליועץ אחר")
     return m

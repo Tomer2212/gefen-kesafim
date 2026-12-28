@@ -82,7 +82,9 @@ function todayDDMMYY() {
   return `${dd}/${mm}/${yy}`;
 }
 
-export function AdvisorFinderModal({ onClose, schools, users, onBook }) {
+// `canEditSettings`: the exclusions ("החרג יועצים") are owner/manager settings — an advisor
+// granted ניהול → פגישות searches only.
+export function AdvisorFinderModal({ onClose, schools, users, onBook, canEditSettings = true }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [domains, setDomains] = useState([]);
   const [domainLevels, setDomainLevels] = useState({});
@@ -115,6 +117,7 @@ export function AdvisorFinderModal({ onClose, schools, users, onBook }) {
   }
 
   function refreshExclusionCount() {
+    if (!canEditSettings) return;
     axios.get("/schools/advisor-finder/settings")
       .then(res => {
         const ids = res.data?.advisor_finder_excluded_ids || [];
@@ -275,15 +278,17 @@ export function AdvisorFinderModal({ onClose, schools, users, onBook }) {
             {searching ? "מאתר..." : "איתור"}
           </button>
           <button type="button" onClick={onClose} className="btn-ghost text-sm px-4 py-2">סגירה</button>
-          <button type="button" onClick={() => setSettingsOpen(true)}
-            className="btn-ghost flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-xl font-medium">
-            <span aria-hidden="true">⚙</span> החרג יועצים
-            {exclusionCount > 0 && (
-              <span className="inline-flex items-center justify-center w-4 h-4 text-xs font-bold rounded-full bg-blue-50 text-blue-700 leading-none">
-                {exclusionCount}
-              </span>
-            )}
-          </button>
+          {canEditSettings && (
+            <button type="button" onClick={() => setSettingsOpen(true)}
+              className="btn-ghost flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-xl font-medium">
+              <span aria-hidden="true">⚙</span> החרג יועצים
+              {exclusionCount > 0 && (
+                <span className="inline-flex items-center justify-center w-4 h-4 text-xs font-bold rounded-full bg-blue-50 text-blue-700 leading-none">
+                  {exclusionCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         {searching && (

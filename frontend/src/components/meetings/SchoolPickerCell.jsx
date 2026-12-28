@@ -344,8 +344,9 @@ function distinctValues(schools, field) {
  * Fetches its own active-schools list (same GET /schools/ + status-filter convention as
  * PersonalMeetingsTab.jsx), so callers don't need to plumb a schools list down themselves.
  * Free-text search AND structured per-field filters are both offered, combined (AND) — the
- * user explicitly wants both, not one instead of the other, for narrowing down large lists. */
-export function SchoolMultiPickerModal({ selectedIds, onChange, onClose }) {
+ * user explicitly wants both, not one instead of the other, for narrowing down large lists.
+ * `scopeAdmin`: the org's whole list for an advisor granted a ניהול tab (`scope=admin`). */
+export function SchoolMultiPickerModal({ selectedIds, onChange, onClose, scopeAdmin = false }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [schools, setSchools] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -356,11 +357,11 @@ export function SchoolMultiPickerModal({ selectedIds, onChange, onClose }) {
   const [districtFilter, setDistrictFilter] = useState("");
 
   useEffect(() => {
-    axios.get("/schools/")
+    axios.get("/schools/", scopeAdmin ? { params: { scope: "admin" } } : undefined)
       .then(r => setSchools((r.data || []).filter(s => s.status !== "deleted")))
       .catch(() => setSchools([]))
       .finally(() => setLoading(false));
-  }, []);
+  }, [scopeAdmin]);
 
   const filtered = schools.filter(s => {
     if (stageFilter && s.stage !== stageFilter) return false;

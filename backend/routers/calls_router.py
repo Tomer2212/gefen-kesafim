@@ -2321,8 +2321,19 @@ def save_call_contact(
 
 
 @router.get("/calls/{call_id}/transcript")
-def get_call_transcript(user: Annotated[dict, Depends(get_current_user)], call_id: str):
-    admin_access.require_admin_access(get_admin_client(), user, "admin_calls_recordings")
+def get_call_transcript(user: Annotated[dict, Depends(get_current_user)], call_id: str,
+                        call_time: str | None = None):
+    """Owner/manager, an advisor granted "שמיעת הקלטות, קריאת סיכומים ותמלולים", or the
+    user's own call — the same rule as list_calls, which keeps ai_transcript_available on
+    them. An own call is confirmed against the provider's record of its day (`call_time`),
+    never on the client's word."""
+    db = get_admin_client()
+    if not admin_access.has_admin_access(db, user, "admin_calls_recordings"):
+        if not call_time:
+            raise HTTPException(status_code=403, detail="אין לך הרשאה לפעולה זו")
+        call, _ = _find_call_on_day(user["org_id"], call_id, call_time)
+        if not call or not (_is_own_call(call, user["id"]) or call.get("counterpart_user_id") == user["id"]):
+            raise HTTPException(status_code=403, detail="אין לך הרשאה לפעולה זו")
 
     for attempt in range(2):
         try:

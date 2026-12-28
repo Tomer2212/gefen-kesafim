@@ -11,7 +11,7 @@ const PILL_GAP = 10;
 const CASCADE_STEP = 28;
 const CASCADE_CYCLE = 6;
 
-function TranscriptBody({ callId }) {
+function TranscriptBody({ callId, callTime }) {
   const [transcript, setTranscript] = useState(null);
   const [error, setError] = useState("");
 
@@ -19,7 +19,8 @@ function TranscriptBody({ callId }) {
     let cancelled = false;
     (async () => {
       try {
-        const res = await axios.get(`/calls/calls/${callId}/transcript`);
+        // callTime lets the server confirm an advisor's own call against the provider's record.
+        const res = await axios.get(`/calls/calls/${callId}/transcript`, { params: callTime ? { call_time: callTime } : undefined });
         const url = res.data?.url;
         if (!url) throw new Error("no url");
         const fileRes = await axios.get(url);
@@ -29,7 +30,7 @@ function TranscriptBody({ callId }) {
       }
     })();
     return () => { cancelled = true; };
-  }, [callId]);
+  }, [callId, callTime]);
 
   if (error) return <p role="alert" className="text-sm text-red-600">{error}</p>;
   if (!transcript) return (
@@ -197,7 +198,7 @@ function CallNoteWindowItem({ id, data, minimized, minimizedOrder }) {
       </div>
 
       <div className="flex-1 overflow-auto px-5 py-4">
-        {data.kind === "transcript" ? <TranscriptBody callId={data.callId} /> : (
+        {data.kind === "transcript" ? <TranscriptBody callId={data.callId} callTime={data.callTime} /> : (
           <p className="text-sm text-slate-700 leading-relaxed">{data.text || "אין סיכום זמין לשיחה זו."}</p>
         )}
       </div>

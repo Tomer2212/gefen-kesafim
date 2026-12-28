@@ -297,3 +297,60 @@ def test_schools_tab_full_edit_without_money(make_client, grant, admin_db):
     res = adv.put("/schools/year-admin-data/bulk", json={**bulk_service, "items": [
         {"school_id": ORG_A_SCHOOL_ID, "value": None}]})
     assert res.status_code == 200 and not res.json()["updated"]
+
+
+# ── 2026-12-28: what the tasks / meetings tabs use beyond their own routers ──
+
+def test_tasks_tab_reads_work_hours_and_rule_preview(make_client, grant):
+    adv = make_client(ADVISOR)
+    grant([])
+    assert adv.get("/org-settings/work-hours").status_code == 403
+    assert adv.post("/org-settings/meeting-rules/preview", json={"rule": None}).status_code == 403
+    grant(["admin_tab_tasks"])
+    res = adv.get("/org-settings/work-hours")
+    assert res.status_code == 200, res.text
+    assert res.json()["can_edit"] is False  # seen, never edited
+    assert adv.put("/org-settings/work-hours", json={"work_hours": None}).status_code == 403
+    assert adv.post("/org-settings/meeting-rules/preview", json={"rule": None}).status_code == 200
+
+
+def test_tasks_manage_adds_and_removes_blocked_dates(make_client, grant):
+    adv = make_client(ADVISOR)
+    body = {"start_date": "2099-01-01", "end_date": "2099-01-01", "reason": "בדיקה אוטומטית — נמחק מיד"}
+    grant(["admin_tab_tasks"])
+    assert adv.post("/schools/blocked-dates", json=body).status_code == 403
+    assert adv.delete("/schools/blocked-dates/00000000-0000-0000-0000-000000000000").status_code == 403
+    grant(["admin_tab_tasks", "admin_tasks_manage"])
+    res = adv.post("/schools/blocked-dates", json=body)
+    assert res.status_code == 200, res.text
+    assert adv.delete(f"/schools/blocked-dates/{res.json()['id']}").status_code == 200
+
+
+def test_tasks_manage_writes_only_plan_and_length(make_client, grant):
+    adv = make_client(ADVISOR)
+    owner = make_client(ORG_B_OWNER_USER)
+    year = "תשפ\"ז"
+    url = f"/schools/{OTHER_SCHOOL_ID}/year-admin-data"
+    before = owner.get(url, params={"academic_year": year}).json() or {}
+    grant(["admin_tab_tasks"])
+    assert adv.put(url, params={"academic_year": year}, json={"meeting_duration_gefen": 60}).status_code == 403
+    grant(["admin_tab_tasks", "admin_tasks_manage"])
+    try:
+        res = adv.put(url, params={"academic_year": year}, json={"meeting_duration_gefen": 60})
+        assert res.status_code == 200, res.text
+        # The round setup's "כמה פגישות" saves the work plan
+        res = adv.put(url, params={"academic_year": year}, json={"meeting_plan": {"gefen": {"01": 1}}})
+        assert res.status_code == 200, res.text
+        # Service type stays with the card's own edit permissions
+        assert adv.put(url, params={"academic_year": year}, json={"service_type": "gefen"}).status_code == 403
+    finally:
+        owner.put(url, params={"academic_year": year},
+                  json={"meeting_duration_gefen": before.get("meeting_duration_gefen"),
+                        "meeting_plan": before.get("meeting_plan")})
+
+
+def test_own_call_transcript_needs_no_recordings_grant(make_client, grant):
+    grant(["admin_tab_calls"])
+    adv = make_client(ADVISOR)
+    # Without a call time an advisor's own call can't be confirmed → refused, as before
+    assert adv.get("/calls/calls/x/transcript").status_code == 403
