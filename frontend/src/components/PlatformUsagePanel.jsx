@@ -385,7 +385,10 @@ export default function PlatformUsagePanel() {
             {issues.map(i => <li key={i.key}>{i.text}</li>)}
           </ul>
         )}
-        <p className="text-xs text-slate-500 mt-1">רצה בכל יום עבודה (א-ה) ב-07:00, ושולחת מייל והתראה כשמשהו מתקרב למגבלה.</p>
+        <div className="text-slate-700 mt-1">
+          בדיקת ערב אחרונה (זיכרון שרת המסד וחיבורים בלבד): {data.last_evening_check_at ? dateTimeIL(data.last_evening_check_at) : "טרם רצה"}
+        </div>
+        <p className="text-xs text-slate-500 mt-1">בכל יום עבודה (א-ה): בדיקה מלאה ב-07:00, ובדיקת ערב ב-18:00 כדי שיישאר ערב שלם לטפל. שתיהן שולחות מייל והתראה כשמשהו מתקרב למגבלה.</p>
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <ResendCard resend={data.resend} />

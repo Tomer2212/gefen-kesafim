@@ -209,7 +209,7 @@ def test_memory_daily_max_by_israel_day():
     assert rows == [{"date": "2026-12-22", "max_pct": 75.0}, {"date": "2026-12-23", "max_pct": 80.0}]
 
 
-@pytest.mark.parametrize("pct,level", [(70, None), (76, 75), (88, 85), (97, 95), (101, 100)])
+@pytest.mark.parametrize("pct,level", [(65, None), (72, 70), (84, 80), (93, 90), (101, 100)])
 def test_memory_alert_levels(pct, level):
     issues = [i for i in pu._memory_issues(_mem(pct)) if i["key"] == "supabase-memory"]
     assert (issues[0]["level"] if issues else None) == level

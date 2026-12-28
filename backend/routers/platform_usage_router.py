@@ -169,7 +169,7 @@ MEMORY_RESTART_DROP_PCT = 10   # a drop this large between two samples = the ser
 MEMORY_WARMUP_HOURS = 6        # the rate is measured from this long after a restart
 MEMORY_PROJECTION_DAYS = 3     # warn when SEVERE is projected within this many days
 MEMORY_PROJECTION_MIN_DAYS = 3  # ...but only with this much history since the last restart
-MEMORY_ALERT_LEVELS = (75, 85, 95)
+MEMORY_ALERT_LEVELS = (70, 80, 90)  # read at 07:00/18:00 (quiet hours); work-hour peaks run ~10 points higher
 
 
 def _sample_pct(s: dict) -> float:
@@ -376,6 +376,7 @@ def get_usage(user: Annotated[dict, Depends(get_current_user)]):
         "current_week_start": _week_start(now).isoformat(),
         "last_daily_check_at": settings.get("last_daily_check_at"),
         "last_daily_check_result": settings.get("last_daily_check_result"),
+        "last_evening_check_at": settings.get("last_evening_check_at"),
         "settings": {k: settings.get(k) for k in ("resend_monthly_limit", "resend_cycle_day", "render_included_bandwidth_gb")},
     }
 
