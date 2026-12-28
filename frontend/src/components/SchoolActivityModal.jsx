@@ -32,6 +32,7 @@ const SOURCE_LABELS = {
   round_setup: "הכנת סבב פגישות",
   directory_update: "עדכון מהמאגר",
   advisor_pending_alert: "התראת \"יועץ מלווה טרם הוגדר\"",
+  org_request: "עדכון לבקשת הארגון",
 };
 
 const INSTITUTION_FIELDS = new Set([
