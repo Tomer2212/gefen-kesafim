@@ -3698,9 +3698,12 @@ export default function AdminPage() {
   // owner → always true; manager → depends on permDefaults (null while loading → treat as not-yet-known)
   const canAddSchool = myRole === "owner"
     ? true
-    : myRole === "manager" && meFlags !== null
+    : (myRole === "manager" || myRole === "advisor") && meFlags !== null
       ? meFlags.can_add_school
       : null;
+  // ניהול → בתי ספר: an advisor ("הרשאות ניהול") edits the grid — cells, bulk edit, accompanying
+  // advisors — only with "עריכה מלאה"; the financial columns stay hidden either way.
+  const schoolsGridEditable = !isScopedAdvisor || adminActions.includes("admin_schools_edit");
 
   // "ייבוא מאקסל" in the add-school window: can_add_school + can_import_schools (owner always).
   const canImportSchools = myRole === "owner" || (myRole === "manager" && meFlags?.can_import_schools === true);
@@ -3996,7 +3999,7 @@ export default function AdminPage() {
                     document.body
                   )}
                 </div>
-                {!isScopedAdvisor && <button type="button" onClick={() => setBulkEditMode(o => !o)}
+                {schoolsGridEditable && <button type="button" onClick={() => setBulkEditMode(o => !o)}
                   aria-pressed={bulkEditMode}
                   className={`text-sm px-4 py-2 rounded-lg border transition-colors ${
                     bulkEditMode ? "bg-blue-600 border-blue-600 text-white" : "btn-ghost"
@@ -4005,7 +4008,8 @@ export default function AdminPage() {
                 </button>}
                 {/* The file input + windows of "ייבוא מאקסל" (opened from the add-school window). */}
                 {schoolImport.elements}
-                {!isScopedAdvisor && <div className="relative group">
+                {/* An advisor: only with "להוסיף בית ספר חדש" (their personal permissions). */}
+                {(!isScopedAdvisor || canAddSchool === true) && <div className="relative group">
                   <button
                     onClick={canAddSchool === true && !schoolImport.importing ? () => setAddMethodOpen(true) : undefined}
                     disabled={canAddSchool !== true || schoolImport.importing}
@@ -5003,7 +5007,7 @@ export default function AdminPage() {
                                     handlers={rowHandlers}
                                     bulkEditMode={bulkEditMode}
                                     bulkSelection={bulkSelection}
-                                    readOnly={isScopedAdvisor}
+                                    readOnly={!schoolsGridEditable}
                                     users={users}
                                     loadingUsers={loadingUsers}
                                   />

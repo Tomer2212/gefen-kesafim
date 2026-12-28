@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # `available` = its endpoints already honor the key (a tab not yet converted is never offered,
 # or the advisor would see a tab whose every request is refused).
 TABS: list[dict] = [
-    {"key": "admin_tab_schools",     "tab": "schools",     "label": "בתי ספר (צפייה בלבד, בלי נתונים כספיים)", "available": True},
+    {"key": "admin_tab_schools",     "tab": "schools",     "label": "בתי ספר (בלי נתונים כספיים)", "available": True},
     {"key": "admin_tab_users",       "tab": "users",       "label": "משתמשים",       "available": True},
     {"key": "admin_tab_tasks",       "tab": "tasks",       "label": "משימות וסבבי פגישות", "available": True},
     {"key": "admin_tab_meetings",    "tab": "meetings",    "label": "פגישות",        "available": True},
@@ -41,6 +41,8 @@ ACTIONS: list[dict] = [
      "label": "קביעה, עריכה ומחיקה של פגישות של יועצים אחרים"},
     {"key": "admin_tasks_manage", "parent": "admin_tab_tasks",
      "label": "יצירה, שליחה ועריכה של משימות וסבבי פגישות (נשלחים מיילים לבתי ספר בשם הארגון)"},
+    {"key": "admin_schools_edit", "parent": "admin_tab_schools",
+     "label": "עריכה מלאה — בטבלה (כולל עריכה מרובה ושיוך יועצים מלווים) ובכרטיס בית הספר, בלי נתונים כספיים"},
     {"key": "admin_users_manage", "parent": "admin_tab_users",
      "label": "עריכת פרטי יועצים (שם, טלפון עבודה, תחומי ידע) והזמנת יועצים חדשים"},
     {"key": "admin_connections_manage", "parent": "admin_tab_connections",
@@ -122,6 +124,15 @@ SCHOOLS_TAB_YEAR_FIELDS = frozenset({
     "year_gefen_accounts", "meeting_plan",
     # enrichment added by list_year_admin_data
     "resolved_gefen_accounts", "control_letters", "meeting_participants_effective", "meeting_participants_from_year",
+})
+
+# What "עריכה מלאה" (admin_schools_edit) lets an advisor write in a school's year data from
+# ניהול → בתי ספר (single cell or bulk) — the same non-financial fields it shows them.
+SCHOOLS_EDIT_YEAR_FIELDS = frozenset(SCHOOLS_TAB_YEAR_FIELDS - {
+    "id", "school_id", "academic_year", "created_at", "updated_at", "year_gefen_accounts",
+    "resolved_gefen_accounts", "control_letters", "meeting_participants_effective", "meeting_participants_from_year",
+    # server-maintained summaries of the "סגירת שנה" notes — never written directly
+    "closure_parents_notes", "closure_authority_notes",
 })
 
 

@@ -262,3 +262,38 @@ def test_advisor_is_notified_of_an_added_action(make_client, grant, admin_db):
     assert rows and (not since or rows[0]["created_at"] > since[0]["created_at"])
     assert "נוספה לך הרשאה" in rows[0]["data"]["title"]
     assert rows[0]["data"].get("deeplink") == "/admin"
+
+
+def test_schools_tab_full_edit_without_money(make_client, grant, admin_db):
+    adv = make_client(ADVISOR)
+    yad = admin_db.table("school_year_admin_data").select("academic_year, service_type, order_amount_gefen") \
+        .eq("school_id", OTHER_SCHOOL_ID).limit(1).execute().data
+    year = yad[0]["academic_year"] if yad else "תשפ\"ו"
+    service_type = yad[0]["service_type"] if yad else None
+    edu = admin_db.table("schools").select("education_authority").eq("id", OTHER_SCHOOL_ID).execute().data[0]["education_authority"]
+    bulk_service = {"field": "service_type", "academic_year": year,
+                    "items": [{"school_id": OTHER_SCHOOL_ID, "value": service_type}]}
+
+    # View only: no grid edits, no direct card edit
+    grant(["admin_tab_schools"])
+    assert adv.get("/schools/users/me").json()["can_edit_school_directly"] is False
+    assert adv.put("/schools/bulk-field", json={"field": "education_authority", "items": [
+        {"school_id": OTHER_SCHOOL_ID, "value": edu}]}).status_code == 403
+    res = adv.put("/schools/year-admin-data/bulk", json=bulk_service)
+    assert res.status_code == 200 and not res.json()["updated"] and res.json()["failed"]
+
+    # "עריכה מלאה": the grid (single + bulk) and the card edit directly — the same value written back
+    grant(["admin_tab_schools", "admin_schools_edit"])
+    assert adv.get("/schools/users/me").json()["can_edit_school_directly"] is True
+    assert adv.put("/schools/bulk-field", json={"field": "education_authority", "items": [
+        {"school_id": OTHER_SCHOOL_ID, "value": edu}]}).status_code == 200
+    res = adv.put("/schools/year-admin-data/bulk", json=bulk_service)
+    assert res.status_code == 200 and not res.json()["failed"], res.json()
+    # ...but never a financial field, in bulk
+    res = adv.put("/schools/year-admin-data/bulk", json={"field": "hours_ordered", "academic_year": year,
+                                                          "items": [{"school_id": OTHER_SCHOOL_ID, "value": None}]})
+    assert res.status_code == 200 and not res.json()["updated"] and res.json()["failed"]
+    # ...and never another org's school
+    res = adv.put("/schools/year-admin-data/bulk", json={**bulk_service, "items": [
+        {"school_id": ORG_A_SCHOOL_ID, "value": None}]})
+    assert res.status_code == 200 and not res.json()["updated"]

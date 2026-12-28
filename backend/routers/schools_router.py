@@ -1911,7 +1911,8 @@ def bulk_update_school_field(
     `school_year_admin_data`. Only a fixed allowlist of safe fields may be targeted — never
     identity fields like symbol/name — as defense in depth beyond the frontend's own
     restrictions."""
-    _require_manager(user)
+    # Also an advisor with "הרשאות ניהול" → בתי ספר → "עריכה מלאה".
+    admin_access.require_admin_access(get_admin_client(), user, "admin_schools_edit")
     allowed_bulk_fields = {"finance_software", "finance_software_other_text", "education_authority", "sector", "ministry_stage", "ministry_stage_other_text",
                            *_PROFILE_BULK_FIELDS}
     if body.field not in allowed_bulk_fields:
@@ -2000,7 +2001,8 @@ def set_advisor_pending(
     """Marks / unmarks one advisor type as "טרם הוגדר" on many schools (ניהול → בתי ספר grid,
     single cell or bulk). Marking skips a school that has an advisor of that type — the grid
     removes its advisors first. Returns the schools changed and those skipped."""
-    _require_manager(user)
+    # Also an advisor with "הרשאות ניהול" → בתי ספר → "עריכה מלאה".
+    admin_access.require_admin_access(get_admin_client(), user, "admin_schools_edit")
     if body.advisor_type not in advisor_pending.ADVISOR_TYPES:
         raise HTTPException(status_code=400, detail="סוג יועץ לא תקין")
     if not body.school_ids:
@@ -2593,6 +2595,11 @@ def _check_year_admin_field_access(db, user: dict, school_id: str, fields: set[s
     if not _advisor_has_school_access(db, user, school_id):
         raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
     extra = fields - _YEAR_ADMIN_ADVISOR_ALLOWED_FIELDS
+    # "הרשאות ניהול" → בתי ספר → "עריכה מלאה": every non-financial field, from the card or the
+    # admin grid (single cell or bulk) — admin_access.SCHOOLS_EDIT_YEAR_FIELDS.
+    if extra and not (extra - admin_access.SCHOOLS_EDIT_YEAR_FIELDS) and admin_access.has_admin_access(
+            db, user, "admin_schools_edit"):
+        return
     if extra and not (card and not (extra - _YEAR_ADMIN_DIRECT_EDIT_FIELDS) and _edits_card_directly(db, user, school_id)):
         raise HTTPException(status_code=403, detail="אין הרשאה לעדכן שדות אלו")
 
@@ -4828,7 +4835,8 @@ def bulk_assign_typed_advisor(
     never removes other advisors already assigned there. Returns which schools were newly
     assigned vs. already had this advisor, so the frontend's Undo can revert only the former
     (schools that already had the advisor before this bulk action must be left untouched)."""
-    _require_manager(user)
+    # Also an advisor with "הרשאות ניהול" → בתי ספר → "עריכה מלאה".
+    admin_access.require_admin_access(get_admin_client(), user, "admin_schools_edit")
     table = _typed_advisor_table(service_type)
     if not body.school_ids:
         raise HTTPException(status_code=400, detail="לא נבחרו בתי ספר")
@@ -4898,7 +4906,8 @@ def bulk_unassign_typed_advisor(
     exactly the given school_ids (the ones a prior bulk-assign newly added, never schools that
     already had this advisor beforehand), mirroring the same 'drop from advisor_schools only if
     not left in any other typed list' guard as the single-school unassign endpoint."""
-    _require_manager(user)
+    # Also an advisor with "הרשאות ניהול" → בתי ספר → "עריכה מלאה".
+    admin_access.require_admin_access(get_admin_client(), user, "admin_schools_edit")
     table = _typed_advisor_table(service_type)
     if not body.school_ids:
         raise HTTPException(status_code=400, detail="לא נבחרו בתי ספר")
@@ -14526,6 +14535,11 @@ def _check_permission(db, user: dict, permission: str) -> bool:
     is never cached, so a transient failure doesn't outlive its own request.
     """
     if user["role"] == "owner":
+        return True
+    # "הרשאות ניהול" → בתי ספר → "עריכה מלאה" is direct editing of the school's details, so every
+    # direct-edit path (card, contacts, accompanying advisors, accounts) treats it as this permission.
+    if (permission == "can_edit_school_directly" and user["role"] == "advisor"
+            and admin_access.has_admin_access(db, user, "admin_schools_edit")):
         return True
 
     key = (user["id"], user["role"], user.get("org_id"), permission)
