@@ -5,6 +5,13 @@ import HourMinuteInput from "./HourMinuteInput";
 import { SLOT_LABELS } from "./meetings/meetingCoordinatorSlots";
 import { FOUNDED_YEAR_ERROR, foundedYearForApi, foundedYearInput, isValidFoundedYear } from "../constants/schoolProfileFields";
 import { compareItems } from "./schoolImport/existingSchoolCompare";
+import { ACCESS_PICK_ADVISORS, ACCESS_PICK_ALL, accessFromPicks } from "./schoolImport/schoolImportConfig";
+
+// A "גישה" cell that isn't exactly a user may also mean one of the two words.
+const ACCESS_WORD_PICKS = [
+  { id: ACCESS_PICK_ALL, full_name: "כולם (כל המשתמשים)" },
+  { id: ACCESS_PICK_ADVISORS, full_name: "היועצים המלווים של בית הספר" },
+];
 
 // Interactive resolution modal for the school Excel import. Mirrors the UX of
 // MeetingImportProblemsModal: one card per problematic row, every problem must be
@@ -44,7 +51,7 @@ const EMPTY = "__empty__"; // "leave this field empty" sentinel for select resol
 const pickedIds = (v) => (Array.isArray(v) ? v : (v && v !== SKIP ? [v] : []));
 const isPickDone = (v) => v === SKIP || pickedIds(v).length > 0;
 
-function AdvisorMultiPick({ idPrefix, label, value, candidates, allUsers, firstPlaceholder, skipLabel, skippedText, onChange, onToggleInvite }) {
+function AdvisorMultiPick({ idPrefix, label, value, candidates, allUsers, firstPlaceholder, skipLabel, skippedText, onChange, onToggleInvite, forAccess = false }) {
   if (value === SKIP) {
     return (
       <p className="text-xs text-emerald-800">
@@ -72,7 +79,7 @@ function AdvisorMultiPick({ idPrefix, label, value, candidates, allUsers, firstP
         <label htmlFor={idPrefix} className="sr-only">{label}</label>
         <select id={idPrefix} value="" onChange={e => e.target.value && onChange([...ids, e.target.value])}
           className="text-xs border border-amber-300 rounded-lg px-2 py-1.5 bg-white">
-          <option value="">{ids.length ? "+ הוסף עוד יועץ..." : firstPlaceholder}</option>
+          <option value="">{ids.length ? (forAccess ? "+ הוסף עוד..." : "+ הוסף עוד יועץ...") : firstPlaceholder}</option>
           {left.map(u => <option key={u.id} value={u.id}>{u.full_name || u.email}</option>)}
         </select>
         {ids.length === 0 && (
@@ -88,7 +95,7 @@ function AdvisorMultiPick({ idPrefix, label, value, candidates, allUsers, firstP
           </button>
         )}
       </div>
-      <p className="text-[11px] text-slate-500">אפשר לבחור יותר מיועץ אחד — למשל כשבתא נכתבו כמה יועצים יחד.</p>
+      <p className="text-[11px] text-slate-500">{forAccess ? "אפשר לבחור כמה משתמשים, או \"כולם\" / \"היועצים המלווים\"." : "אפשר לבחור יותר מיועץ אחד — למשל כשבתא נכתבו כמה יועצים יחד."}</p>
     </div>
   );
 }
@@ -272,7 +279,9 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
     patchMany(members, (cur) => ({ tokens: { ...(cur.tokens || {}), [key]: value } }));
 
   const advisorProblemList = (row) =>
-    ["gefen", "current", "district"].flatMap(t => (row.advisorProblems[t] || []).map((p, i) => ({ ...p, _key: `${t}::${i}` })));
+    ["gefen", "current", "district", "access"].flatMap(t => (row.advisorProblems[t] || []).map((p, i) => ({ ...p, _key: `${t}::${i}` })));
+  // The column a user name came from: "יועץ מלווה [type]", or "גישה" (its users ride on the same picks).
+  const nameColumn = (t, label) => (t === "access" ? "גישה" : `יועץ מלווה ${label}`);
 
   function finalIds(row, t) {
     const r = getRes(row);
@@ -344,7 +353,8 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
   }
   const groups = buildGroups();
   // The same name in the other advisor columns (e.g. "יוסקלה" also under יועץ מלווה שוטף).
-  const otherColumnGroups = (g) => groups.allAdvisor.filter(o => o.kind === g.kind && o.tokenKey === g.tokenKey && o.type !== g.type);
+  const otherColumnGroups = (g) => groups.allAdvisor.filter(o => o.kind === g.kind && o.tokenKey === g.tokenKey && o.type !== g.type
+    && (o.type === "access") === (g.type === "access"));
   function advisorGroupMembers(g) {
     return crossColumn[g.key] ? [...g.members, ...otherColumnGroups(g).flatMap(o => o.members)] : g.members;
   }
@@ -468,6 +478,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
           current: finalIds(row, "current"),
           district: finalIds(row, "district"),
         },
+        access: accessFromPicks(row.access, finalIds(row, "access")),
         generalNotes: row.generalNotes,
       },
     };
@@ -634,21 +645,22 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
                 const mixed = !same && memberValues.some(isPickDone);
                 const others = otherColumnGroups(g);
                 const othersCount = others.reduce((n, o) => n + o.members.length, 0);
-                const candidates = g.kind === "advisor_ambiguous" && g.candidateIds?.length ? allUsers.filter(u => g.candidateIds.includes(u.id)) : allUsers;
+                const candidates = g.kind === "advisor_ambiguous" && g.candidateIds?.length ? allUsers.filter(u => g.candidateIds.includes(u.id))
+                  : g.type === "access" ? [...ACCESS_WORD_PICKS, ...allUsers] : allUsers;
                 const inviteKey = `group:${g.key}`;
                 const apply = (value) => patchMany(members, (cur, m) => ({ picks: { ...cur.picks, [m.pickKey]: value } }));
                 return (
                   <div key={g.key} className={`rounded-lg border p-2.5 space-y-1.5 ${chosen ? "bg-emerald-50 border-emerald-200" : "bg-white border-amber-100"}`}>
                     <p className="text-xs text-slate-700">
                       {g.kind === "advisor_ambiguous"
-                        ? <>בעמודה <b>יועץ מלווה {g.typeLabel}</b> השם <b>"{g.token}"</b> תואם לכמה משתמשים במערכת ({g.members.length} שורות). לאיזה משתמש התכוונת?</>
-                        : <>בעמודה <b>יועץ מלווה {g.typeLabel}</b> השם <b>"{g.token}"</b> לא תואם לאף משתמש במערכת ({g.members.length} שורות). לאיזה משתמש לשייך את השם הזה?</>}
+                        ? <>בעמודה <b>{nameColumn(g.type, g.typeLabel)}</b> השם <b>"{g.token}"</b> תואם לכמה משתמשים במערכת ({g.members.length} שורות). לאיזה משתמש התכוונת?</>
+                        : <>בעמודה <b>{nameColumn(g.type, g.typeLabel)}</b> השם <b>"{g.token}"</b> לא תואם לאף משתמש במערכת ({g.members.length} שורות). לאיזה משתמש לשייך את השם הזה?</>}
                     </p>
                     {others.length > 0 && (
                       <label className="flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
                         <input type="checkbox" checked={!!crossColumn[g.key]} className="accent-blue-600"
                           onChange={e => setCrossColumn(prev => ({ ...prev, [g.key]: e.target.checked }))} />
-                        החל גם על השם הזה בעמודות {others.map(o => `יועץ מלווה ${o.typeLabel}`).join(", ")} ({othersCount} שורות)
+                        החל גם על השם הזה בעמודות {others.map(o => nameColumn(o.type, o.typeLabel)).join(", ")} ({othersCount} שורות)
                       </label>
                     )}
                     {chosen && value !== SKIP && (
@@ -659,7 +671,7 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
                     )}
                     <AdvisorMultiPick
                       idPrefix={`imp-grp-${gi}`} label={`שייך את "${g.token}" בכל השורות`}
-                      value={value} candidates={candidates} allUsers={allUsers}
+                      value={value} candidates={candidates} allUsers={[...ACCESS_WORD_PICKS, ...allUsers]} forAccess={g.type === "access" && g.kind !== "advisor_ambiguous"}
                       firstPlaceholder={`שייך בכל ${members.length} השורות ל...`}
                       skipLabel="דלג על השיוך בכל השורות" skippedText={`דילוג על השיוך ב-${members.length} שורות`}
                       onChange={apply}
@@ -1168,18 +1180,18 @@ export function SchoolImportProblemsModal({ rows, users, requiredTypesFor, slots
                       const done = isPickDone(picked);
                       const candidates = p.kind === "advisor_ambiguous" && p.candidateIds?.length
                         ? allUsers.filter(u => p.candidateIds.includes(u.id))
-                        : allUsers;
+                        : p.type === "access" ? [...ACCESS_WORD_PICKS, ...allUsers] : allUsers;
                       return (
                         <div key={p._key} className={`rounded-lg border p-2.5 space-y-1.5 ${done ? "bg-emerald-50 border-emerald-200" : "bg-white border-amber-100"}`}>
                           <p className="text-xs text-slate-700">
-                            <b>יועץ מלווה — {p.typeLabel}:</b>{" "}
+                            <b>{p.type === "access" ? "גישה" : `יועץ מלווה — ${p.typeLabel}`}:</b>{" "}
                             {p.kind === "advisor_ambiguous"
                               ? <>"{p.token}" תואם למספר משתמשים — יש לבחור</>
                               : <>"{p.token}" לא זוהה כמשתמש במערכת</>}
                           </p>
                           <AdvisorMultiPick
-                            idPrefix={`imp-adv-${row.rowIndex}-${p._key}`} label={`בחר יועץ עבור ${p.typeLabel}`}
-                            value={picked} candidates={candidates} allUsers={allUsers}
+                            idPrefix={`imp-adv-${row.rowIndex}-${p._key}`} label={p.type === "access" ? "בחר משתמש עבור גישה" : `בחר יועץ עבור ${p.typeLabel}`}
+                            value={picked} candidates={candidates} allUsers={[...ACCESS_WORD_PICKS, ...allUsers]} forAccess={p.type === "access" && p.kind !== "advisor_ambiguous"}
                             firstPlaceholder="בחר משתמש..." skipLabel="דלג על שיוך זה" skippedText="דילוג על שיוך זה"
                             onChange={v => setPick(row, p._key, v)}
                             onToggleInvite={canInviteUsers ? () => setInviteOpenKey(inviteOpenKey === `${row.rowIndex}:${p._key}` ? null : `${row.rowIndex}:${p._key}`) : undefined}

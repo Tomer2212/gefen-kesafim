@@ -232,7 +232,10 @@ function formatFixed(field, value, users) {
   const kind = field.fixed?.kind;
   if (kind === "select" || kind === "role") return field.fixed.options.find(o => o.value === value)?.label || String(value);
   if (kind === "duration") return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
-  if (kind === "users") return (value || []).map(id => { const u = users.find(x => x.id === id); return u ? (u.full_name || u.email) : "?"; }).join(", ");
+  if (kind === "users" || (kind === "access" && Array.isArray(value))) {
+    return (value || []).map(id => { const u = users.find(x => x.id === id); return u ? (u.full_name || u.email) : "?"; }).join(", ");
+  }
+  if (kind === "access") return value === "all" ? "כולם" : "היועצים המלווים";
   return String(value);
 }
 
@@ -334,7 +337,21 @@ function FixedValueControl({ field, value, users, hasColumn, onChange }) {
             <HourMinuteInput idPrefix={`fixed-${field.key}`} label={field.label} minutes={draft ?? null}
               onChange={v => setDraft(v == null ? undefined : v)} />
           )}
-          {kind === "users" && (
+          {kind === "access" && (
+            // "גישה": everyone / the school's accompanying advisors / chosen users (draft = "all" | "advisors" | [ids]).
+            <fieldset className="space-y-1">
+              <legend className="sr-only">{field.label}</legend>
+              {[["all", "כולם"], ["advisors", "היועצים המלווים של כל בית ספר"], ["users", "משתמשים מסוימים"]].map(([v, label]) => (
+                <label key={v} className="flex items-center gap-2 text-sm cursor-pointer">
+                  <input type="radio" name={`fixed-${field.key}-mode`} className="accent-violet-600"
+                    checked={v === "users" ? Array.isArray(draft) : draft === v}
+                    onChange={() => setDraft(v === "users" ? [] : v)} />
+                  {label}
+                </label>
+              ))}
+            </fieldset>
+          )}
+          {(kind === "users" || (kind === "access" && Array.isArray(draft))) && (
             <div className="space-y-1.5">
               <label htmlFor={`fixed-${field.key}-q`} className="sr-only">חיפוש משתמש</label>
               <input id={`fixed-${field.key}-q`} type="text" value={userQuery} onChange={e => setUserQuery(e.target.value)}
@@ -352,7 +369,7 @@ function FixedValueControl({ field, value, users, hasColumn, onChange }) {
                 })}
                 {users.length === 0 && <p className="px-2 py-2 text-xs text-slate-400">אין משתמשים להצגה</p>}
               </div>
-              <p className="text-[11px] text-slate-500">אפשר לבחור יותר מיועץ אחד.</p>
+              <p className="text-[11px] text-slate-500">{kind === "access" ? "אפשר לבחור כמה משתמשים." : "אפשר לבחור יותר מיועץ אחד."}</p>
             </div>
           )}
           <div className="flex items-center gap-2 pt-1">

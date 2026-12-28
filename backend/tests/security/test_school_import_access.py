@@ -100,13 +100,15 @@ def test_preview_hides_a_school_the_advisor_cannot_see(make_client, overrides, t
     assert o["current"]["school"]["name"] == open_school["name"]
 
 
-def test_preview_direct_edit_only_for_an_assigned_school(make_client, overrides, temp_schools, admin_db):
+def test_preview_direct_edit_for_every_school_the_advisor_can_see(make_client, overrides, temp_schools):
+    """Direct edit covers any school the advisor has access to, not only one they accompany (2026-12-28)."""
     make, _ = temp_schools
-    school = make(restrict_access_to=None)
-    admin_db.table("advisor_schools").insert({"advisor_id": ORG_B_MANAGER_USER["id"], "school_id": school["id"]}).execute()
+    open_school = make(restrict_access_to=None)   # not assigned
+    hidden = make(restrict_access_to=[])
     overrides(can_add_school=True, can_import_schools=True, can_edit_school_directly=True)
-    item = make_client(ORG_B_AS_ADVISOR).post("/schools/import/preview", json={"symbols": [school["symbol"]]}).json()["symbols"][school["symbol"]]
-    assert item["edit_mode"] == "direct"
+    items = make_client(ORG_B_AS_ADVISOR).post("/schools/import/preview", json={"symbols": [open_school["symbol"], hidden["symbol"]]}).json()["symbols"]
+    assert items[open_school["symbol"]]["edit_mode"] == "direct"
+    assert items[hidden["symbol"]]["no_access"] is True
 
 
 def test_manager_preview_returns_current_values(make_client, temp_schools):

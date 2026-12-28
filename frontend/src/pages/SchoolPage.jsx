@@ -3286,6 +3286,9 @@ export default function SchoolPage() {
     setTimeout(() => setMeetingReminderToasts(prev => prev.filter(t => t.id !== id)), 3000);
   }
   const [canEditDirectly, setCanEditDirectly] = useState(false);
+  // "פרטי ליווי" + "יועצים מלווים" in edit mode: owner/manager, or an advisor who edits the card
+  // directly — on any school whose card they can open (the server's _edits_card_directly).
+  const editsAccompaniment = role === "owner" || role === "manager" || (role === "advisor" && canEditDirectly);
   const [canAddSchool, setCanAddSchool] = useState(false);
   // Onboarding mode — a directory copy ("מהמאגר") being added to the client list: the card is in
   // edit mode and these "פרטי ליווי" drafts are sent with "שמור והוסף לרשימת הלקוחות".
@@ -3358,9 +3361,9 @@ export default function SchoolPage() {
   useEffect(() => {
     if (!isEditing || !focusedSection) return;
     const inEdit = ["institution", "accompaniment", "contacts"];
-    if (role === "owner" || role === "manager") inEdit.push("advisors");
+    if (editsAccompaniment) inEdit.push("advisors");
     if (!inEdit.includes(focusedSection)) setFocusedSection(null);
-  }, [isEditing, focusedSection, role]);
+  }, [isEditing, focusedSection, editsAccompaniment]);
 
   const [isRequesting, setIsRequesting] = useState(false);
   const [requestForm, setRequestForm] = useState({});
@@ -3917,7 +3920,7 @@ export default function SchoolPage() {
     }
   }
 
-  function startEdit(requestMode = false) {
+  function startEdit(requestMode = false, { onboard = false } = {}) {
     const formData = {
       name: school.name || "",
       symbol: school.symbol || "",
@@ -3977,7 +3980,8 @@ export default function SchoolPage() {
     loadAccountsDraft(academicYear);
     setTriedSave(false);
     setAccessLinkedToAdvisors(false);
-    if (role === "owner" || role === "manager") {
+    // An advisor adding a directory copy picks the advisors in the onboarding panel instead.
+    if (editsAccompaniment && !requestMode && !(onboard && role === "advisor")) {
       axios.get(`/schools/${schoolId}/advisors`).then(res => {
         setSchoolAdvisors(res.data || []);
       }).catch(() => {});
@@ -4000,7 +4004,7 @@ export default function SchoolPage() {
         setDraftTypedAdvisorIds(ids);
         setOriginalTypedAdvisorIds(ids);
       });
-      loadUsers();
+      loadAdvisorChoices().catch(() => {});
     }
     setIsEditing(true);
     setIsRequestMode(requestMode);
@@ -4021,7 +4025,7 @@ export default function SchoolPage() {
 
   function startOnboarding() {
     if (!school || school.status !== "directory" || !canAddSchool) return;
-    startEdit(false);
+    startEdit(false, { onboard: true });
     if (!(role === "owner" || role === "manager")) {
       setDraftTypedAdvisorIds(emptyTypedAdvisorIds);
       setOriginalTypedAdvisorIds(emptyTypedAdvisorIds);
@@ -4125,10 +4129,13 @@ export default function SchoolPage() {
       return false;
     }
     const managingAdvisors = role === "owner" || role === "manager";
+    // The ליווי fields + accompanying advisors are saved from here (an advisor adding a directory
+    // copy sends theirs with the client-list call instead).
+    const editsAdvisors = managingAdvisors || (editsAccompaniment && !onboarding);
     const requiredServiceTypes = activeServiceTypes(editServiceType);
     const clientStatus = onboarding ? onboarding.client_status : yearAdminData.client_status;
     const pendingDraft = editForm.advisor_pending_types || [];
-    if ((managingAdvisors || onboarding) && clientStatus === "active"
+    if ((editsAdvisors || onboarding) && clientStatus === "active"
         && requiredServiceTypes.some(t => draftTypedAdvisorIds[t].length === 0 && !pendingDraft.includes(t))) {
       setSaveError('יש לבחור לפחות יועץ מלווה אחד עבור כל סוג שירות פעיל (גפן/שוטף/מחוז), או לסמן "טרם הוגדר".');
       return false;
@@ -4142,7 +4149,7 @@ export default function SchoolPage() {
       drafts = { ...drafts, [academicYear]: { ...(drafts[academicYear] || {}),
         meeting_plan: { ...(meetingField("meeting_plan") || {}), [SEPARATE_KEY]: true } } };
       setMeetingDrafts(drafts);
-    } else if (managingAdvisors && separateAskedForRef.current !== coordinatorsKey && shouldAskSeparateMeetings({
+    } else if (editsAdvisors && separateAskedForRef.current !== coordinatorsKey && shouldAskSeparateMeetings({
       before: originalForm, after: editForm, serviceType: editServiceType, plan: meetingField("meeting_plan"),
     })) {
       setSeparatePrompt(true);
@@ -4186,18 +4193,22 @@ export default function SchoolPage() {
       // notifications limited to real, saved changes instead of every click. Each typed
       // assign/unassign call also keeps the general advisor_schools access table in sync
       // server-side, so there's no separate general diff to send from here anymore.
-      if (managingAdvisors) {
-        for (const t of ["gefen", "current", "district"]) {
-          const addedT = draftTypedAdvisorIds[t].filter(id => !originalTypedAdvisorIds[t].includes(id));
-          const removedT = originalTypedAdvisorIds[t].filter(id => !draftTypedAdvisorIds[t].includes(id));
-          for (const id of addedT) {
+      // The caller's own removal goes last: an advisor who takes themselves off the school
+      // may lose access to it, and every other change must be saved by then.
+      async function applyTypedAdvisorChanges() {
+        const types = ["gefen", "current", "district"];
+        const removed = types.flatMap(t => originalTypedAdvisorIds[t]
+          .filter(id => !draftTypedAdvisorIds[t].includes(id)).map(id => [t, id]));
+        for (const t of types) {
+          for (const id of draftTypedAdvisorIds[t].filter(id => !originalTypedAdvisorIds[t].includes(id))) {
             await axios.post(`/schools/${schoolId}/advisors/${t}`, { advisor_id: id }, SCHOOL_CARD_SURFACE);
           }
-          for (const id of removedT) {
-            await axios.delete(`/schools/${schoolId}/advisors/${t}/${id}`, SCHOOL_CARD_SURFACE);
-          }
+        }
+        for (const [t, id] of [...removed.filter(([, id]) => id !== currentUser?.id), ...removed.filter(([, id]) => id === currentUser?.id)]) {
+          await axios.delete(`/schools/${schoolId}/advisors/${t}/${id}`, SCHOOL_CARD_SURFACE);
         }
       }
+      if (managingAdvisors) await applyTypedAdvisorChanges();
       // "אותו מנהל/ת לשתי החטיבות" — the חט"ב fields are hidden in the UI, so keep them
       // in sync with the חט"ע ones rather than sending stale/blank data.
       const chativaSync = {
@@ -4238,7 +4249,7 @@ export default function SchoolPage() {
         advisor_pending_types: pendingToSave.length ? pendingToSave : null }, SCHOOL_CARD_SURFACE);
       const decisionsError = await applyContactChangeDecisions(schoolId, opts.contactDecisions);
       if (opts.contactDecisions?.length && !decisionsError) loadMeetings({ silent: true });
-      if (managingAdvisors && (meetingDraftsDirty || opts.markSeparate)) {
+      if (editsAdvisors && (meetingDraftsDirty || opts.markSeparate)) {
         for (const [year, d] of Object.entries(drafts)) {
           const changed = year === academicYear
             ? Object.fromEntries(Object.entries(d).filter(([f, v]) => !sameValue(v, yearAdminData[f]))) : d;
@@ -4247,6 +4258,7 @@ export default function SchoolPage() {
           if (year === academicYear) setYearAdminData(prev => ({ ...prev, ...changed }));
         }
       }
+      if (editsAdvisors && !managingAdvisors) await applyTypedAdvisorChanges();
       if (onboarding) {
         try {
           await axios.post(`/directory/client-list/${schoolId}`, {
@@ -4287,7 +4299,7 @@ export default function SchoolPage() {
         }).catch(() => {});
       }
       let updatedAdvisors = schoolAdvisors;
-      if (managingAdvisors) {
+      if (editsAdvisors) {
         const updatedTyped = {
           gefen: draftTypedAdvisorIds.gefen.map(id => users.find(u => u.id === id)).filter(Boolean),
           current: draftTypedAdvisorIds.current.map(id => users.find(u => u.id === id)).filter(Boolean),
@@ -5146,7 +5158,7 @@ export default function SchoolPage() {
                     <div className={sectionHeaderCls}>{sectionTitle(Handshake, "פרטי ליווי", ACCENT_EMERALD)}{focusBtn("accompaniment", "פרטי ליווי")}</div>
                     <div className={sectionBodyCls}>
                     <div className="grid grid-cols-3 gap-3">
-                      {(role === "owner" || role === "manager") && (
+                      {editsAccompaniment && (
                         <div className={tileCls}>
                           <label htmlFor="client-status-select" className={`${tileLabelCls} block`}>סטטוס לקוח</label>
                           {school?.status === "directory" ? (
@@ -5163,7 +5175,7 @@ export default function SchoolPage() {
                         </div>
                       )}
 
-                      {(role === "owner" || role === "manager") && !onboarding && (
+                      {editsAccompaniment && !onboarding && (
                         <div className={tileCls}>
                           <label htmlFor="service-type-select" className={`${tileLabelCls} block`}>סוג שירות</label>
                           <select id="service-type-select" className={editFieldCls(false, !yearAdminData.service_type)}
@@ -5200,7 +5212,7 @@ export default function SchoolPage() {
                         )}
                       </div>
 
-                      {(role === "owner" || role === "manager") && (
+                      {editsAccompaniment && !(onboarding && role === "advisor") && (
                         <div className={tileCls}>
                           <span className={`${tileLabelCls} block`}>אמצעי הזמנה</span>
                           <MultiSelectChips compact options={FUNDING_METHOD_OPTIONS}
@@ -5223,7 +5235,7 @@ export default function SchoolPage() {
                         </div>
                       )}
 
-                      {(role === "owner" || role === "manager") && (
+                      {editsAccompaniment && !(onboarding && role === "advisor") && (
                         <div className={`${tileCls} col-span-2`}>
                           <span className={`${tileLabelCls} inline-flex items-center gap-1`}>
                             <QuestionTooltip text="בחר למי תהיה גישה לנתוני בית הספר." label="מידע על הגדרת גישה" />
@@ -5512,7 +5524,7 @@ export default function SchoolPage() {
 
                   {/* יועצים מלווים — per-service-type advisor editor (גפן/שוטף/מחוז), split
                       out into its own card, mirroring display mode's separate card. */}
-                  {(role === "owner" || role === "manager") && (
+                  {editsAccompaniment && !(onboarding && role === "advisor") && (
                   <div className={`${sectionCardCls} ${sectionHidden("advisors")} ${sectionFocusCls("advisors")}`}>
                     <div className={sectionHeaderCls}>{sectionTitle(UsersRound, "יועצים מלווים", ACCENT_VIOLET)}{focusBtn("advisors", "יועצים מלווים")}</div>
                     <div className={sectionBodyCls}>
@@ -5530,7 +5542,7 @@ export default function SchoolPage() {
                                   <AdvisorSearch compact schoolId={schoolId} selectedIds={draftTypedAdvisorIds[key]} users={users}
                                     loadingUsers={loadingUsers}
                                     onChange={ids => setDraftTypedAdvisorIds(p => ({ ...p, [key]: ids }))}
-                                    onRetry={loadUsers} invalid={invalid}
+                                    onRetry={loadAdvisorChoices} invalid={invalid}
                                     pending={isPending && draftTypedAdvisorIds[key].length === 0}
                                     onPendingChange={on => {
                                       if (on) setDraftTypedAdvisorIds(p => ({ ...p, [key]: [] }));

@@ -130,6 +130,7 @@ export const IMPORT_FIELDS_BASE = [
   { key: "order_method",          label: "אמצעי הזמנה",           required: false, hint: "פרטי / רשות / מחוז / אחר — כמה ערכים מפרידים בפסיק; פירוט ל\"אחר\" אחרי מקף (אחר - דרך העמותה)" },
   { key: "order_amount_gefen",    label: "מחיר כולל מע\"מ",       required: false, hint: "מספר בלבד" },
   { key: "client_status",         label: "סטטוס לקוח",            required: true, hint: "פעיל / לא פעיל / בתהליך / לקוח עבר" },
+  { key: "access",                label: "גישה",                  required: false, hint: "כולם / היועצים המלווים / שמות או מיילים של משתמשים מופרדים בפסיק. ריק = כולם" },
   { key: "advisor_gefen",         label: "יועץ מלווה — גפן",      required: false, requiredOneOf: "advisors", requiredOneOfLabel: "יועץ מלווה", hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
   { key: "advisor_current",       label: "יועץ מלווה — שוטף",     required: false, requiredOneOf: "advisors", requiredOneOfLabel: "יועץ מלווה", hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
   { key: "advisor_district",      label: "יועץ מלווה — מחוז",     required: false, requiredOneOf: "advisors", requiredOneOfLabel: "יועץ מלווה", hint: "שם מלא / אימייל / טלפון — אחד או כמה, מופרדים בפסיק (ניתן להשאיר תא ריק בשורה שלא נדרש לה)" },
@@ -218,6 +219,7 @@ export const IMPORT_FIELD_EXTRAS = {
   client_status: { section: "service", fixed: { kind: "select", options: CLIENT_STATUS_OPTIONS } },
   order_method: { section: "service", fixed: { kind: "select", options: withoutOther(FUNDING_METHOD_OPTIONS) } },
   order_amount_gefen: { section: "service", fixed: { kind: "number" } },
+  access: { section: "service", fixed: { kind: "access" } },
   ...Object.fromEntries(["gefen", "current", "district"].flatMap(t => [
     [`advisor_${t}`, { section: "service", table: "liaison", row: t, col: "advisor", fixed: { kind: "users" } }],
     [`meeting_allocation_${t}`, { section: "service", table: "liaison", row: t, col: "allocation", fixed: { kind: "number" } }],
@@ -651,6 +653,57 @@ export function smartSplitPart(part, idx) {
 }
 
 // Resolve a whole advisor cell -> { ids: [unique userId...], problems: [...] }.
+// "גישה" (schools.restrict_access_to) — one rule for the file's cell, the fixed value and the
+// comparison with an existing card (decided 2026-12-28):
+//   null (nothing given) → a new school is open to everyone; an existing card keeps its access
+//   { all: true } → everyone (null) · { withAdvisors, ids } → the school's accompanying advisors
+//   (when withAdvisors) + those users; nobody left → everyone, like the card's selector.
+export const ACCESS_ALL = "all";
+export const ACCESS_ADVISORS = "advisors";
+// Exact words only (decided 2026-12-28: no guessing) — anything else is asked in the problems
+// window, which also offers "כולם" / "היועצים המלווים" (ACCESS_PICK_*) as answers.
+const isAccessAll = (key) => key === "כולם";
+const isAccessAdvisors = (key) => key === "היועציםהמלווים";
+export const ACCESS_PICK_ALL = "__access_all__";
+export const ACCESS_PICK_ADVISORS = "__access_advisors__";
+// The row's access after the problems window: its picks may hold the two words above.
+export function accessFromPicks(access, ids) {
+  if (!access) return null;
+  if (ids.includes(ACCESS_PICK_ALL)) return { all: true, ids: [] };
+  return {
+    ...access,
+    withAdvisors: !!access.withAdvisors || ids.includes(ACCESS_PICK_ADVISORS),
+    ids: ids.filter(id => id !== ACCESS_PICK_ADVISORS),
+  };
+}
+export function resolveAccessCell(rawCell, idx) {
+  const raw = String(rawCell || "").replace(/ /g, " ").trim();
+  if (isBlankOrError(raw)) return { spec: null, ids: [], problems: [] };
+  const parts = raw.split(/[,;\n]+/).map(t => t.trim()).filter(Boolean);
+  let withAdvisors = false;
+  const names = [];
+  for (const part of parts) {
+    const key = normFinanceKey(part);
+    if (isAccessAll(key)) return { spec: { all: true }, ids: [], problems: [] };
+    if (isAccessAdvisors(key)) withAdvisors = true;
+    else names.push(part);
+  }
+  const users = names.length ? resolveAdvisorCell(names.join(","), idx) : { ids: [], problems: [] };
+  return { spec: { all: false, withAdvisors }, ids: users.ids, problems: users.problems };
+}
+// The fixed value ("ערך קבוע") is stored as "all" | "advisors" | [user ids].
+export function accessSpecFromFixed(v) {
+  if (v === ACCESS_ALL) return { spec: { all: true }, ids: [] };
+  if (v === ACCESS_ADVISORS) return { spec: { all: false, withAdvisors: true }, ids: [] };
+  return { spec: { all: false, withAdvisors: false }, ids: [...(v || [])] };
+}
+// -> restrict_access_to (null = everyone). `advisorIds` = the school's accompanying advisors.
+export function accessRestriction(access, advisorIds) {
+  if (!access || access.all) return null;
+  const ids = [...new Set([...(access.withAdvisors ? advisorIds : []), ...(access.ids || [])])];
+  return ids.length ? ids : null;
+}
+
 export function resolveAdvisorCell(rawCell, idx) {
   const raw = String(rawCell || "").replace(/ /g, " ").trim();
   if (!raw) return { ids: [], problems: [] };

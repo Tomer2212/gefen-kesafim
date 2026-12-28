@@ -16,7 +16,7 @@ import {
   matchClientStatus, matchDistrict, matchFinanceSoftware, matchGradeLevels, matchMeetingAllocation, matchMeetingDuration,
   matchOrderAmount, matchOrderMethod,
   matchSector, matchServiceType, matchStage, matchStudyDays, matchSupervision, normalizeImportedPhone,
-  resolveAdvisorCell, resolveCoordinator,
+  resolveAdvisorCell, resolveCoordinator, accessRestriction, accessSpecFromFixed, resolveAccessCell,
 } from "./schoolImportConfig";
 import { existingSchoolPatch } from "./existingSchoolCompare";
 import { ContactChangeMeetingsModal, applyContactChangeDecisions, previewContactChange } from "../meetings/ContactChangeMeetingsModal";
@@ -80,7 +80,7 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
       "symbol",
       ...IMPORT_FIELD_CONFIG.filter(f => f.section === "school" && f.key !== "symbol").map(f => f.key),
       ...contactKeys(""), ...contactKeys("_chativa"),
-      "service_type", "client_status", "order_method", "order_amount_gefen",
+      "service_type", "client_status", "order_method", "order_amount_gefen", "access",
       ...["gefen", "current", "district"].flatMap(t => [`advisor_${t}`, `meeting_allocation_${t}`, `meeting_duration_${t}`]),
       "general_notes",
       "coordinator_gefen", "coordinator_current", "coordinator_district",
@@ -198,6 +198,8 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
     let generalNotes = "";
     let financeSoftwareRaw = "";
     let ministryStageRaw = "";
+    let accessRaw = "";
+    let fixedAccess;
     // "ערך קבוע לכל בתי הספר": used where the row's cell is empty (or no column was mapped).
     // Already in the stored form — never goes through match(), and never replaces an unclear value.
     const fixed = ctx.fixed || {};
@@ -225,6 +227,11 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
       if (mapping[f.key] !== null && mapping[f.key] !== undefined) {
         raw = String(row[mapping[f.key]] ?? "").trim();
         if (isBlankOrError(raw)) raw = "";
+      }
+      if (f.key === "access") {
+        if (raw) accessRaw = raw;
+        else if (fixed.access !== undefined && fixed.access !== null) fixedAccess = fixed.access;
+        return;
       }
       if (!raw && hasFixed(f.key)) {
         const v = fixed[f.key];
@@ -354,6 +361,14 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
       advisorBase[t] = r.ids;
       advisorProblems[t] = r.problems.map(p => ({ ...p, type: t, typeLabel: SERVICE_TYPE_TABS.find(s => s.key === t)?.label || t }));
     }
+    // "גישה": the cell, else the fixed value, else nothing (= everyone for a new school). Its users
+    // ride on the advisor-name machinery as type "access", so an unknown name is asked the same way.
+    const accessRes = accessRaw ? resolveAccessCell(accessRaw, idx)
+      : fixedAccess !== undefined ? { ...accessSpecFromFixed(fixedAccess), problems: [] }
+      : { spec: null, ids: [], problems: [] };
+    const access = accessRes.spec;
+    advisorBase.access = accessRes.ids;
+    advisorProblems.access = accessRes.problems.map(p => ({ ...p, type: "access", typeLabel: "גישה" }));
     const requiredTypes = yearAdmin.client_status === "active" ? activeServiceTypes(yearAdmin.service_type) : [];
 
     const financeSoftware = !financeSoftwareRaw && fixedFinance !== undefined ? { value: fixedFinance, status: "ok" } : matchFinanceSoftware(financeSoftwareRaw);
@@ -385,7 +400,7 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
     }
     if (financeSoftware.status === "none") problems.push({ kind: "finance_software_issue", raw: financeSoftwareRaw });
     for (const fi of fieldIssues) problems.push({ kind: "field_issue", field: fi.field });
-    for (const t of ["gefen", "current", "district"]) problems.push(...advisorProblems[t]);
+    for (const t of ["gefen", "current", "district", "access"]) problems.push(...advisorProblems[t]);
     for (const t of requiredTypes) {
       if (advisorBase[t].length === 0 && advisorProblems[t].length === 0) {
         problems.push({ kind: "advisor_missing_required", type: t, typeLabel: SERVICE_TYPE_TABS.find(s => s.key === t)?.label || t });
@@ -396,7 +411,7 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
       rowIndex: i, excelRow: i + 2,
       school, yearAdmin, coordinatorRawBySlot, coordinators, requiredSlots, generalNotes,
       financeSoftwareRaw, financeSoftwareIssue: financeSoftware.status === "none",
-      fieldIssues, advisorRaw, advisorBase, advisorProblems, requiredTypes, problems, duplicateSymbol,
+      fieldIssues, advisorRaw, advisorBase, advisorProblems, requiredTypes, problems, duplicateSymbol, access,
       contactView, fixedCoordinatorRoles, useDirectoryCopy, fillFromDirectory: !!ctx.fillFromDirectory, filledFromDirectory,
       directoryMatch: dirInfo?.match || null,
       name: knownName, symbol: school.symbol || "",
@@ -426,6 +441,7 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
         current: [...planRow.advisorBase.current],
         district: [...planRow.advisorBase.district],
       },
+      access: planRow.access ? { ...planRow.access, ids: [...(planRow.advisorBase.access || [])] } : null,
     };
   }
 
@@ -531,10 +547,10 @@ export function useSchoolImport({ isStaff, canInviteUsers = false, onImported, o
       }
       const school = { ...r.final.school };
       const advisorIds = r.final.advisorIdsByType || {};
-      // Access default for imported schools: restricted to the assigned מלווים (owners/managers
-      // always see everything regardless). Never leave it null — that means "open to all advisors".
-      // An empty array is still "restricted" (advisor_schools rows grant the actual access).
-      school.restrict_access_to = [...new Set([...(advisorIds.gefen || []), ...(advisorIds.current || []), ...(advisorIds.district || [])])];
+      // "גישה" from the file / the fixed value; nothing chosen = everyone (decided 2026-12-28 — it
+      // used to be only the accompanying advisors). Always sent, so a directory copy gets it too.
+      school.restrict_access_to = accessRestriction(r.final.access,
+        [...(advisorIds.gefen || []), ...(advisorIds.current || []), ...(advisorIds.district || [])]);
       if (school.founded_year == null) delete school.founded_year;
       // Always: the server turns the org's directory copy into the client only when one exists —
       // also for a symbol typed in the problems modal, which the preview never saw.

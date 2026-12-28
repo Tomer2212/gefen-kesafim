@@ -232,3 +232,19 @@ def test_advisor_import_activates_an_org_copy_with_its_details(make_client, admi
     assert row["status"] == "active" and row["name"] == name
     year = admin_db.table("school_year_admin_data").select("meeting_allocation_gefen, service_type").eq("school_id", copy_id).execute().data
     assert year and year[0]["meeting_allocation_gefen"] == 6 and year[0]["service_type"] == "gefen"
+
+
+def test_import_access_everyone_reaches_an_org_copy(make_client, admin_db, org_b_copy):
+    """"גישה" = everyone (null) from an import is a choice, not an empty cell (2026-12-28): the
+    copy's old restriction is cleared; a chosen list is written as is."""
+    entry, created = org_b_copy
+    manager = make_client(ORG_B_MANAGER_USER)
+    copy_id = _adopt(manager, entry, created)
+    admin_db.table("schools").update({"restrict_access_to": [ORG_B_MANAGER_USER["id"]]}).eq("id", copy_id).execute()
+    name = admin_db.table("schools").select("name").eq("id", copy_id).execute().data[0]["name"]
+    res = manager.post("/schools/", json={
+        "name": name, "symbol": entry["symbol"], "use_directory_copy": True, "restrict_access_to": None,
+        "principal_name": "מנהלת", "meeting_coordinators": {"gefen": "principal"},
+    }, headers={"X-Client-Surface": "import"})
+    assert res.status_code == 200, res.text
+    assert admin_db.table("schools").select("restrict_access_to").eq("id", copy_id).execute().data[0]["restrict_access_to"] is None

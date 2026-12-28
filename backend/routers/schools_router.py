@@ -1672,6 +1672,9 @@ def _activate_directory_copy(db, user: dict, school_id: str, body: SchoolIn, x_c
         # stage mirrors the accounts — set below; an empty access list still means "restricted", like any import
         if (v not in ("", []) or k == "restrict_access_to") and k not in ("symbol", "stage")
     }
+    # "גישה" = everyone (null) is a choice of the import too (decided 2026-12-28), not an empty cell.
+    if "restrict_access_to" in body.model_fields_set and body.restrict_access_to is None:
+        changes["restrict_access_to"] = None
     before = (db.table("schools").select("*").eq("id", school_id).execute().data or [None])[0]
     updated = (
         db.table("schools").update({**changes, "status": "active"})
@@ -1760,7 +1763,7 @@ def _import_school_access(db, user: dict, rows: list[dict]) -> tuple[set[str], s
         if r.get("restrict_access_to") is None or opens_all or user["id"] in (r.get("restrict_access_to") or [])
         or r["id"] in assigned
     }
-    editable = assigned & visible if _check_permission(db, user, "can_edit_school_directly") else set()
+    editable = set(visible) if _check_permission(db, user, "can_edit_school_directly") else set()
     return visible, editable
 
 
@@ -2046,17 +2049,7 @@ def update_school(
 ):
     db = get_admin_client()
     if user["role"] not in ("owner", "manager") and not _can_complete_directory_copy(db, user, school_id):
-        if not _check_permission(db, user, "can_edit_school_directly"):
-            raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
-        assigned = (
-            db.table("advisor_schools")
-            .select("school_id")
-            .eq("advisor_id", user["id"])
-            .eq("school_id", school_id)
-            .execute()
-        )
-        if not assigned.data:
-            raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
+        _require_direct_edit(db, user, school_id)
     # Fetch current restrict_access_to before update (for diff → notifications).
     old_school = db.table("schools").select(f"name, restrict_access_to, {_CONTACT_PHONES_SELECT}").eq("id", school_id).eq("org_id", user["org_id"]).execute()
     old_restrict = set(old_school.data[0].get("restrict_access_to") or []) if old_school.data else set()
@@ -2553,9 +2546,45 @@ _YEAR_ADMIN_ADVISOR_ALLOWED_FIELDS = {
     "closure_parents_status", "closure_authority_status",
 }
 
+# The card's "פרטי ליווי" + "יועצים מלווים" fields — also open to an advisor who edits the card
+# directly (decided 2026-12-28), on the card only (never the admin grid's bulk edit).
+_YEAR_ADMIN_DIRECT_EDIT_FIELDS = _YEAR_ADMIN_ADVISOR_ALLOWED_FIELDS | {
+    "client_status", "service_type", "order_method", "order_method_other_text", "meeting_plan",
+    *(f"meeting_{kind}_{t}" for kind in ("allocation", "duration") for t in ("gefen", "current", "district")),
+}
 
-def _check_year_admin_field_access(db, user: dict, school_id: str, fields: set[str]) -> None:
-    """Raises HTTPException(403/404) if `user` may not write `fields` on this school's year-admin-data row."""
+
+def _edits_card_directly(db, user: dict, school_id: str) -> bool:
+    """An advisor with "can_edit_school_directly" on a school they have access to (decided
+    2026-12-28: any school whose card they can open, not only one they accompany). The one
+    rule of every direct-edit path. Owners/managers are checked by their callers."""
+    if user["role"] != "advisor" or not _check_permission(db, user, "can_edit_school_directly"):
+        return False
+    return _advisor_has_school_access(db, user, school_id)
+
+
+def _require_direct_edit(db, user: dict, school_id: str) -> None:
+    """403 unless a non-manager caller edits this school directly (_edits_card_directly)."""
+    if not _check_permission(db, user, "can_edit_school_directly"):
+        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+    if not _advisor_has_school_access(db, user, school_id):
+        raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
+
+
+def _require_advisors_editor(db, user: dict, school_id: str) -> None:
+    """The school's accompanying advisors: owner/manager, or an advisor who edits the card directly."""
+    if user["role"] in ("owner", "manager"):
+        school_check = db.table("schools").select("id").eq("id", school_id).eq("org_id", user["org_id"]).execute()
+        if not school_check.data:
+            raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
+        return
+    if not _edits_card_directly(db, user, school_id):
+        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+
+
+def _check_year_admin_field_access(db, user: dict, school_id: str, fields: set[str], card: bool = False) -> None:
+    """Raises HTTPException(403/404) if `user` may not write `fields` on this school's year-admin-data row.
+    `card` = a save from the school card, where a direct-edit advisor may also write its ליווי fields."""
     if user["role"] in ("owner", "manager"):
         school_check = db.table("schools").select("id").eq("id", school_id).eq("org_id", user["org_id"]).execute()
         if not school_check.data:
@@ -2563,7 +2592,8 @@ def _check_year_admin_field_access(db, user: dict, school_id: str, fields: set[s
         return
     if not _advisor_has_school_access(db, user, school_id):
         raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
-    if fields - _YEAR_ADMIN_ADVISOR_ALLOWED_FIELDS:
+    extra = fields - _YEAR_ADMIN_ADVISOR_ALLOWED_FIELDS
+    if extra and not (card and not (extra - _YEAR_ADMIN_DIRECT_EDIT_FIELDS) and _edits_card_directly(db, user, school_id)):
         raise HTTPException(status_code=403, detail="אין הרשאה לעדכן שדות אלו")
 
 
@@ -2580,7 +2610,7 @@ def upsert_year_admin_data(
     for attempt in range(2):
         try:
             db = get_admin_client()
-            _check_year_admin_field_access(db, user, school_id, set(body.model_fields_set))
+            _check_year_admin_field_access(db, user, school_id, set(body.model_fields_set), card=True)
 
             update_data = body.model_dump(exclude_unset=True)
 
@@ -3483,7 +3513,10 @@ def _can_complete_directory_copy(db, user: dict, school_id: str) -> bool:
 def _require_accounts_editor(db, user: dict, school_id: str) -> None:
     if user["role"] in ("owner", "manager") or _can_complete_directory_copy(db, user, school_id):
         return
-    if not (_check_permission(db, user, "can_add_school") or _check_permission(db, user, "can_edit_school_directly")):
+    if _check_permission(db, user, "can_edit_school_directly"):
+        _require_direct_edit(db, user, school_id)
+        return
+    if not _check_permission(db, user, "can_add_school"):
         raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
     assigned = db.table("advisor_schools").select("school_id").eq("advisor_id", user["id"]).eq("school_id", school_id).execute()
     if not assigned.data:
@@ -4249,13 +4282,10 @@ def list_advisors(
     school_id: str,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
     for attempt in range(2):
         try:
             db = get_admin_client()
-            school_check = db.table("schools").select("id").eq("id", school_id).eq("org_id", user["org_id"]).execute()
-            if not school_check.data:
-                raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
+            _require_advisors_editor(db, user, school_id)
             rows = (
                 db.table("advisor_schools")
                 .select("advisor_id, profiles(id, email, full_name, role)")
@@ -4663,14 +4693,11 @@ def list_typed_advisors(
     service_type: str,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    _require_manager(user)
     table = _typed_advisor_table(service_type)
     for attempt in range(2):
         try:
             db = get_admin_client()
-            school_check = db.table("schools").select("id").eq("id", school_id).eq("org_id", user["org_id"]).execute()
-            if not school_check.data:
-                raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
+            _require_advisors_editor(db, user, school_id)
             rows = (
                 db.table(table)
                 .select("advisor_id, profiles(id, email, full_name, role)")
@@ -4698,12 +4725,12 @@ def assign_typed_advisor(
     user: Annotated[dict, Depends(get_current_user)],
     x_client_surface: Annotated[str | None, Header()] = None,
 ):
-    _require_manager(user)
     table = _typed_advisor_table(service_type)
     db = get_admin_client()
-    school_check = db.table("schools").select("id").eq("id", school_id).eq("org_id", user["org_id"]).execute()
-    if not school_check.data:
-        raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
+    _require_advisors_editor(db, user, school_id)
+    in_org = db.table("profiles").select("id").eq("id", body.advisor_id).eq("org_id", user["org_id"]).execute()
+    if not in_org.data:
+        raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
     advisors_before = school_activity.fetch_typed_advisors(db, table, [school_id])
     db.table(table).upsert({"advisor_id": body.advisor_id, "school_id": school_id}).execute()
     db.table("advisor_schools").upsert({"advisor_id": body.advisor_id, "school_id": school_id}).execute()
@@ -4737,12 +4764,9 @@ def unassign_typed_advisor(
     user: Annotated[dict, Depends(get_current_user)],
     x_client_surface: Annotated[str | None, Header()] = None,
 ):
-    _require_manager(user)
     table = _typed_advisor_table(service_type)
     db = get_admin_client()
-    school_check = db.table("schools").select("id").eq("id", school_id).eq("org_id", user["org_id"]).execute()
-    if not school_check.data:
-        raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
+    _require_advisors_editor(db, user, school_id)
 
     advisors_before = school_activity.fetch_typed_advisors(db, table, [school_id])
     db.table(table).delete().eq("advisor_id", advisor_id).eq("school_id", school_id).execute()
@@ -13211,15 +13235,12 @@ def _contact_change_school(db, user: dict, school_id: str) -> dict:
         raise HTTPException(status_code=404, detail="בית הספר לא נמצא")
     school = rows[0]
     if user["role"] not in ("owner", "manager") and not _can_complete_directory_copy(db, user, school_id):
-        if not _check_permission(db, user, "can_edit_school_directly"):
-            raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
-        if not client_entities.is_entity(school):
-            assigned = (
-                db.table("advisor_schools").select("school_id")
-                .eq("advisor_id", user["id"]).eq("school_id", school_id).execute().data
-            )
-            if not assigned:
-                raise HTTPException(status_code=403, detail="אין גישה לבית ספר זה")
+        if client_entities.is_entity(school):
+            # Every org user sees every district/ownership card (clients_router).
+            if not _check_permission(db, user, "can_edit_school_directly"):
+                raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+        else:
+            _require_direct_edit(db, user, school_id)
     return school
 
 

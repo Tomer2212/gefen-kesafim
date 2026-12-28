@@ -4,7 +4,7 @@
 // (what is written), so the two always agree. An empty cell in the file never changes anything.
 import { SLOT_LABELS } from "../meetings/meetingCoordinatorSlots";
 import { CLIENT_STATUS_OPTIONS, FINANCE_SOFTWARE_OPTIONS, FUNDING_METHOD_OPTIONS, SERVICE_TYPE_OPTIONS, optionLabel } from "../admin/schoolFieldColumns";
-import { IMPORT_FIELD_CONFIG, SCHOOL_STAGE_OPTIONS, SERVICE_TYPE_TABS, STUDY_DAY_OPTIONS, isEmptyImportValue } from "./schoolImportConfig";
+import { IMPORT_FIELD_CONFIG, SCHOOL_STAGE_OPTIONS, SERVICE_TYPE_TABS, STUDY_DAY_OPTIONS, accessRestriction, isEmptyImportValue } from "./schoolImportConfig";
 
 const LABELS = Object.fromEntries(IMPORT_FIELD_CONFIG.map(f => [f.key, f.label]));
 const YEAR_KEYS = [
@@ -72,7 +72,18 @@ const userName = (users, id) => {
   return u ? (u.full_name || u.email || "משתמש") : "משתמש";
 };
 
-// final = { school, yearAdmin, advisorIdsByType, generalNotes } (what the row would save);
+// "גישה" the file gives an existing school: its accompanying advisors = the card's + the file's.
+function fileAccess(final, current) {
+  if (!final.access) return undefined;
+  const advisors = [
+    ...Object.values(current?.advisors || {}).flat(),
+    ...Object.values(final.advisorIdsByType || {}).flat(),
+  ];
+  return accessRestriction(final.access, advisors);
+}
+const accessText = (value, users) => (value == null ? "כולם" : value.map(id => userName(users, id)).join(", "));
+
+// final = { school, yearAdmin, advisorIdsByType, access, generalNotes } (what the row would save);
 // current = preview's { school, year, advisors } of the card; editMode = direct | request.
 // Returns [{ key, label, currentText, fileText, locked, defaultOn }] — only items the file changes.
 export function compareItems(final, current, { isStaff, editMode, users }) {
@@ -135,6 +146,14 @@ export function compareItems(final, current, { isStaff, editMode, users }) {
       fileText: `+ ${added.map(id => userName(users, id)).join(", ")}`, locked: lockYear });
   }
 
+  // "גישה" — never ticked by default (the card's "כולם" is a value too): the importer decides
+  // whether an existing school keeps its access or takes the file's (decided 2026-12-28).
+  const access = fileAccess(final, cur);
+  if (access !== undefined && norm(access ?? []) !== norm(cur.school?.restrict_access_to ?? [])) {
+    items.push({ key: "restrict_access_to", label: "גישה", currentText: accessText(cur.school?.restrict_access_to, users),
+      fileText: accessText(access, users), locked: null, defaultOn: false });
+  }
+
   // Not ticked by default: re-importing the same file would add the same note again every time.
   if (String(final.generalNotes || "").trim()) {
     items.push({ key: "general_note", label: "הערה כללית (תתווסף לאזור ההערות)", currentText: "",
@@ -154,6 +173,7 @@ export function existingSchoolPatch(final, pickedKeys) {
   const advisors = {};
   for (const key of picked) {
     if (key === "general_note" || key === "stage") continue;
+    if (key === "restrict_access_to") { school.restrict_access_to = fileAccess(final, cur); continue; }
     if (key === "meeting_coordinators") {
       const merged = { ...(cur.school?.meeting_coordinators || {}) };
       for (const [slot, role] of Object.entries(fileSchool.meeting_coordinators || {})) if (role) merged[slot] = role;
@@ -180,7 +200,7 @@ export function existingSchoolPatch(final, pickedKeys) {
   }
   // The file's advisors join whoever already sees a restricted school — never taken away.
   const added = Object.values(advisors).flat();
-  if (added.length && Array.isArray(cur.school?.restrict_access_to)) {
+  if (added.length && !picked.has("restrict_access_to") && Array.isArray(cur.school?.restrict_access_to)) {
     school.restrict_access_to = [...new Set([...cur.school.restrict_access_to, ...added])];
   }
   return { school, year, advisors, note: picked.has("general_note") };

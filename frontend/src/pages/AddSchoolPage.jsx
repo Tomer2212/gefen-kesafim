@@ -335,6 +335,10 @@ export default function AddSchoolPage() {
   const [checking, setChecking]         = useState(true);
   const [myRole, setMyRole]             = useState("");
   const [canSeeAllUsers, setCanSeeAll]  = useState(false);
+  // An advisor who edits school cards directly may set every "פרטי ליווי" field while adding too
+  // (decided 2026-12-28) — like the card's "ערוך פרטים".
+  const [canEditDirectly, setCanEditDirectly] = useState(false);
+  const editsAllLivui = canSeeAllUsers || canEditDirectly;
   // "פגישה אחת או נפרדות?" — asked once per coordinator choice (separateAskedForRef) on save.
   const [separatePrompt, setSeparatePrompt] = useState(false);
   const separateAskedForRef = useRef(null);
@@ -395,6 +399,7 @@ export default function AddSchoolPage() {
         const meRes = await axios.get("/schools/users/me");
         const role  = meRes.data?.role;
         setMyRole(role || "");
+        setCanEditDirectly(!!meRes.data?.can_edit_school_directly);
 
         if (!role) { navigate("/", { replace: true }); return; }
 
@@ -484,12 +489,12 @@ export default function AddSchoolPage() {
       return;
     }
     // Different גפן and שוטף coordinators: one combined meeting or separate ones? (work plan —
-    // saved only by those who may edit it, canSeeAllUsers below)
+    // saved only by those who may edit it, editsAllLivui below)
     let yaForm = yearAdminForm;
     if (opts.markSeparate) {
       yaForm = { ...yearAdminForm, meeting_plan: { ...(yearAdminForm.meeting_plan || {}), [SEPARATE_KEY]: true } };
       setYearAdminForm(yaForm);
-    } else if (canSeeAllUsers && separateAskedForRef.current !== JSON.stringify(schoolForm.meeting_coordinators || {})
+    } else if (editsAllLivui && separateAskedForRef.current !== JSON.stringify(schoolForm.meeting_coordinators || {})
         && shouldAskSeparateMeetings({
           before: null, after: { ...schoolForm, stage: schoolStage },
           serviceType: yearAdminForm.service_type, plan: yearAdminForm.meeting_plan,
@@ -543,6 +548,10 @@ export default function AddSchoolPage() {
             client_status: yearAdminForm.client_status || null,
             service_type: yearAdminForm.service_type || null,
             typed_advisors: typedAdvisorIds,
+            ...(editsAllLivui ? {
+              order_method: yearAdminForm.order_method?.length ? yearAdminForm.order_method : null,
+              order_method_other_text: yearAdminForm.order_method_other_text || null,
+            } : {}),
             ...Object.fromEntries(TYPED_SERVICE_TYPES.flatMap(({ key }) => [
               [`meeting_allocation_${key}`, yearAdminForm[`meeting_allocation_${key}`] ?? null],
               [`meeting_duration_${key}`, yearAdminForm[`meeting_duration_${key}`] ?? null],
@@ -573,10 +582,16 @@ export default function AddSchoolPage() {
           }
         }
         await axios.put(`/schools/${newId}/year-admin-data`, { ...yaForm, academic_year: DEFAULT_ACADEMIC_YEAR }, SURFACE_HEADERS);
-      } else if (yearAdminForm.order_amount_gefen != null) {
-        // Advisor role: only "מחיר כולל מע\"מ" is editable, matching the backend's allowlist
-        // for non-manager callers of PUT .../year-admin-data.
-        await axios.put(`/schools/${newId}/year-admin-data`, { order_amount_gefen: yearAdminForm.order_amount_gefen, academic_year: DEFAULT_ACADEMIC_YEAR }, SURFACE_HEADERS);
+      } else {
+        // Advisor role: "מחיר כולל מע\"מ" (open to every advisor), and the work plan for one who
+        // edits directly — the add above already gave them access to the new school.
+        const plan = canEditDirectly && yaForm.meeting_plan && Object.keys(yaForm.meeting_plan).length ? yaForm.meeting_plan : null;
+        if (yearAdminForm.order_amount_gefen != null || plan) {
+          await axios.put(`/schools/${newId}/year-admin-data`, {
+            order_amount_gefen: yearAdminForm.order_amount_gefen,
+            ...(plan ? { meeting_plan: plan } : {}),
+          }, { params: { academic_year: DEFAULT_ACADEMIC_YEAR }, ...SURFACE_HEADERS });
+        }
       }
 
       navigate(`/school/${newId}`);
@@ -1129,7 +1144,7 @@ export default function AddSchoolPage() {
                     }} />
                 </div>
 
-                {canSeeAllUsers && (
+                {editsAllLivui && (
                   <div className={TILE_CLS}>
                     <span className={TILE_LABEL_CLS}>אמצעי הזמנה</span>
                     <MultiSelectChips compact options={FUNDING_METHOD_OPTIONS}
@@ -1150,7 +1165,7 @@ export default function AddSchoolPage() {
                   </div>
                 )}
 
-                {canSeeAllUsers && (
+                {editsAllLivui && (
                   <div className={`${TILE_CLS} col-span-2`}>
                     <span className={`${TILE_LABEL_CLS} inline-flex items-center gap-1.5`}>
                       גישה
@@ -1217,7 +1232,7 @@ export default function AddSchoolPage() {
                               }} />
                           </div>
 
-                          {canSeeAllUsers && (<>
+                          {editsAllLivui && (<>
                           <span className="text-sm text-slate-500 whitespace-nowrap flex-shrink-0 pt-[7px]">תוכנית עבודה:</span>
                           <div className="py-0.5 flex items-center gap-2 min-w-0">
                             <span className="text-sm text-slate-700 truncate" title={planTypeSummary(yearAdminForm.meeting_plan, key) || undefined}>
