@@ -90,6 +90,7 @@ ROLE_GATED_ENDPOINTS: dict[str, str] = {
     "PATCH /schools/profile-update-requests/{req_id}": "אישור בקשות עדכון — בעלים/מנהל (CLAUDE.md)",
     "PATCH /clients/{entity_id}/client-list": "סימון לקוח — בעלים/מנהל; יועץ שולח בקשת עדכון (CLAUDE.md)",
     "POST /directory/client-list/{school_id}": "'החזר למאגר' — מנהל ומעלה; הוספה ב-can_add_school (CLAUDE.md)",
+    "GET /directory/client-list/{school_id}/return-impact": "חלון האישור של 'החזר למאגר' — מנהל ומעלה, כמו הפעולה עצמה",
     "POST /directory/org-import": _ORG_SETTING,
     # ── the role only decides what an advisor gets ──
     "GET /schools/": _BRANCH,

@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import OverdueMeetingsPanel from "./OverdueMeetingsPanel";
 
@@ -6,6 +7,11 @@ import OverdueMeetingsPanel from "./OverdueMeetingsPanel";
 export default function OverdueMeetingsPopup({ mode = "personal", onClose }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const summary = mode === "summary";
+  const [remaining, setRemaining] = useState(null);
+  const finishRef = useRef(null);
+  // The last row's "עדכן" button disappears when it's saved, which drops focus out of the
+  // dialog — hand it to "סיימתי" so Esc / Enter keep working.
+  useEffect(() => { if (remaining === 0) finishRef.current?.focus(); }, [remaining]);
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-4" style={{ background: "rgba(15,23,42,0.55)" }}>
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="overdue-popup-title" onKeyDown={handleKeyDown} dir="rtl"
@@ -20,9 +26,13 @@ export default function OverdueMeetingsPopup({ mode = "personal", onClose }) {
               : "המערכת לא זיהתה שיחות או עבודה עצמית לפגישות האלה, והסטטוס שלהן לא עודכן. מה קרה בכל פגישה?"}
           </p>
         </div>
-        <OverdueMeetingsPanel mode={mode} onEmpty={onClose} />
+        <OverdueMeetingsPanel mode={mode} onEmpty={onClose} onRemainingChange={setRemaining} />
         <div className="flex justify-end">
-          <button type="button" onClick={onClose} className="btn-ghost text-sm px-4 py-2">אחר כך (נשאר בהתראות)</button>
+          {remaining === 0 ? (
+            <button type="button" ref={finishRef} onClick={onClose} className="btn-blue text-sm px-4 py-2">סיימתי</button>
+          ) : (
+            <button type="button" onClick={onClose} className="btn-ghost text-sm px-4 py-2">אחר כך (נשאר בהתראות)</button>
+          )}
         </div>
       </div>
     </div>

@@ -84,11 +84,11 @@ def _cleanup_old_storage_files() -> None:
 
 
 def _cleanup_old_run_states() -> None:
-    """Delete run_states rows (and their Excel files in Storage) older than 120 days."""
+    """Delete run_states rows (and their Excel files in Storage) older than 24 months."""
     try:
         from supabase_client import get_admin_client
         db = get_admin_client()
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=120)).isoformat()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=730)).isoformat()
         old_runs = (
             db.table("run_states")
             .select("id")

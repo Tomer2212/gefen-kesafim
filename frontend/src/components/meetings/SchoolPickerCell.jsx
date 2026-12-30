@@ -345,8 +345,9 @@ function distinctValues(schools, field) {
  * PersonalMeetingsTab.jsx), so callers don't need to plumb a schools list down themselves.
  * Free-text search AND structured per-field filters are both offered, combined (AND) — the
  * user explicitly wants both, not one instead of the other, for narrowing down large lists.
- * `scopeAdmin`: the org's whole list for an advisor granted a ניהול tab (`scope=admin`). */
-export function SchoolMultiPickerModal({ selectedIds, onChange, onClose, scopeAdmin = false }) {
+ * `scopeAdmin`: the org's whole list for an advisor granted a ניהול tab (`scope=admin`).
+ * `excludeIds`: schools not offered at all (e.g. already on the task being edited). */
+export function SchoolMultiPickerModal({ selectedIds, onChange, onClose, scopeAdmin = false, excludeIds = null }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   const [schools, setSchools] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -363,7 +364,9 @@ export function SchoolMultiPickerModal({ selectedIds, onChange, onClose, scopeAd
       .finally(() => setLoading(false));
   }, [scopeAdmin]);
 
+  const excluded = new Set(excludeIds || []);
   const filtered = schools.filter(s => {
+    if (excluded.has(s.id)) return false;
     if (stageFilter && s.stage !== stageFilter) return false;
     if (cityFilter && s.city !== cityFilter) return false;
     if (authorityFilter && s.authority !== authorityFilter) return false;

@@ -31,11 +31,15 @@ function cardLink(m) {
   return `/school/${m.school_id}?tab=meetings${year}`;
 }
 
-export function OverdueMeetingsTable({ meetings, onDone, idPrefix = "overdue" }) {
+// doneIds/setDoneIds may come from the parent (the summary keeps them across a user's table
+// being collapsed and reopened); without them the table keeps its own.
+export function OverdueMeetingsTable({ meetings, onDone, idPrefix = "overdue", doneIds: outerDoneIds, setDoneIds: outerSetDoneIds }) {
   const [drafts, setDrafts] = useState({}); // {id: {status, note}}
   const [saving, setSaving] = useState({});
   const [errors, setErrors] = useState({});
-  const [doneIds, setDoneIds] = useState({}); // {id: label}
+  const [ownDoneIds, setOwnDoneIds] = useState({}); // {id: label}
+  const doneIds = outerDoneIds || ownDoneIds;
+  const setDoneIds = outerSetDoneIds || setOwnDoneIds;
 
   function setDraft(id, patch) {
     setDrafts(prev => ({ ...prev, [id]: { ...(prev[id] || {}), ...patch } }));
@@ -153,7 +157,7 @@ export function OverdueMeetingsTable({ meetings, onDone, idPrefix = "overdue" })
   );
 }
 
-function SummaryUsers({ users }) {
+function SummaryUsers({ users, doneIds, setDoneIds }) {
   const [openId, setOpenId] = useState(users.length === 1 ? users[0].user_id : null);
   return (
     <ul className="flex flex-col gap-2">
@@ -172,7 +176,8 @@ function SummaryUsers({ users }) {
             </button>
             {open && (
               <div className="px-3 pb-3">
-                <OverdueMeetingsTable meetings={u.meetings} idPrefix={`overdue-sum-${u.user_id}`} />
+                <OverdueMeetingsTable meetings={u.meetings} idPrefix={`overdue-sum-${u.user_id}`}
+                  doneIds={doneIds} setDoneIds={setDoneIds} />
               </div>
             )}
           </li>
@@ -182,12 +187,23 @@ function SummaryUsers({ users }) {
   );
 }
 
-export default function OverdueMeetingsPanel({ mode = "personal", onEmpty }) {
+// onRemainingChange(n): how many listed meetings are not updated yet — the popup turns
+// "אחר כך" into "סיימתי" at 0.
+export default function OverdueMeetingsPanel({ mode = "personal", onEmpty, onRemainingChange }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
+  const [doneIds, setDoneIds] = useState({}); // {id: label}
   // A ref, so an inline onEmpty from the parent never re-triggers the load.
   const onEmptyRef = useRef(onEmpty);
   onEmptyRef.current = onEmpty;
+  const onRemainingRef = useRef(onRemainingChange);
+  onRemainingRef.current = onRemainingChange;
+
+  useEffect(() => {
+    if (data === null) return;
+    const meetings = mode === "summary" ? data.flatMap(u => u.meetings || []) : data;
+    onRemainingRef.current?.(meetings.filter(m => !doneIds[m.id]).length);
+  }, [data, doneIds, mode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -214,5 +230,7 @@ export default function OverdueMeetingsPanel({ mode = "personal", onEmpty }) {
   if (!data.length) {
     return <p className="text-sm text-emerald-700 bg-emerald-50 rounded-lg px-3 py-2">✓ אין פגישות שממתינות לעדכון סטטוס.</p>;
   }
-  return mode === "summary" ? <SummaryUsers users={data} /> : <OverdueMeetingsTable meetings={data} />;
+  return mode === "summary"
+    ? <SummaryUsers users={data} doneIds={doneIds} setDoneIds={setDoneIds} />
+    : <OverdueMeetingsTable meetings={data} doneIds={doneIds} setDoneIds={setDoneIds} />;
 }

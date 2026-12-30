@@ -265,6 +265,23 @@ def open_requests_for_meeting(db, org_id: str, meeting: dict) -> list[dict]:
         return []
 
 
+def open_link_count(db, org_id: str, school_id: str) -> int:
+    """Live booking links of the school that still offer a not-yet-filled request whose dates
+    haven't passed — the school can still book through them. Raises on a failed read."""
+    today = _today_il()
+    rows = []
+    for t in _live_tokens(db, org_id, school_id):
+        if not t["_active"]:
+            continue
+        booked = set(t.get("booked_ranges") or [])
+        rows += [{"token_id": t["id"], "school_id": t["school_id"], "range_key": rng["key"], "range_row": rng,
+                  "task_id": t.get("task_id")}
+                 for rng in t["date_ranges"]
+                 if rng["key"] not in booked and str(rng.get("end_date") or today) >= today]
+    filled = requests_already_filled(db, rows) if rows else set()
+    return len({r["token_id"] for r in rows if (str(r["token_id"]), r["range_key"]) not in filled})
+
+
 def record_resolution(db, *, org_id: str, user_id: str, meeting: dict, token: dict, range_row: dict,
                       decision: str, source: str | None) -> None:
     """Saves the staff's answer for one (meeting, request). "replaces" closes the request at once

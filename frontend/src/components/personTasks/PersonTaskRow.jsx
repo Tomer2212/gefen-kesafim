@@ -104,7 +104,7 @@ function GenericCell({ col, task }) {
 // Mirrors frontend/src/components/tasks/TaskRow.jsx exactly (same status badge/rename/pin/menu
 // pattern, same single-open-accordion expand), swapped to /person-tasks/ endpoints and
 // PersonTaskRowExpandedDetail for the expanded content.
-function PersonTaskRow({ task, visibleColumns, expanded, onToggleExpand, onChanged, onTaskRefreshed, onRequestDelete, onRequestEdit, groupByAssignee = false, onlyCurrentUser = false }) {
+function PersonTaskRow({ task, visibleColumns, expanded, onToggleExpand, onChanged, onTaskRefreshed, onRequestDelete, onRequestEdit, groupByAssignee = false, onlyCurrentUser = false, detailVersion = 0 }) {
   const [renaming, setRenaming] = useState(false);
   const displayName = onlyCurrentUser ? (task.display_name ?? task.name) : task.name;
   const [nameDraft, setNameDraft] = useState(displayName || "");
@@ -214,7 +214,7 @@ function PersonTaskRow({ task, visibleColumns, expanded, onToggleExpand, onChang
       {expanded && (
         <tr className="border-b border-slate-300 bg-slate-50/40">
           <td colSpan={colSpan} className="px-3 py-3">
-            <PersonTaskRowExpandedDetail taskId={task.id} onTaskChange={onTaskRefreshed} groupByAssignee={groupByAssignee} onlyCurrentUser={onlyCurrentUser} />
+            <PersonTaskRowExpandedDetail key={detailVersion} taskId={task.id} onTaskChange={onTaskRefreshed} groupByAssignee={groupByAssignee} onlyCurrentUser={onlyCurrentUser} />
           </td>
         </tr>
       )}

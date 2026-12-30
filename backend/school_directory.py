@@ -15,6 +15,7 @@ the country (the Ministry of Education's official file), plus each organization'
 import logging
 import re
 import time
+from datetime import datetime, timezone
 
 import school_activity
 
@@ -513,6 +514,14 @@ def return_to_directory(db, school_id: str, org_id: str, actor_id: str | None, s
         before=before, after={"status": "directory", "restrict_access_to": None},
         fields=("status", "restrict_access_to"),
     )
+    # No longer a client: booking links already sent must not let the school book a meeting.
+    try:
+        from routers.tasks_router import NOT_NEEDED_LINK_CLOSED_MESSAGE
+        db.table("meeting_booking_tokens").update({"closed_message": NOT_NEEDED_LINK_CLOSED_MESSAGE}) \
+            .eq("school_id", school_id).eq("org_id", org_id).is_("closed_message", "null") \
+            .gt("expires_at", datetime.now(timezone.utc).isoformat()).execute()
+    except Exception as exc:
+        logger.warning("return_to_directory: closing booking links of %s failed (non-fatal): %s", school_id, exc)
 
 
 def adopt(db, org_id: str, directory_id: str, actor_id: str | None) -> dict:

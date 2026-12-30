@@ -33,6 +33,8 @@ export default function PersonTasksTable({ tasks, onChanged, onTaskRefreshed, co
   const [pendingDeleteId, setPendingDeleteId] = useState(null);
   const [deleting, setDeleting] = useState(false);
   const [editingTask, setEditingTask] = useState(null);
+  // Bumped per task after "ערוך משימה" saves, so an open row's detail reloads (who is on it changed).
+  const [detailVersions, setDetailVersions] = useState({});
 
   const visibleColumns = ALL_PERSON_TASK_COLUMNS.filter(c => colVisible[c.key]);
 
@@ -153,6 +155,7 @@ export default function PersonTasksTable({ tasks, onChanged, onTaskRefreshed, co
                   onRequestEdit={setEditingTask}
                   groupByAssignee={groupByAssignee}
                   onlyCurrentUser={onlyCurrentUser}
+                  detailVersion={detailVersions[t.id] || 0}
                 />
               )}
             </VirtualRows>
@@ -173,7 +176,12 @@ export default function PersonTasksTable({ tasks, onChanged, onTaskRefreshed, co
         <PersonTaskEditModal
           task={editingTask}
           onClose={() => setEditingTask(null)}
-          onSaved={updated => { setEditingTask(null); onTaskRefreshed(updated); onChanged(); }}
+          onSaved={updated => {
+            setEditingTask(null);
+            setDetailVersions(prev => ({ ...prev, [updated.id]: (prev[updated.id] || 0) + 1 }));
+            onTaskRefreshed(updated);
+            onChanged();
+          }}
         />
       )}
     </div>

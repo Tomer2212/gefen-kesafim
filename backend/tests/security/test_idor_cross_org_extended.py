@@ -3069,3 +3069,72 @@ def test_import_fill_from_directory_keeps_the_files_values(org_b_client, admin_d
     finally:
         if created_id:
             _cleanup_school(admin_db, created_id)
+
+
+# ===========================================================================
+# Person tasks — "ערוך משימה": adding / removing the people a task is on
+# ===========================================================================
+
+def _org_b_advisor_ids(admin_db, n=2):
+    rows = admin_db.table("profiles").select("id").eq("org_id", ORG_B_ID).eq("role", "advisor").execute().data
+    return [r["id"] for r in rows][:n]
+
+
+def _cleanup_person_task(admin_db, task_id):
+    admin_db.table("org_person_task_targets").delete().eq("task_id", task_id).execute()
+    admin_db.table("org_person_tasks").delete().eq("id", task_id).execute()
+    admin_db.table("notifications").delete().eq("data->>task_id", task_id).execute()
+
+
+def test_person_task_assignee_edit_cross_org_rejected_and_same_org_works(org_a_client, org_b_manager_client, admin_db):
+    advisors = _org_b_advisor_ids(admin_db)
+    assert len(advisors) == 2
+    created = org_b_manager_client.post("/person-tasks/", json={
+        "name": "בדיקת עריכת משתמשים", "description": "בדיקה", "assignment_mode": "users",
+        "target_user_ids": [advisors[0]], "success_metric": {"kind": "checkbox"},
+    })
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    try:
+        # Org A can't edit Org B's task, nor preview schools for it.
+        assert org_a_client.patch(f"/person-tasks/{task_id}", json={"user_ids": [ORG_A_MANAGER_ID]}).status_code == 404
+        assert org_a_client.post(f"/person-tasks/{task_id}/schools/check", json={"school_ids": [ORG_A_SCHOOL_ID]}).status_code == 404
+        targets = admin_db.table("org_person_task_targets").select("assignee_ids").eq("task_id", task_id).execute().data
+        assert [t["assignee_ids"] for t in targets] == [[advisors[0]]]
+
+        # The creator in Org B can.
+        resp = org_b_manager_client.patch(f"/person-tasks/{task_id}", json={"user_ids": advisors})
+        assert resp.status_code == 200, resp.text
+        targets = admin_db.table("org_person_task_targets").select("assignee_ids").eq("task_id", task_id).execute().data
+        assert sorted(t["assignee_ids"][0] for t in targets) == sorted(advisors)
+        # A user of another org is never added.
+        assert org_b_manager_client.patch(f"/person-tasks/{task_id}", json={"user_ids": [ORG_A_MANAGER_ID]}).status_code == 400
+        # A school of another org is never routed in.
+        check = org_b_manager_client.post(f"/person-tasks/{task_id}/schools/check", json={"school_ids": [ORG_A_SCHOOL_ID]})
+        assert check.status_code == 200 and check.json()["matched_school_ids"] == []
+    finally:
+        _cleanup_person_task(admin_db, task_id)
+
+
+# ===========================================================================
+# "החזר למאגר" — confirmation window's impact read (read-only)
+# ===========================================================================
+
+def test_return_impact_cross_org_rejected(org_b_client):
+    r = org_b_client.get(f"/directory/client-list/{ORG_A_SCHOOL_ID}/return-impact")
+    assert r.status_code == 404
+
+
+def test_return_impact_same_org_still_works(org_a_client):
+    r = org_a_client.get(f"/directory/client-list/{ORG_A_SCHOOL_ID}/return-impact")
+    assert r.status_code == 200
+    body = r.json()
+    assert isinstance(body["future_meetings"], int)
+    assert isinstance(body["restricted_access"], bool)
+
+
+def test_return_impact_advisor_rejected(make_client):
+    from conftest import _user
+    advisor = make_client(_user(ORG_B_OWNER_ID, ORG_B_ID, "advisor"))
+    r = advisor.get(f"/directory/client-list/{ORG_B_SCHOOL_ID}/return-impact")
+    assert r.status_code == 403

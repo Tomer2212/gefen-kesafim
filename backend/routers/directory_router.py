@@ -241,6 +241,51 @@ def change_client_list(school_id: str, body: ClientListIn, user: Annotated[dict,
     return {"status": "directory"}
 
 
+@router.get("/client-list/{school_id}/return-impact")
+def return_impact(school_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """What "החזר למאגר" leaves behind, for its confirmation window (read-only): future scheduled
+    meetings stay (reminders keep going), booking links already sent can still be booked, and an
+    access restriction is cleared. A failed secondary read is null, never a refusal."""
+    if user["role"] not in ("owner", "manager"):
+        raise HTTPException(status_code=403, detail="אין הרשאה לפעולה זו")
+    from contact_change_meetings import israel_today
+
+    def run(db):
+        rows = (
+            db.table("schools").select("id, restrict_access_to")
+            .eq("id", school_id).eq("org_id", user["org_id"]).execute().data or []
+        )
+        if not rows:
+            raise HTTPException(status_code=404, detail="בית ספר לא נמצא")
+        meetings = (
+            db.table("meetings").select("id", count="exact")
+            .eq("school_id", school_id).eq("status", "scheduled")
+            .gte("meeting_date", israel_today()).limit(1).execute()
+        )
+        return rows[0].get("restrict_access_to") or [], meetings.count or 0
+
+    restricted, future_meetings = _with_retry("return_impact", run)
+    names: list[str] = []
+    if restricted:
+        try:
+            db = get_admin_client()
+            profiles = (
+                db.table("profiles").select("id, full_name, email")
+                .in_("id", restricted).eq("org_id", user["org_id"]).execute().data or []
+            )
+            names = [p.get("full_name") or p.get("email") or "" for p in profiles]
+        except Exception as exc:
+            logger.warning("return_impact: profile names failed (non-fatal): %s", exc)
+    open_links = None
+    try:
+        import booking_requests
+        open_links = booking_requests.open_link_count(get_admin_client(), user["org_id"], school_id)
+    except Exception as exc:
+        logger.warning("return_impact: open booking links failed (non-fatal): %s", exc)
+    return {"future_meetings": future_meetings, "open_links": open_links,
+            "restricted_access": bool(restricted), "restricted_names": names}
+
+
 def _typed_advisor_ids(db, table: str, school_id: str) -> list[str]:
     return [r["advisor_id"] for r in db.table(table).select("advisor_id").eq("school_id", school_id).execute().data or []]
 

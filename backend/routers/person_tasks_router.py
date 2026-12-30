@@ -33,6 +33,7 @@ from academic_years import DEFAULT_ACADEMIC_YEAR, resolve_inherited_year_admin
 from auth import get_current_user
 from routers import schools_router as _schools_router
 import admin_access
+from booking_lock import booking_locks
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,8 @@ _SERVICE_TYPE_TO_DIVISIONS = {
 _DIVISION_LABELS = {"gefen": "גפן", "current": "שוטף", "district": "מחוז"}
 
 
-def _resolve_school_advisor_candidates(db, org_id: str, criteria: dict, academic_year: str, advisor_divisions: list[str] | None = None):
+def _resolve_school_advisor_candidates(db, org_id: str, criteria: dict, academic_year: str, advisor_divisions: list[str] | None = None,
+                                       manual_school_ids: list[str] | None = None):
     """Runs the audience filter (task_logic.find_matching_schools — same engine school-tasks'
     audience criteria already uses) and, for every matched school, batches the 3 typed-advisor-
     table lookups ONCE each (never per-school — Architecture Invariant #7) to build:
@@ -126,8 +128,11 @@ def _resolve_school_advisor_candidates(db, org_id: str, criteria: dict, academic
     override: when set, every matched school routes to exactly these division(s) regardless of
     its own service_type (e.g. a "gefen_current" school still routes only to "gefen" if that's
     all the creator picked) — a school missing an advisor there still surfaces as "missing", same
-    as today. None/empty means the legacy behavior: derive per-school from _SERVICE_TYPE_TO_DIVISIONS."""
-    matched = task_logic.find_matching_schools(org_id, criteria, academic_year)
+    as today. None/empty means the legacy behavior: derive per-school from _SERVICE_TYPE_TO_DIVISIONS.
+
+    `manual_school_ids` (editing an existing task — schools picked by hand) bypasses the criteria:
+    that explicit list, narrowed to the org's schools, is the audience."""
+    matched = task_logic.find_matching_schools(org_id, criteria, academic_year, manual_school_ids=manual_school_ids)
     matched_school_ids = [m["school_id"] for m in matched]
     if not matched_school_ids:
         return [], {}, {}, {}
@@ -174,14 +179,15 @@ class SchoolsCheckIn(BaseModel):
     advisor_divisions: list[str] | None = None
 
 
-def _build_check_rows(db, org_id: str, criteria: dict, academic_year: str, advisor_divisions: list[str] | None = None):
+def _build_check_rows(db, org_id: str, criteria: dict, academic_year: str, advisor_divisions: list[str] | None = None,
+                      manual_school_ids: list[str] | None = None):
     """Shared by check_person_task_schools (live preview + pre-creation block) and
     _try_activate_scheduled_person_task (re-validation on activation) — one row per (school,
     required division), 'ok' rows carry the resolved advisor, others describe the problem.
     Also returns the raw resolution maps so callers that need to build target rows don't have
     to re-fetch them."""
     matched_school_ids, schools_map, divisions_by_school, candidates_by_school = (
-        _resolve_school_advisor_candidates(db, org_id, criteria, academic_year, advisor_divisions)
+        _resolve_school_advisor_candidates(db, org_id, criteria, academic_year, advisor_divisions, manual_school_ids)
     )
     advisor_ids = {aid for cands in candidates_by_school.values() for ids in cands.values() for aid in ids}
     names_map = _enrich_profile_names(db, advisor_ids)
@@ -445,15 +451,92 @@ def _parse_dt(value: str | None):
         return None
 
 
+def _notify_assigned(db, task: dict, user_ids, log_label: str) -> None:
+    """'הוטלה עליך משימה חדשה' to each of user_ids. Non-fatal."""
+    if not user_ids:
+        return
+    try:
+        _schools_router._create_notifications(db, [
+            {
+                "recipient_id": uid, "type": "person_task_assigned",
+                "data": {
+                    "title": f'הוטלה עליך משימה חדשה: "{task.get("name")}"',
+                    "task_id": task["id"], "task_name": task.get("name"),
+                    "due_date": task.get("due_date"), "urgency": task.get("urgency"),
+                },
+            }
+            for uid in user_ids
+        ], pref_key="notify_task_assigned")
+    except Exception as exc:
+        logger.warning("%s: assignment notification failed (non-fatal): %s", log_label, exc)
+
+
+def _activate_scheduled_users_task(db, task: dict) -> dict:
+    """A scheduled 'משתמשים ספציפיים' task has no school filter — its audience is
+    target_user_ids (those still in the org). Before this, activation ran the (empty) school
+    filter and the task went active with no targets at all."""
+    wanted = list(dict.fromkeys(task.get("target_user_ids") or []))
+    members = []
+    if wanted:
+        rows = db.table("profiles").select("id").in_("id", wanted).eq("org_id", task["org_id"]).execute().data or []
+        present = {r["id"] for r in rows}
+        members = [uid for uid in wanted if uid in present]
+    if not _claim_activation(db, task["id"], {"target_user_ids": members}):
+        return {"activated": False, "has_problems": False}
+    try:
+        if members:
+            db.table("org_person_task_targets").insert([
+                {"task_id": task["id"], "school_id": None, "assignee_ids": [uid], "target_division_type": None}
+                for uid in members
+            ]).execute()
+    except Exception:
+        _release_activation(db, task["id"])
+        raise
+    _notify_assigned(db, task, members, "_activate_scheduled_users_task")
+    recompute_person_task_cache(db, task["id"])
+    return {"activated": True, "has_problems": False}
+
+
 def _try_activate_scheduled_person_task(db, task: dict) -> dict:
     """Re-validates and activates a single 'scheduled' person-task whose scheduled_for has
     arrived — mirrors tasks_router._try_activate_scheduled_task's principle exactly: routing is
     re-checked against CURRENT data (not a stale creation-time snapshot), and if any matched
     school currently has a routing problem, activation is held back entirely (status stays
     'scheduled') with a single notification to the creator on the false->true transition of
-    has_routing_problems (avoids re-notifying every cron tick)."""
+    has_routing_problems (avoids re-notifying every cron tick).
+
+    Runs under the task's edit lock on a fresh read, and claims the task (scheduled -> active,
+    only while still scheduled) before writing targets — two overlapping runs, or a run and an
+    edit of the task, never create its targets or notifications twice."""
+    with booking_locks([f"ptask:{task['id']}"]):
+        fresh = db.table("org_person_tasks").select("*").eq("id", task["id"]).execute().data or []
+        if not fresh or fresh[0].get("status") != "scheduled":
+            return {"activated": False, "has_problems": False}
+        return _activate_scheduled_task_locked(db, fresh[0])
+
+
+def _claim_activation(db, task_id: str, extra: dict) -> bool:
+    """scheduled -> active, only if still scheduled. False = someone else already activated it."""
+    res = (
+        db.table("org_person_tasks").update({"status": "active", **extra})
+        .eq("id", task_id).eq("status", "scheduled").execute()
+    )
+    return bool(res.data)
+
+
+def _release_activation(db, task_id: str) -> None:
+    """Undo a claim whose targets couldn't be written, so the next run tries again."""
+    try:
+        db.table("org_person_tasks").update({"status": "scheduled"}).eq("id", task_id).execute()
+    except Exception as exc:
+        logger.warning("_release_activation failed for task %s: %s", task_id, exc)
+
+
+def _activate_scheduled_task_locked(db, task: dict) -> dict:
     org_id = task["org_id"]
     academic_year = task.get("academic_year") or DEFAULT_ACADEMIC_YEAR
+    if task.get("assignment_mode") == "users":
+        return _activate_scheduled_users_task(db, task)
     rows, matched_school_ids, schools_map, divisions_by_school, candidates_by_school = (
         _build_check_rows(db, org_id, task.get("target_criteria") or {}, academic_year, task.get("advisor_divisions"))
     )
@@ -478,8 +561,14 @@ def _try_activate_scheduled_person_task(db, task: dict) -> dict:
         db, task["id"], org_id, matched_school_ids, schools_map, divisions_by_school, candidates_by_school, None,
         academic_year,
     )
-    if targets:
-        db.table("org_person_task_targets").insert(targets).execute()
+    if not _claim_activation(db, task["id"], {"target_school_ids": matched_school_ids}):
+        return {"activated": False, "has_problems": False}
+    try:
+        if targets:
+            db.table("org_person_task_targets").insert(targets).execute()
+    except Exception:
+        _release_activation(db, task["id"])
+        raise
 
     all_assignee_ids = {aid for t in targets for aid in t["assignee_ids"]}
     try:
@@ -497,9 +586,6 @@ def _try_activate_scheduled_person_task(db, task: dict) -> dict:
     except Exception as exc:
         logger.warning("_try_activate_scheduled_person_task: assignment notification failed (non-fatal): %s", exc)
 
-    db.table("org_person_tasks").update({
-        "status": "active", "target_school_ids": matched_school_ids,
-    }).eq("id", task["id"]).execute()
     recompute_person_task_cache(db, task["id"])
     return {"activated": True, "has_problems": False}
 
@@ -877,10 +963,29 @@ class PersonTaskPatchIn(BaseModel):
     description: str | None = None
     due_date: str | None = None
     urgency: int | None = None
+    # "ערוך משימה" — who the task is on. All optional: a tab loaded before this existed sends
+    # only the four details above and nothing else changes.
+    # users mode: the final list of users.
+    user_ids: list[str] | None = None
+    # schools mode: {school_id: [advisor ids that stay]} for the task's current schools — a school
+    # left out (or with an empty list) is removed; advisors can only be removed here, never added
+    # (a school's advisor comes from its card).
+    schools: dict[str, list[str]] | None = None
+    # schools mode: schools added by hand, routed like at creation; "{school_id}:{division}" ->
+    # chosen advisors where a division has 2+ (POST /{task_id}/schools/check reports them).
+    add_school_ids: list[str] | None = None
+    resolved_school_assignees: dict[str, list[str]] | None = None
+    # Removing a target someone already worked on (done / a value / a file / a note) deletes that
+    # work — refused with 409 removes_progress until the editor confirms.
+    confirm_remove_progress: bool = False
+    # The target ids of the warning the editor confirmed: work done on another target since the
+    # warning was shown is asked about again (409), never deleted unseen. Missing = an older tab.
+    confirmed_target_ids: list[str] | None = None
 
 
 _URGENCY_LABELS_HE = {1: "נמוכה", 2: "בינונית", 3: "גבוהה", 4: "דחופה"}
 _PATCH_FIELD_LABELS_HE = {"name": "שם המשימה", "description": "תיאור", "due_date": "תאריך יעד", "urgency": "רמת דחיפות"}
+_DETAIL_FIELDS = ("name", "description", "due_date", "urgency")
 
 
 def _describe_patch_changes(old: dict, patch: dict) -> str:
@@ -904,8 +1009,183 @@ def _describe_patch_changes(old: dict, patch: dict) -> str:
     return "; ".join(parts)
 
 
+def _plan_users_change(db, task: dict, targets: list[dict], user_ids: list[str], user: dict) -> dict:
+    """users mode: which targets go, which users get a new one. Raises on an invalid user."""
+    wanted = list(dict.fromkeys(uid for uid in user_ids if uid))
+    if not wanted:
+        raise HTTPException(status_code=400, detail="יש להשאיר לפחות משתמש אחד במשימה")
+    if task.get("status") == "scheduled":
+        current = set(task.get("target_user_ids") or [])
+    else:
+        current = {aid for t in targets for aid in (t.get("assignee_ids") or [])}
+    added = [uid for uid in wanted if uid not in current]
+    if added:
+        profiles = db.table("profiles").select("id, role").in_("id", added).eq("org_id", task["org_id"]).execute().data or []
+        if len(profiles) != len(added):
+            raise HTTPException(status_code=400, detail="אחד או יותר מהמשתמשים שנבחרו אינם תקינים")
+        for p in profiles:
+            # Same rule as creation: an advisor with the grant assigns like a manager.
+            if not _can_assign_task_to("manager" if user["role"] == "advisor" else user["role"], p["role"]):
+                raise HTTPException(status_code=403, detail="אין הרשאה להטיל משימה על אחד מהמשתמשים שנבחרו")
+    keep = set(wanted)
+    return {
+        "delete": [t for t in targets if not (set(t.get("assignee_ids") or []) & keep)],
+        "update": [],
+        "insert": [] if task.get("status") == "scheduled" else [
+            {"task_id": task["id"], "school_id": None, "assignee_ids": [uid], "target_division_type": None} for uid in added
+        ],
+        "task_update": {"target_user_ids": wanted},
+    }
+
+
+def _plan_schools_change(db, task: dict, targets: list[dict], body: PersonTaskPatchIn) -> dict:
+    """schools mode: removed schools, advisors removed from a school, schools added by hand
+    (routed like at creation — 409 routing_problems while any is unresolved)."""
+    if task.get("status") == "scheduled":
+        raise HTTPException(status_code=400, detail="בתי הספר של משימה מתוזמנת ייקבעו בזמן ההפעלה — אין עדיין מה לערוך")
+    by_school: dict[str, list[dict]] = {}
+    for t in targets:
+        if t.get("school_id"):
+            by_school.setdefault(t["school_id"], []).append(t)
+
+    delete, update = [], []
+    if body.schools is not None:
+        for sid, school_targets in by_school.items():
+            keep_ids = set(body.schools.get(sid) or [])
+            for t in school_targets:
+                current = list(t.get("assignee_ids") or [])
+                remaining = [aid for aid in current if aid in keep_ids]
+                if not remaining:
+                    delete.append(t)
+                elif len(remaining) != len(current):
+                    update.append({**t, "assignee_ids": remaining})
+
+    insert: list[dict] = []
+    add_ids = [sid for sid in dict.fromkeys(body.add_school_ids or []) if sid and sid not in by_school]
+    matched_ids: list[str] = []
+    if add_ids:
+        academic_year = task.get("academic_year") or DEFAULT_ACADEMIC_YEAR
+        rows, matched_ids, schools_map, divisions_by_school, candidates_by_school = _build_check_rows(
+            db, task["org_id"], {}, academic_year, task.get("advisor_divisions"), manual_school_ids=add_ids,
+        )
+        resolved = body.resolved_school_assignees or {}
+
+        def _chosen(r: dict) -> set:
+            picked = set(resolved.get(f'{r["school_id"]}:{r["division"]}') or [])
+            return picked if picked <= {c["id"] for c in r["candidates"]} else set()
+
+        unresolved = [r for r in rows if r["kind"] != "ok" and not (r["kind"] == "multiple" and _chosen(r))]
+        unknown = [sid for sid in add_ids if sid not in set(matched_ids)]
+        if unknown or unresolved:
+            raise HTTPException(status_code=409, detail={
+                "code": "routing_problems",
+                "message": "יש בתי ספר שנוספו ועדיין לא ברור למי לשלוח להם את המשימה",
+                "rows": rows,
+                "unknown_school_ids": unknown,
+            })
+        insert = _build_school_targets(
+            db, task["id"], task["org_id"], matched_ids, schools_map, divisions_by_school, candidates_by_school,
+            resolved, academic_year,
+        )
+
+    deleted_ids = {t["id"] for t in delete}
+    remaining = {sid for sid, ts in by_school.items() if any(t["id"] not in deleted_ids for t in ts)}
+    if not remaining and not insert:
+        raise HTTPException(status_code=400, detail="יש להשאיר לפחות בית ספר אחד במשימה")
+    new_school_ids = [sid for sid in (task.get("target_school_ids") or []) if sid in remaining]
+    new_school_ids += [sid for sid in sorted(remaining) if sid not in new_school_ids]
+    new_school_ids += [sid for sid in matched_ids if sid not in new_school_ids]
+    return {"delete": delete, "update": update, "insert": insert, "task_update": {"target_school_ids": new_school_ids}}
+
+
+def _progress_items(db, task: dict, doomed: list[dict]) -> list[dict]:
+    """What the editor is about to lose — for the 409 removes_progress confirmation. A field-kind
+    target is "completed" by the school's own data, not by anyone's work, so that alone is no loss."""
+    field_kind = (task.get("success_metric") or {}).get("kind") == "field"
+    items = []
+    for t in doomed:
+        mv = t.get("metric_value") or {}
+        item = {
+            "target_id": t["id"],
+            "assignee_ids": t.get("assignee_ids") or [],
+            "school_id": t.get("school_id"),
+            "target_division_type": t.get("target_division_type"),
+            "completed": bool(t.get("completed")) and not field_kind,
+            "has_file": bool(mv.get("file_key")),
+            "has_value": mv.get("value") is not None,
+            "has_note": bool((t.get("notes") or "").strip()),
+        }
+        if item["completed"] or item["has_file"] or item["has_value"] or item["has_note"]:
+            items.append(item)
+    if not items:
+        return []
+    names = _enrich_profile_names(db, {aid for i in items for aid in i["assignee_ids"]})
+    school_ids = [i["school_id"] for i in items if i["school_id"]]
+    school_names = {}
+    if school_ids:
+        rows = db.table("schools").select("id, name").in_("id", school_ids).execute().data or []
+        school_names = {r["id"]: r.get("name") for r in rows}
+    for i in items:
+        i["names"] = [names.get(aid, aid) for aid in i.pop("assignee_ids")]
+        i["school_name"] = school_names.get(i["school_id"])
+    return items
+
+
+def _apply_assignee_changes(db, task: dict, body: PersonTaskPatchIn, user: dict) -> tuple[set, set]:
+    """Applies the "who is on the task" part of an edit; returns (added, removed) user ids — both
+    empty for a scheduled task (its activation tells everyone). Nothing is written before every
+    check has passed, so a 409 leaves the task exactly as it was."""
+    targets = db.table("org_person_task_targets").select("*").eq("task_id", task["id"]).execute().data or []
+    if task.get("assignment_mode") == "users":
+        if body.user_ids is None:
+            return set(), set()
+        plan = _plan_users_change(db, task, targets, body.user_ids, user)
+    else:
+        if body.schools is None and not body.add_school_ids:
+            return set(), set()
+        plan = _plan_schools_change(db, task, targets, body)
+
+    items = _progress_items(db, task, plan["delete"])
+    confirmed = set(body.confirmed_target_ids or []) if body.confirmed_target_ids is not None else None
+    unconfirmed = [i for i in items if confirmed is not None and i["target_id"] not in confirmed]
+    if items and (not body.confirm_remove_progress or unconfirmed):
+        raise HTTPException(status_code=409, detail={
+            "code": "removes_progress",
+            "message": "חלק ממי שהוסרו כבר עבדו על המשימה — ההסרה תמחק את מה שמילאו",
+            "items": items,
+        })
+
+    if plan["insert"]:
+        db.table("org_person_task_targets").insert(plan["insert"]).execute()
+    for t in plan["update"]:
+        db.table("org_person_task_targets").update({"assignee_ids": t["assignee_ids"]}).eq("id", t["id"]).eq("task_id", task["id"]).execute()
+    if plan["delete"]:
+        db.table("org_person_task_targets").delete().in_("id", [t["id"] for t in plan["delete"]]).eq("task_id", task["id"]).execute()
+        file_keys = [k for k in ((t.get("metric_value") or {}).get("file_key") for t in plan["delete"]) if k]
+        if file_keys:
+            try:
+                db.storage.from_("check-files").remove(file_keys)
+            except Exception as exc:
+                logger.warning("patch_person_task: removing files of deleted targets failed (non-fatal): %s", exc)
+    db.table("org_person_tasks").update(plan["task_update"]).eq("id", task["id"]).eq("org_id", task["org_id"]).execute()
+
+    if task.get("status") == "scheduled":
+        return set(), set()
+    before = {aid for t in targets for aid in (t.get("assignee_ids") or [])}
+    deleted = {t["id"] for t in plan["delete"]}
+    updated = {t["id"]: t for t in plan["update"]}
+    after = set()
+    for t in targets:
+        if t["id"] not in deleted:
+            after.update((updated.get(t["id"]) or t).get("assignee_ids") or [])
+    for t in plan["insert"]:
+        after.update(t.get("assignee_ids") or [])
+    return after - before, before - after
+
+
 @router.patch("/{task_id}")
 def patch_person_task(task_id: str, body: PersonTaskPatchIn, user: Annotated[dict, Depends(get_current_user)]):
+    _require_tasks_manage(user)
     db = get_admin_client()
     task = _get_person_task_or_404(db, task_id, user["org_id"])
     # Editing is creator-only (not just any manager/owner) — explicit product decision, since an
@@ -913,20 +1193,50 @@ def patch_person_task(task_id: str, body: PersonTaskPatchIn, user: Annotated[dic
     # the actual creator.
     if user["id"] != task.get("created_by"):
         raise HTTPException(status_code=403, detail="רק יוצר המשימה יכול לערוך אותה")
-    patch = {k: v for k, v in body.model_dump().items() if v is not None}
-    if not patch:
+    patch = {k: v for k, v in body.model_dump(include=set(_DETAIL_FIELDS)).items() if v is not None}
+    edits_people = body.user_ids is not None or body.schools is not None or bool(body.add_school_ids)
+    if not patch and not edits_people:
         return task
 
+    added: set = set()
+    removed: set = set()
+    if edits_people:
+        # One edit at a time per task — two saves landing together must not both add targets.
+        with booking_locks([f"ptask:{task_id}"]):
+            task = _get_person_task_or_404(db, task_id, user["org_id"])
+            added, removed = _apply_assignee_changes(db, task, body, user)
+
     changes_text = _describe_patch_changes(task, patch)
-    row = db.table("org_person_tasks").update(patch).eq("id", task_id).eq("org_id", user["org_id"]).execute()
-    updated = row.data[0]
+    if patch:
+        db.table("org_person_tasks").update(patch).eq("id", task_id).eq("org_id", user["org_id"]).execute()
+    if edits_people:
+        recompute_person_task_cache(db, task_id)
+    updated = db.table("org_person_tasks").select("*").eq("id", task_id).execute().data[0]
+
+    _notify_assigned(db, updated, added, "patch_person_task")
+    editor_name = user.get("full_name") or "יוצר המשימה"
+    removed_ids = {uid for uid in removed if uid != user["id"]}
+    if removed_ids:
+        try:
+            _schools_router._create_notifications(db, [
+                {
+                    "recipient_id": uid, "type": "person_task_removed",
+                    "data": {
+                        "title": f'הוסרת מהמשימה "{updated.get("name")}" על ידי {editor_name}',
+                        "task_id": task_id, "task_name": updated.get("name"),
+                    },
+                }
+                for uid in removed_ids
+            ], pref_key="notify_task_assigned")
+        except Exception as exc:
+            logger.warning("patch_person_task: removal notification failed (non-fatal): %s", exc)
 
     if changes_text:
         try:
             target_rows = db.table("org_person_task_targets").select("assignee_ids").eq("task_id", task_id).execute().data or []
-            assignee_ids = {aid for t in target_rows for aid in (t.get("assignee_ids") or []) if aid != user["id"]}
+            # Someone just added already gets "הוטלה עליך משימה חדשה" with the new details.
+            assignee_ids = {aid for t in target_rows for aid in (t.get("assignee_ids") or []) if aid != user["id"]} - added
             if assignee_ids:
-                editor_name = user.get("full_name") or "יוצר המשימה"
                 _schools_router._create_notifications(db, [
                     {
                         "recipient_id": uid, "type": "person_task_updated",
@@ -945,6 +1255,27 @@ def patch_person_task(task_id: str, body: PersonTaskPatchIn, user: Annotated[dic
             logger.warning("patch_person_task: update notification failed (non-fatal): %s", exc)
 
     return updated
+
+
+class TaskSchoolsCheckIn(BaseModel):
+    school_ids: list[str]
+
+
+@router.post("/{task_id}/schools/check")
+def check_person_task_added_schools(task_id: str, body: TaskSchoolsCheckIn, user: Annotated[dict, Depends(get_current_user)]):
+    """"ערוך משימה" of a schools-mode task: how schools picked to be added would be routed — the
+    same rows as POST /schools/check, with the task's own advisor divisions and academic year."""
+    _require_tasks_manage(user)
+    db = get_admin_client()
+    task = _get_person_task_or_404(db, task_id, user["org_id"])
+    ids = [sid for sid in dict.fromkeys(body.school_ids) if sid]
+    if not ids:
+        return {"rows": [], "matched_school_ids": []}
+    rows, matched_school_ids, *_ = _build_check_rows(
+        db, user["org_id"], {}, task.get("academic_year") or DEFAULT_ACADEMIC_YEAR,
+        task.get("advisor_divisions"), manual_school_ids=ids,
+    )
+    return {"rows": rows, "matched_school_ids": matched_school_ids}
 
 
 @router.delete("/{task_id}")

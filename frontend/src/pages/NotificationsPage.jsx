@@ -68,6 +68,7 @@ const TYPE_ICON = {
   person_task_assigned:     "📌",
   person_task_updated:      "✏️",
   person_task_reminder:     "⏰",
+  person_task_removed:      "➖",
   person_task_routing_problem: "⚠️",
   temp_access_granted:      "🔓",
   temp_access_expired:      "🔒",

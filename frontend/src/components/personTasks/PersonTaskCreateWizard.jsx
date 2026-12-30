@@ -7,6 +7,7 @@ import DirectStyleDateInput from "../tasks/DirectStyleDateInput";
 import { AcademicYearSelector } from "../AcademicYearSelector";
 import { DEFAULT_ACADEMIC_YEAR } from "../../constants/academicYears";
 import { URGENCY_LABELS } from "./personTaskColumns";
+import PersonTaskUserPicker, { assignableUsersFor } from "./PersonTaskUserPicker";
 
 // Default audience filter for "יועץ מלווה" mode — mirrors TaskCreateWizard.jsx's own default
 // pre-fill (client_status=active) exactly, plus a mandatory, deliberately-empty service_type
@@ -72,7 +73,6 @@ export default function PersonTaskCreateWizard({ onClose, onCreated, initialAcad
   const [orgUsers, setOrgUsers] = useState([]);
   const [currentUserRole, setCurrentUserRole] = useState(null);
   const [selectedUserIds, setSelectedUserIds] = useState([]);
-  const [userSearch, setUserSearch] = useState("");
   const [advisorFieldGroups, setAdvisorFieldGroups] = useState(() => defaultAdvisorFieldGroups());
   // Explicit "which advisor division(s) should this task reach" override, independent of the
   // audience filter's service_type condition(s) — a school whose service_type is "gefen_current"
@@ -117,39 +117,7 @@ export default function PersonTaskCreateWizard({ onClose, onCreated, initialAcad
     axios.get("/schools/", { params: { scope: "admin" } }).then(r => setAllSchools(r.data || [])).catch(() => {});
   }, []);
 
-  const assignableUsers = orgUsers.filter(u => {
-    if (currentUserRole === "owner") return true;
-    // An advisor opens this wizard only with "הרשאות ניהול" → משימות → יצירה ושליחה, and then
-    // assigns like a manager (the server enforces the same rule).
-    if (currentUserRole === "manager" || currentUserRole === "advisor") return u.role === "manager" || u.role === "advisor";
-    return false;
-  });
-  const filteredAssignableUsers = assignableUsers.filter(u => {
-    if (!userSearch.trim()) return true;
-    const q = userSearch.trim().toLowerCase();
-    return (u.full_name || "").toLowerCase().includes(q) || (u.email || "").toLowerCase().includes(q);
-  });
-
-  function toggleUser(id) {
-    setSelectedUserIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
-  }
-
-  const allUsersSelected = assignableUsers.length > 0 && assignableUsers.every(u => selectedUserIds.includes(u.id));
-  function toggleAllUsers() {
-    setSelectedUserIds(allUsersSelected ? [] : assignableUsers.map(u => u.id));
-  }
-
-  const advisorAccounts = assignableUsers.filter(u => u.role === "advisor");
-  const managerAccounts = assignableUsers.filter(u => u.role === "manager");
-  const allAdvisorsSelected = advisorAccounts.length > 0 && advisorAccounts.every(u => selectedUserIds.includes(u.id));
-  const allManagersSelected = managerAccounts.length > 0 && managerAccounts.every(u => selectedUserIds.includes(u.id));
-
-  function toggleGroup(groupUsers, groupSelected) {
-    const groupIds = groupUsers.map(u => u.id);
-    setSelectedUserIds(prev => groupSelected
-      ? prev.filter(id => !groupIds.includes(id))
-      : [...new Set([...prev, ...groupIds])]);
-  }
+  const assignableUsers = assignableUsersFor(orgUsers, currentUserRole);
 
   // client_status and service_type are both mandatory (service_type decides routing;
   // client_status defaults to "active" but can be cleared/blanked out) — "יועץ מלווה" mode
@@ -456,45 +424,7 @@ export default function PersonTaskCreateWizard({ onClose, onCreated, initialAcad
                     )}
                   </div>
                 ) : (
-                  <div className="space-y-2">
-                    <label htmlFor="pt-user-search" className="sr-only">חיפוש משתמש</label>
-                    <input
-                      id="pt-user-search"
-                      type="search"
-                      value={userSearch}
-                      onChange={e => setUserSearch(e.target.value)}
-                      placeholder="חיפוש לפי שם או אימייל..."
-                      className="w-full text-sm border border-slate-200 rounded-lg px-3 py-2 outline-none focus:border-blue-400"
-                    />
-                    <div className="border border-slate-200 rounded-xl max-h-56 overflow-y-auto divide-y divide-slate-100">
-                      {assignableUsers.length > 0 && (
-                        <label className="flex items-center gap-2 px-3 py-2 hover:bg-slate-50 cursor-pointer">
-                          <input type="checkbox" checked={allUsersSelected} onChange={toggleAllUsers} />
-                          <span className="text-slate-800">כולם</span>
-                        </label>
-                      )}
-                      {advisorAccounts.length > 0 && (
-                        <label className="flex items-center gap-2 px-3 py-2 hover:bg-slate-50 cursor-pointer">
-                          <input type="checkbox" checked={allAdvisorsSelected} onChange={() => toggleGroup(advisorAccounts, allAdvisorsSelected)} />
-                          <span className="text-slate-800">כל חשבונות היועצים</span>
-                        </label>
-                      )}
-                      {managerAccounts.length > 0 && (
-                        <label className="flex items-center gap-2 px-3 py-2 hover:bg-slate-50 cursor-pointer">
-                          <input type="checkbox" checked={allManagersSelected} onChange={() => toggleGroup(managerAccounts, allManagersSelected)} />
-                          <span className="text-slate-800">כל חשבונות המנהלים</span>
-                        </label>
-                      )}
-                      {filteredAssignableUsers.map(u => (
-                        <label key={u.id} className="flex items-center gap-2 px-3 py-2 hover:bg-slate-50 cursor-pointer">
-                          <input type="checkbox" checked={selectedUserIds.includes(u.id)} onChange={() => toggleUser(u.id)} />
-                          <span className="text-slate-800">{u.full_name || u.email}</span>
-                          <span className="text-xs text-slate-400">{u.role === "owner" ? "בעלים" : u.role === "manager" ? "מנהל" : "יועץ"}</span>
-                        </label>
-                      ))}
-                      {filteredAssignableUsers.length === 0 && <p className="text-xs text-slate-400 px-3 py-3">לא נמצאו משתמשים</p>}
-                    </div>
-                  </div>
+                  <PersonTaskUserPicker users={assignableUsers} selectedIds={selectedUserIds} onChange={setSelectedUserIds} idPrefix="pt" />
                 )}
               </div>
 

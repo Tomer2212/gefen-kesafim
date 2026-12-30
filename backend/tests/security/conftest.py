@@ -8,6 +8,7 @@ added by this security audit) runs for real against the real Supabase data
 via the already-configured service_role client.
 """
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,24 @@ def _user(user_id: str, org_id: str, role: str) -> dict:
 ORG_A_MANAGER_USER = _user(ORG_A_MANAGER_ID, ORG_A_ID, "manager")
 ORG_B_OWNER_USER = _user(ORG_B_OWNER_ID, ORG_B_ID, "owner")
 ORG_B_MANAGER_USER = _user(ORG_B_MANAGER_ID, ORG_B_ID, "manager")
+
+
+@pytest.fixture(autouse=True)
+def _drop_test_advisor_notifications():
+    """Assigning / removing an advisor notifies them for real ("הוסרת מבית הספר ..."), and
+    those rows carry the school only by name (school_id NULL), so a school_id cleanup misses
+    them — 46 piled up in the sandbox users' bells. Test users have no full_name, so a test's
+    notification has an empty sender: a real one made meanwhile is never touched."""
+    started = datetime.now(timezone.utc) - timedelta(seconds=30)
+    yield
+    try:
+        get_admin_client().table("notifications").delete() \
+            .in_("type", ["advisor_assigned", "advisor_removed"]) \
+            .in_("recipient_id", [ORG_B_OWNER_ID, ORG_B_MANAGER_ID]) \
+            .eq("data->>sender_name", "") \
+            .gte("created_at", started.isoformat()).execute()
+    except Exception:
+        pass
 
 
 class _UserScopedClient:
