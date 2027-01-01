@@ -20,6 +20,11 @@ def test_admin_endpoints_reject_non_superadmin(make_client):
     assert res.status_code == 403
 
 
+def test_missing_process_needs_cron_secret(make_client):
+    # Retries the "a symbol the directory doesn't know" emails — only the cron may call it.
+    assert make_client({**ORG_B_OWNER_USER, "is_superadmin": True}).post("/directory/missing/process").status_code == 401
+
+
 def test_admin_status_allows_superadmin(make_client):
     res = make_client({**ORG_B_OWNER_USER, "is_superadmin": True}).get("/directory/admin/status")
     assert res.status_code == 200, res.text

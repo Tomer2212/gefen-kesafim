@@ -38,18 +38,25 @@ from email_tracking import add_open_pixel
 from gefen_accounts import resolve_year_accounts
 from meeting_upload_logic import (
     DIVISION_LABELS,
+    HOW_TO_DOWNLOAD_NOTE,
     build_upload_checklist,
     compute_upload_comparison,
+    email_lines,
+    fetch_no_expenses,
     file_divisions,
     file_matches_scope,
     file_type_label,
+    files_list_email_html,
+    public_items,
 )
 from rich_html import sanitize_rich_html
 from routers.analyze_router import _normalize_symbol
 from routers.meeting_upload_router import (
+    NoExpensesIn,
     _reclassify_gefen_budgets,
     _year_date_range_label,
     inspect_and_store_uploads,
+    set_no_expenses,
 )
 from routers.schools_router import (
     _COORDINATOR_REF_FIELDS,
@@ -80,9 +87,10 @@ FOLLOWUP_SUBJECT = 'תזכורת: חסרים קבצים לבדיקת תקציב 
 
 DEFAULT_BODY = (
     "שלום {recipient_name},\n\n"
-    'לצורך בדיקה של תקציב הגפ"ן של {school_name}, נשמח שתעלו את הקבצים הבאים:\n\n'
+    'לצורך בדיקה של תקציב הגפ"ן של {school_name}, נשמח שתעלו את קבצי האקסל הבאים:\n\n'
     "{files_list}\n\n"
     "{upload_link}\n\n"
+    f"{HOW_TO_DOWNLOAD_NOTE}\n"
     "הקישור פתוח להעלאת קבצים עד {expires_date}.\n\n"
     "תודה,\n{sender_name}"
 )
@@ -228,9 +236,8 @@ def _sender_name(db, user: dict) -> str:
 _BLOCK_TOKEN_RE = re.compile(r"<p\b[^>]*>\s*(\{files_list\}|\{upload_link\})\s*</p>")
 
 
-def _files_list_html(labels: list[str]) -> str:
-    items = "".join(f"<li style='margin-bottom:4px'>{html.escape(label, quote=False)}</li>" for label in labels)
-    return f"<ul style='margin: 4px 0 12px 0; padding: 0 22px 0 0; color: #334155;'>{items}</ul>"
+def _files_list_html(lines: list[tuple[str, str | None]]) -> str:
+    return files_list_email_html(lines)
 
 
 def _upload_button_html(url: str) -> str:
@@ -247,7 +254,7 @@ def _missing_tokens(body_html: str) -> list[str]:
 
 
 def render_email(body_html: str, *, recipient_name: str | None, school_name: str, sender_name: str,
-                 expires_date: str, files: list[str], upload_url: str, opt_out_link: str | None) -> str:
+                 expires_date: str, files: list[tuple[str, str | None]], upload_url: str, opt_out_link: str | None) -> str:
     """The email for one recipient: the (sanitized) TipTap body with its placeholders filled in,
     inline-styled like a task message, in the same branded card."""
     def esc(v):
@@ -276,8 +283,9 @@ def render_email(body_html: str, *, recipient_name: str | None, school_name: str
 def _followup_body_html() -> str:
     return (
         "<p>שלום {recipient_name},</p>"
-        '<p>תודה על הקבצים שהועלו לבדיקת תקציב הגפ"ן של {school_name}. עדיין חסרים הקבצים הבאים:</p>'
+        '<p>תודה על הקבצים שהועלו לבדיקת תקציב הגפ"ן של {school_name}. עדיין חסרים קבצי האקסל הבאים:</p>'
         "<p>{files_list}</p><p>{upload_link}</p>"
+        f"<p>{HOW_TO_DOWNLOAD_NOTE}</p>"
         "<p>הקישור פתוח להעלאת קבצים עד {expires_date}.</p>"
         "<p>תודה,<br>{sender_name}</p>"
     )
@@ -332,7 +340,7 @@ def _build_row(*, school: dict, user: dict, academic_year: str, batch_id: str, r
         # {school_name} = the official directory name (set by the caller), never the org's nickname.
         body_html, recipient_name=recipient.get("name"), school_name=school.get("official_name") or school.get("name") or "",
         sender_name=sender_name, expires_date=_date_label(expires_at),
-        files=[i["label"] for i in snapshot["items"]], upload_url=upload_url,
+        files=email_lines(snapshot["items"], snapshot.get("multi_division", False)), upload_url=upload_url,
         opt_out_link=_opt_out_link(recipient["email"]) if opt_out else None,
     )
     tracked_html, open_token = add_open_pixel(email_html)
@@ -366,6 +374,8 @@ def _reply_to(db, user: dict) -> str | None:
     email = (user.get("email") or "").strip()
     if email:
         return email
+    if user.get("support_mode"):
+        return None  # the superadmin's own address must never reach the school (support_mode.py)
     try:
         rows = db.table("profiles").select("email").eq("id", user["id"]).execute().data or []
         return ((rows[0].get("email") if rows else None) or "").strip() or None
@@ -516,6 +526,7 @@ def _batch_summaries(db, school: dict, rows: list[dict]) -> list[dict]:
             logger.warning("check-file-requests: sender names lookup failed (non-fatal): %s", exc)
     recipient_names = {r["id"]: r.get("recipient_name") for r in rows}
     multi_division = school.get("stage") == "sheshshnati"
+    no_expenses = {b: fetch_no_expenses(db, "check", b) for b in batch_ids}
 
     batches = []
     for batch_id in batch_ids:
@@ -527,11 +538,13 @@ def _batch_summaries(db, school: dict, rows: list[dict]) -> list[dict]:
         # one, so it neither replaces the request before it nor stops asking again.
         latest = {r["recipient_email"].lower(): r for r in batch_rows if r["status"] != "failed"}
         missing: list[str] = []
+        marked: list[str] = []
         all_received = True
         messages = []
         for r in batch_rows:
             snapshot = r.get("requested_items") or {"items": []}
-            comparison = compute_upload_comparison(snapshot, batch_files)
+            comparison = compute_upload_comparison(snapshot, batch_files, no_expenses[batch_id].get(year))
+            marked += [i["label"] for i in comparison["items"] if i.get("no_expenses") and i["label"] not in marked]
             is_latest = (latest.get(r["recipient_email"].lower()) or {}).get("id") == r["id"]
             row_missing = [i["label"] for i in comparison["items"] if not i["received"]]
             if is_latest and r["status"] == "sent":
@@ -578,6 +591,8 @@ def _batch_summaries(db, school: dict, rows: list[dict]) -> list[dict]:
                 "uploaded_at": f.get("uploaded_at"),
             } for f in batch_files],
             "missing_items": missing,
+            # Files the school said it has no expenses for — shown, never asked again.
+            "no_expenses_items": marked,
             "all_received": all_received and any(m["status"] == "sent" for m in messages),
             "can_run_check": bool(batch_files),
         })
@@ -645,7 +660,8 @@ def request_missing_check_files(school_id: str, request_id: str, user: Annotated
         .eq("batch_id", original["batch_id"]).eq("academic_year", original["academic_year"]).execute().data or []
     )
     snapshot = original.get("requested_items") or {"items": []}
-    comparison = compute_upload_comparison(snapshot, files)
+    year = original["academic_year"]
+    comparison = compute_upload_comparison(snapshot, files, fetch_no_expenses(db, "check", original["batch_id"], year).get(year))
     missing = [{k: v for k, v in i.items() if k != "received"} for i in comparison["items"] if not i["received"]]
     if not missing:
         raise HTTPException(status_code=400, detail="כל הקבצים שהתבקשו כבר התקבלו")
@@ -732,9 +748,9 @@ def get_check_upload_checklist(token: str):
     db = get_admin_client()
     uploaded = _batch_files(db, row)
     snapshot = row.get("requested_items") or {"items": [], "no_baseline_this_year": False}
-    comparison = compute_upload_comparison(snapshot, uploaded)
-    has_plan_file = any(f.get("identified_type") == "tikhnun" for f in uploaded)
     year = row["academic_year"]
+    comparison = compute_upload_comparison(snapshot, uploaded, fetch_no_expenses(db, "check", row["batch_id"], year).get(year))
+    has_plan_file = any(f.get("identified_type") == "tikhnun" for f in uploaded)
     return {
         # Shown to the school: its official directory name, never the org's internal nickname.
         "school_name": school_directory.official_name(db, school.get("org_id"), school),
@@ -743,9 +759,8 @@ def get_check_upload_checklist(token: str):
         "years": [{
             "academic_year": year,
             "date_range_label": _year_date_range_label(year),
-            "items": [{"label": i["label"], "received": i["received"]} for i in comparison["items"]],
+            "items": public_items(comparison, snapshot.get("multi_division", False)),
             "all_received": comparison["all_received"],
-            "no_baseline_this_year": bool(snapshot.get("no_baseline_this_year")),
             "already_uploaded": [{"original_filename": f["original_filename"]} for f in uploaded if file_matches_scope(f, row.get("division_scope"))],
             "gefen_budgets_pending": has_plan_file and any(
                 f.get("identified_type") == "gefen" and f.get("budgets") is None for f in uploaded
@@ -790,7 +805,10 @@ async def upload_check_files(
 
     comparison = {"items": [], "all_received": False}
     try:
-        comparison = compute_upload_comparison(row.get("requested_items") or {"items": []}, _batch_files(db, row))
+        comparison = compute_upload_comparison(
+            row.get("requested_items") or {"items": []}, _batch_files(db, row),
+            fetch_no_expenses(db, "check", row["batch_id"], academic_year).get(academic_year),
+        )
     except Exception as exc:
         logger.warning("check-upload: checklist comparison failed (non-fatal): %s", exc)
 
@@ -812,6 +830,16 @@ async def upload_check_files(
         "all_received": comparison["all_received"],
         "gefen_division_unclear": comparison.get("gefen_division_unclear", False),
     }
+
+
+@router.post("/public/check-upload/{token}/no-expenses")
+def mark_check_no_expenses(token: str, body: NoExpensesIn):
+    row, _school = _load_public_context(token)
+    if body.academic_year != row["academic_year"]:
+        raise HTTPException(status_code=400, detail="שנת לימודים לא תקינה עבור בקשה זו")
+    snapshot = row.get("requested_items") or {"items": []}
+    set_no_expenses(get_admin_client(), "check", row["batch_id"], body.academic_year, snapshot["items"], body, None)
+    return {"ok": True}
 
 
 def _notify_sender_files_arrived(db, row: dict, school: dict, all_received: bool) -> None:

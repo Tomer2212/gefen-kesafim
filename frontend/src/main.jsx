@@ -5,6 +5,13 @@ import App from "./App.jsx";
 import { supabase } from "./lib/supabase";
 import { getDeviceId, clearDeviceId } from "./lib/deviceSession";
 import { getTrustedDeviceToken, clearTrustedDeviceToken } from "./lib/trustedDevice";
+import { getSupportOrg, clearSupportOrg, getConfirmedCategories, addConfirmedCategories,
+  SUPPORT_HEADER, SUPPORT_VISIT_HEADER, SUPPORT_CONFIRM_HEADER } from "./lib/supportMode";
+import { askSupportSend } from "./components/SupportSendConfirmDialog";
+import { installErrorReporter, setReporterSession, noteRequestStart, noteResponse, reportHttpFailure } from "./lib/errorReporter";
+
+// Before anything renders, so the console and the user's actions are on record (support reports).
+installErrorReporter();
 
 if (import.meta.env.VITE_API_URL) {
   axios.defaults.baseURL = import.meta.env.VITE_API_URL;
@@ -19,10 +26,13 @@ let _currentToken = null;
 // interceptor below awaits this once so that race can't produce an unauthenticated request.
 const _initialSession = supabase.auth.getSession().then(({ data: { session } }) => {
   _currentToken = session?.access_token ?? null;
+  setReporterSession(_currentToken);
 });
 
-supabase.auth.onAuthStateChange((_event, session) => {
+supabase.auth.onAuthStateChange((event, session) => {
   _currentToken = session?.access_token ?? null;
+  setReporterSession(_currentToken);
+  if (event === "SIGNED_OUT") clearSupportOrg();
 });
 
 function applyAuthHeaders(config, token) {
@@ -34,11 +44,20 @@ function applyAuthHeaders(config, token) {
   if (trustedToken) {
     config.headers["X-Trusted-Device-Token"] = trustedToken;
   }
+  const supportOrg = getSupportOrg();
+  if (supportOrg) {
+    config.headers[SUPPORT_HEADER] = supportOrg.org_id;
+    if (supportOrg.visit_id) config.headers[SUPPORT_VISIT_HEADER] = supportOrg.visit_id;
+    // Outward sends allowed for this request: "until exit" ones + one just confirmed for it.
+    const confirmed = new Set([...getConfirmedCategories(), ...(config._supportConfirmOnce || [])]);
+    if (confirmed.size) config.headers[SUPPORT_CONFIRM_HEADER] = [...confirmed].join(",");
+  }
   return config;
 }
 
 // Attach Supabase JWT + this browser's device id to every outgoing request.
 axios.interceptors.request.use(async (config) => {
+  noteRequestStart(config);
   if (config._retried) return config;
   if (_currentToken === null) await _initialSession;
   return applyAuthHeaders(config, _currentToken);
@@ -84,7 +103,7 @@ function isTransientFailure(err) {
 }
 
 axios.interceptors.response.use(
-  (res) => res,
+  noteResponse,
   async (err) => {
     const original = err.config;
     if (isTransientFailure(err)) {
@@ -178,9 +197,32 @@ axios.interceptors.response.use(
       window.location.href = "/login";
       return Promise.reject(err);
     }
+    // Retries are over: a 5xx / no answer is a real failure — tell support (lib/errorReporter.js).
+    reportHttpFailure(err);
     return Promise.reject(err);
   }
 );
+
+// Superadmin support mode: an action that may send something real outside the system is stopped
+// by the server before it runs (409 support_confirm_send); ask, then re-send it with the answer.
+axios.interceptors.response.use(undefined, async (err) => {
+  const detail = err.response?.status === 409 ? err.response.data?.detail : null;
+  if (detail?.code !== "support_confirm_send" || !err.config || err.config._supportAsked) {
+    return Promise.reject(err);
+  }
+  const categories = detail.categories || [];
+  const choice = await askSupportSend(categories);
+  if (!choice) {
+    err.response.data = { detail: "בוטל — שום דבר לא נשמר ולא נשלח" };
+    return Promise.reject(err);
+  }
+  if (choice === "session") addConfirmedCategories(categories);
+  const config = err.config;
+  config._supportAsked = true;
+  config._supportConfirmOnce = categories;
+  config.headers[SUPPORT_CONFIRM_HEADER] = [...new Set([...getConfirmedCategories(), ...categories])].join(",");
+  return axios(config);
+});
 
 createRoot(document.getElementById("root")).render(
   <App />

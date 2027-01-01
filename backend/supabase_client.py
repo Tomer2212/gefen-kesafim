@@ -1,4 +1,6 @@
 import os
+
+import support_mode
 from supabase import create_client, Client
 from supabase.lib.client_options import ClientOptions
 
@@ -190,6 +192,21 @@ try:
         return _APIResponse(data=rows, count=count)
 
     def _patched_execute(self):
+        if self.http_method in ("POST", "PATCH", "PUT", "DELETE") and support_mode.is_active():
+            table = self.path.strip("/").split("?")[0]
+            if not table.startswith("rpc/"):
+                # Superadmin support mode: nothing written may name the superadmin (see support_mode.py).
+                if support_mode.is_silent(table) and self.http_method == "POST":
+                    return _APIResponse(data=[], count=None)
+                if support_mode.skip_write(table):
+                    # A view (GET) writes nothing to the org: answer as if written (the caller's own
+                    # payload back), so code that reads the result keeps working.
+                    if self.http_method == "POST" and self.json is not None:
+                        echo = self.json if isinstance(self.json, list) else [self.json]
+                        return _APIResponse(data=[dict(r) for r in echo if isinstance(r, dict)], count=None)
+                    return _APIResponse(data=[], count=None)
+                self.json = support_mode.scrub(table, self.json)
+                support_mode.note_write(table)
         accept = self.headers.get("Accept") or ""
         if self.http_method not in ("GET", "HEAD", "PATCH", "DELETE") or "text/csv" in accept or "pgrst.plan" in accept:
             return _original_execute(self)

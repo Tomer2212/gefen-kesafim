@@ -123,6 +123,11 @@ const DirectoryRow = memo(function DirectoryRow({ row, visibleCols, onOpen }) {
         <button type="button" onClick={() => onOpen(row.data)} className="text-right font-medium text-slate-900 hover:text-blue-700 hover:underline">
           {row.data.name}
         </button>
+        {row.data.institution_kind && (
+          <span className="mr-2 text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5" title="מוסד של משרד החינוך שאינו בית ספר">
+            {row.data.institution_kind}
+          </span>
+        )}
       </td>
       {visibleCols.map((col, i) => (
         <td key={col.key} className={`px-4 py-2.5 text-slate-600${i < visibleCols.length - 1 ? " border-l border-slate-100" : ""}`}>
@@ -143,7 +148,7 @@ function DirectoryPreviewModal({ item, onClose }) {
     setBusy(true);
     setError("");
     try {
-      const schoolId = item.school_id || await adoptDirectorySchool(item.directory_id);
+      const schoolId = item.school_id || await adoptDirectorySchool(item.directory_id, { view: true });
       navigate(`/school/${schoolId}${tab ? `?tab=${tab}` : ""}`);
     } catch (err) {
       setError(err.message);
@@ -179,6 +184,7 @@ function DirectoryPreviewModal({ item, onClose }) {
         <div className="flex items-start justify-between gap-3 mb-4">
           <div>
             <h2 id="directory-preview-title" className="text-lg font-bold text-slate-900">{item.name}</h2>
+            {item.institution_kind && <p className="text-sm text-slate-500">{item.institution_kind} — מוסד של משרד החינוך שאינו בית ספר</p>}
             <div className="mt-1"><TagBadge tag={item.tag} /></div>
           </div>
           <button type="button" onClick={onClose} aria-label="סגירה" className="text-slate-400 hover:text-slate-700 p-1">

@@ -221,10 +221,10 @@ export default function ClientEntitiesTable({ type, userId, academicYear, onAcad
     if (row.id) { navigate(`/client/${row.id}`); return; }
     setOpeningKey(row.key);
     try {
-      const res = await axios.post("/clients/adopt", { type, key: row.key });
+      const res = await axios.post("/clients/adopt", { type, key: row.key }, { params: { view: true } });
       navigate(`/client/${res.data.id}`);
-    } catch {
-      setError("לא הצלחנו לפתוח את הכרטיס — נסה שוב");
+    } catch (err) {
+      setError(err.response?.data?.detail?.message || "לא הצלחנו לפתוח את הכרטיס — נסה שוב");
       setOpeningKey(null);
     }
   }

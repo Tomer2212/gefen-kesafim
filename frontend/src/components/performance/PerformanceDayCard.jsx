@@ -36,8 +36,6 @@ const MEETING_STATUS_COLORS = {
   other:              { bg: "bg-slate-100", border: "border-slate-300" },
 };
 const PLAIN_EVENT_COLORS = { bg: "bg-blue-100", border: "border-blue-300" };
-// From this length a block's text is twice as big (10px → 20px): a 30-minute block is 44px high.
-const LARGE_TEXT_MIN_MINUTES = 30;
 
 function kindMeta(it) {
   if (it.kind === "call" || it.kind === "offline") {
@@ -309,7 +307,6 @@ function TimeColumn({ items, isPlanned, onSlotDoubleClick, onItemDoubleClick }) 
         const editable = !!onItemDoubleClick && it.editable !== false;
         const statusText = it.meetingStatus ? ` (${getStatusDisplay(it.meetingStatus).label})` : "";
         const titleText = isPlanned ? `${it.subject || meta.fallback}${statusText} - ${timeRangeText}` : timeRangeText;
-        const largeText = it.e - it.s >= LARGE_TEXT_MIN_MINUTES;
         const showCard = (e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           setHover(isCall
@@ -329,7 +326,7 @@ ${it.hint}` : titleText)}
             className={`absolute flex items-center rounded px-1 overflow-hidden border ${meta.bg} ${meta.border} ${editable ? "cursor-pointer hover:brightness-95" : ""}`}
             style={{ top: TOP_PAD_PX + it.topPx, height: Math.max(it.heightPx - 1, MIN_BLOCK_PX), left: `${it.leftPct}%`, width: `calc(${it.widthPct}% - 2px)` }}
           >
-            <div className={`${largeText ? "text-[20px]" : "text-[10px]"} text-black leading-tight whitespace-nowrap overflow-hidden text-ellipsis flex items-center gap-1 min-w-0`}>
+            <div className="text-[10px] text-black leading-tight whitespace-nowrap overflow-hidden text-ellipsis flex items-center gap-1 min-w-0">
               {isCall && <PhoneIcon />}
               <span className="overflow-hidden text-ellipsis">{it.subject || meta.fallback}</span>
             </div>

@@ -2,7 +2,7 @@
 // A district/ownership is a `schools` row with client_type 'district' | 'ownership' and status 'entity'.
 
 // Same list (and order) as the school card's "מחוז" field — the only source for both.
-export const DISTRICT_OPTIONS = ["צפון", "דרום", "מרכז", "ירושלים", "תל-אביב", "חיפה", "חינוך התיישבותי", "חרדי"];
+export const DISTRICT_OPTIONS = ["צפון", "דרום", "מרכז", "ירושלים", "העיר ירושלים", "תל-אביב", "חיפה", "חינוך התיישבותי", "חרדי"];
 
 export const CLIENT_TYPE_TABS = [
   { value: "school", label: "בתי ספר" },

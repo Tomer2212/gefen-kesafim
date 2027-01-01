@@ -197,3 +197,68 @@ def test_fill_values_never_copies_a_placeholder_phone():
     values = sd.fill_values(entry)
     assert values == {"name": "בית ספר", "symbol": "123456"}  # empty values and the placeholder phone dropped
     assert sd.fill_values({**entry, "phone_valid": True})["school_phone"] == "08-6666666"
+
+
+# --- a corrected symbol takes the card's directory link with it (2026-12-31, 682682) ---
+
+def test_relink_after_symbol_change_links_an_unlinked_card():
+    existing = {"id": "s-1", "org_id": ORG, "symbol": "110023", "name": "השם שלנו", "status": "active"}
+    db = _db(schools=[dict(existing)])
+    sd.relink_after_symbol_change(db, ORG, "s-1", "110023", "user-1")
+    links = db.tables["school_directory_links"]
+    assert len(links) == 1 and links[0]["school_id"] == "s-1" and links[0]["directory_id"] == "dir-1"
+    assert links[0]["linked_via"] == "symbol_fix"
+    assert db.tables["schools"] == [existing]  # the card itself is untouched
+
+
+def test_relink_after_symbol_change_moves_a_link_of_the_old_symbol():
+    old = {"id": "dir-0", "symbol": "999999", "name": "אחר"}
+    db = _db(school_directory=[ENTRY, old],
+             school_directory_links=[{"id": "l-1", "org_id": ORG, "school_id": "s-1", "directory_id": "dir-0"}])
+    sd.relink_after_symbol_change(db, ORG, "s-1", "110023", "user-1")
+    links = db.tables["school_directory_links"]
+    assert len(links) == 1 and links[0]["directory_id"] == "dir-1" and links[0]["school_id"] == "s-1"
+
+
+def test_relink_never_takes_another_cards_link():
+    db = _db(school_directory_links=[{"id": "l-1", "org_id": ORG, "school_id": "s-2", "directory_id": "dir-1"}])
+    sd.relink_after_symbol_change(db, ORG, "s-1", "110023", "user-1")
+    assert db.tables["school_directory_links"] == [{"id": "l-1", "org_id": ORG, "school_id": "s-2", "directory_id": "dir-1"}]
+
+
+def test_relink_keeps_a_link_of_the_same_symbol():
+    db = _db(school_directory_links=[{"id": "l-1", "org_id": ORG, "school_id": "s-1", "directory_id": "dir-1"}])
+    sd.relink_after_symbol_change(db, ORG, "s-1", " 110023 ", "user-1")
+    assert db.tables["school_directory_links"] == [{"id": "l-1", "org_id": ORG, "school_id": "s-1", "directory_id": "dir-1"}]
+
+
+def test_relink_drops_a_link_to_another_school_when_the_new_symbol_is_unknown():
+    old = {"id": "dir-0", "symbol": "999999", "name": "אחר"}
+    db = _db(school_directory=[ENTRY, old],
+             schools=[{"id": "s-1", "org_id": ORG, "symbol": "123", "name": "x", "status": "active"}],
+             school_directory_links=[{"id": "l-1", "org_id": ORG, "school_id": "s-1", "directory_id": "dir-0"}])
+    sd.relink_after_symbol_change(db, ORG, "s-1", "123", "user-1")
+    assert db.tables["school_directory_links"] == []
+
+
+def test_relink_keeps_a_directory_copys_link():
+    old = {"id": "dir-0", "symbol": "999999", "name": "אחר"}
+    db = _db(school_directory=[ENTRY, old],
+             schools=[{"id": "s-1", "org_id": ORG, "symbol": "123", "name": "x", "status": "directory"}],
+             school_directory_links=[{"id": "l-1", "org_id": ORG, "school_id": "s-1", "directory_id": "dir-0"}])
+    sd.relink_after_symbol_change(db, ORG, "s-1", "123", "user-1")
+    assert len(db.tables["school_directory_links"]) == 1
+
+
+def test_publish_never_marks_infocenter_rows_missing_and_keeps_kind():
+    # היל"ה / פנימיות / מרכזי העשרה come from the Ministry's full report — the school file never lists them.
+    db = _db()
+    db.tables["school_directory"][0]["institution_kind"] = "מרכז העשרה"
+    db.tables["school_directory"].append({"id": "dir-2", "symbol": "873489", "name": "הילה מג'דל שמס",
+                                          "origin": "infocenter", "institution_kind": 'היל"ה'})
+    records, _ = sd.parse_ministry_rows([HEADER, _row()])
+    assert sd.diff_directory(db.tables["school_directory"], records)["missing"] == 0
+    sd.publish(db, records, "test")
+    rows = {r["symbol"]: r for r in db.tables["school_directory"]}
+    assert not rows["873489"].get("missing_since")
+    assert rows["110023"]["institution_kind"] == "מרכז העשרה"

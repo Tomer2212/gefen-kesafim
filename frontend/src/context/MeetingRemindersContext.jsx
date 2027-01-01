@@ -69,6 +69,16 @@ export function MeetingRemindersProvider({ children }) {
     setActiveKey(prev => prev ?? key);
   }, []);
 
+  // "השיחה שלך קשורה לפגישה של X?" (meeting_call_questions) — keyed by the question.
+  const addMeetingCallQuestionReminder = useCallback((q) => {
+    const key = `meeting-call-q-${q.id}`;
+    setReminders(prev => {
+      if (prev.some(r => r._key === key)) return prev;
+      return [...prev, { ...q, _type: "meeting-call-question", _key: key }];
+    });
+    setActiveKey(prev => prev ?? key);
+  }, []);
+
   // "X יעדים עודכנו אוטומטית לפי בדיקה" — an ephemeral popup (no bell entry) fired by
   // Sidebar polling when the goals automation changed something after a check. Keyed by the
   // backing notification id so each check's summary stacks as its own toast.
@@ -101,7 +111,7 @@ export function MeetingRemindersProvider({ children }) {
     <MeetingRemindersCtx.Provider value={{
       reminders, activeKey, setActiveKey,
       addMeetingReminder, addStatusReminder, addTaskReminder, addCallAttribReminder, addAmbiguousCallReminder,
-      addGoalUpdateReminder, addReconciliationCompletedReminder, dismiss,
+      addMeetingCallQuestionReminder, addGoalUpdateReminder, addReconciliationCompletedReminder, dismiss,
       userName, setUserName,
     }}>
       {children}

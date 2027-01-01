@@ -204,6 +204,7 @@ export default function DirectoryAdminPanel() {
         )}
       </section>
 
+
       <section className="bg-white rounded-2xl border border-slate-200 p-5">
         <h2 className="text-lg font-bold text-slate-800 mb-3">ארגונים</h2>
         <table className="w-full text-sm">

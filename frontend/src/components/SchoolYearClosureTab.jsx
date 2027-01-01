@@ -174,7 +174,7 @@ function ClosureNotesList({ notesId, notesLabel, notes, currentUser, editing, re
             <div role="row" key={note.id} data-closure-note-id={note.id}
               className="grid border-b border-slate-100 flex-shrink-0" style={{ gridTemplateColumns: NOTE_COLS, outline: highlighted ? "2px solid #0070F3" : "none", outlineOffset: -2 }}>
               <div role="cell" className="px-2 py-2 text-xs" style={cellStyle}>{formatUpdateDate(note.created_at)}</div>
-              <div role="cell" className="px-2 py-2 text-xs" style={cellStyle}>{note.author_id ? (note.author_name || "—") : UNKNOWN_AUTHOR}</div>
+              <div role="cell" className="px-2 py-2 text-xs" style={cellStyle}>{note.author_id ? (note.author_name || "—") : (note.author_name || UNKNOWN_AUTHOR)}</div>
               <div role="cell" className={`px-2 py-2 text-xs flex items-start justify-between gap-2 min-w-0 ${editable && !isEditing ? "cursor-pointer" : ""}`}
                 style={cellStyle}
                 onClick={e => { if (editable && !isEditing && !e.target.closest("a")) onStartEdit(note); }}>

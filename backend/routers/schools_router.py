@@ -1,3 +1,4 @@
+import contextvars
 import hashlib
 import io
 import json
@@ -66,7 +67,7 @@ from meeting_labels import (
     normalize_meeting_type,
     resolve_participant_role_token,
 )
-from meeting_upload_logic import build_upload_checklist, get_or_create_upload_token, recipient_division_scope
+from meeting_upload_logic import build_upload_checklist, email_lines, get_or_create_upload_token, recipient_division_scope
 import admin_access
 import advisor_pending
 import advisor_pending_alerts
@@ -79,13 +80,16 @@ import meeting_plan
 import client_entities
 import contact_change_meetings
 import meeting_activity
+import meeting_call_questions
 import meeting_end_prompts
 import meeting_overlaps
 import offline_work_split
 import shared_meetings
 import overdue_status_alerts
 import school_activity
+import support_mode
 import school_directory
+import directory_missing
 import school_profile_fields
 import gefen_accounts
 import slot_policy
@@ -778,6 +782,7 @@ class NotificationPreferencesIn(BaseModel):
     notify_voicenter_rep_unmapped: bool | None = None
     notify_round_capacity: bool | None = None  # round_capacity_daily: a round's advisors short of time
     notify_attendance_reminder: bool | None = None  # attendance_reminders: the daily "שעון נוכחות" popup
+    show_error_popup: bool | None = None  # error_reports: the "ספר לנו מה קרה" window after an error (reports still go out)
 
 
 # ---------------------------------------------------------------------------
@@ -1546,6 +1551,52 @@ def _find_existing_school_by_symbol(db, org_id: str, symbol: str | None) -> dict
     return rows[0] if rows else None
 
 
+def _symbol_taken_detail(db, user: dict, school_id: str, old_symbol: str | None, new_symbol: str | None) -> dict | None:
+    """When a card's symbol changes to one another card of the org already has, the 409 detail
+    (`symbol_taken`) — else None. Only a real change is checked, so a pre-existing duplicate
+    never blocks an unrelated save. 2026-12-31 (גפני שלו, 682682): a card saved with a typo got
+    a second card from the directory, and fixing the typo left two cards of one school.
+    An advisor who can't see the other card learns only that it exists, as in create_school."""
+    new = (new_symbol or "").strip()
+    if not new or new == (old_symbol or "").strip():
+        return None
+    rows = (
+        db.table("schools").select("id, name, status").eq("org_id", user["org_id"]).eq("symbol", new)
+        .neq("id", school_id).neq("status", "deleted").execute().data or []
+    )
+    if not rows:
+        return None
+    # A client card first, then a directory copy, a recycle-bin one last.
+    order = {"active": 0, "directory": 1, "entity": 2, "pending_deletion": 3}
+    other = sorted(rows, key=lambda r: order.get(r.get("status"), 9))[0]
+    hidden = user["role"] not in ("owner", "manager") and (
+        other["status"] == "pending_deletion" or not _advisor_has_school_access(db, user, other["id"])
+    )
+    return {
+        "code": "symbol_taken",
+        "message": f"סמל מוסד {new} כבר קיים בכרטיס אחר" + ("" if hidden else f": {other['name']}"),
+        "symbol": new,
+        "existing_school_id": None if hidden else other["id"],
+        "existing_school_name": None if hidden else other["name"],
+        "existing_school_status": other["status"],
+    }
+
+
+def _require_symbol_free(db, user: dict, school_id: str, old_symbol: str | None, new_symbol: str | None) -> None:
+    detail = _symbol_taken_detail(db, user, school_id, old_symbol, new_symbol)
+    if detail:
+        raise HTTPException(status_code=409, detail=detail)
+
+
+def _relink_if_symbol_changed(db, user: dict, school_id: str, old_symbol: str | None, saved: dict) -> None:
+    """After a saved symbol change of a real school: its directory link follows the new symbol."""
+    new = (saved.get("symbol") or "").strip()
+    if new and new != (old_symbol or "").strip() and (saved.get("client_type") or "school") == "school":
+        school_directory.relink_after_symbol_change(db, user["org_id"], school_id, new, user["id"])
+        # A symbol the directory doesn't know → email support once (never raises).
+        directory_missing.after_school_saved(db, user, saved, "symbol_change")
+
+
 def _notify_school_created(db, user: dict, school_id: str, school_name: str) -> None:
     """Notifies owners (and managers when an advisor adds) about a school joining the client
     list — a manual add, or a directory school added (POST /directory/client-list/{id})."""
@@ -1641,6 +1692,8 @@ def create_school(
         db, user["org_id"], new_school_id, body.symbol,
         "import" if x_client_surface == "import" else "create", user["id"],
     )
+    # Not there → email support once, to update the directory from the Ministry's report (never raises).
+    directory_missing.after_school_saved(db, user, new_school, school_activity.client_surface(x_client_surface))
     # Auto-assign advisor creators so subsequent account creation is authorized
     if user["role"] == "advisor":
         try:
@@ -2053,10 +2106,12 @@ def update_school(
     if user["role"] not in ("owner", "manager") and not _can_complete_directory_copy(db, user, school_id):
         _require_direct_edit(db, user, school_id)
     # Fetch current restrict_access_to before update (for diff → notifications).
-    old_school = db.table("schools").select(f"name, restrict_access_to, {_CONTACT_PHONES_SELECT}").eq("id", school_id).eq("org_id", user["org_id"]).execute()
+    old_school = db.table("schools").select(f"name, symbol, restrict_access_to, {_CONTACT_PHONES_SELECT}").eq("id", school_id).eq("org_id", user["org_id"]).execute()
     old_restrict = set(old_school.data[0].get("restrict_access_to") or []) if old_school.data else set()
     school_name = old_school.data[0]["name"] if old_school.data else "בית ספר"
     activity_before = school_activity.fetch_school(db, school_id) if old_school.data else None
+    if old_school.data:
+        _require_symbol_free(db, user, school_id, old_school.data[0].get("symbol"), body.symbol)
 
     update_data = body.model_dump(exclude_none=True, exclude=_NON_COLUMN_FIELDS)
     # schools.stage mirrors the Gefen accounts (PUT /{school_id}/accounts) — a tab loaded before
@@ -2083,6 +2138,7 @@ def update_school(
         source=school_activity.client_surface(x_client_surface), action="updated",
         before=activity_before, after=row.data[0],
     )
+    _relink_if_symbol_changed(db, user, school_id, old_school.data[0].get("symbol") if old_school.data else None, row.data[0])
 
     # A contact phone changed → calls with that number may belong to past meetings too.
     if _school_phone_suffixes(old_school.data[0] if old_school.data else None) != _school_phone_suffixes(row.data[0]):
@@ -2123,6 +2179,21 @@ def update_school(
             logger.warning("restrict_access_to change notification failed (non-fatal): %s", exc)
 
     return row.data[0]
+
+
+@router.get("/{school_id}/symbol-check")
+def check_school_symbol(
+    school_id: str,
+    symbol: str,
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    """Read-only: whether changing this card's symbol to `symbol` would clash with another card —
+    asked by the card before its save starts (its accounts / advisors are written before the card,
+    so a refusal from PUT alone would leave a half-saved edit). {taken: <symbol_taken detail>|null}."""
+    db = get_admin_client()
+    _require_school_in_org(db, user, school_id)
+    cur = db.table("schools").select("symbol").eq("id", school_id).eq("org_id", user["org_id"]).execute().data or []
+    return {"taken": _symbol_taken_detail(db, user, school_id, cur[0].get("symbol") if cur else None, symbol)}
 
 
 def _cancel_future_calendar_events(db, org_id: str, school_id: str) -> None:
@@ -2634,7 +2705,6 @@ def upsert_year_admin_data(
             old_amount = old_row.data[0]["order_amount_gefen"] if old_row.data else None
             activity_before = dict(old_row.data[0]) if old_row.data else {"school_id": school_id}
             _fill_inherited_year_admin(db, [activity_before], academic_year)
-
             if "order_amount_gefen" in update_data and update_data["order_amount_gefen"] != old_amount:
                 update_data["order_amount_gefen_updated_by"] = user["id"]
                 update_data["order_amount_gefen_updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -3950,6 +4020,8 @@ def _format_closure_note_line(note: dict, author_name: str | None) -> str:
     from zoneinfo import ZoneInfo
     created = datetime.fromisoformat(note["created_at"].replace("Z", "+00:00"))
     stamp = created.astimezone(ZoneInfo("Asia/Jerusalem")).strftime("%d/%m/%y %H:%M")
+    if not author_name and not note.get("author_id") and not note.get("is_legacy"):
+        author_name = support_mode.SYSTEM_NAME  # written in superadmin support mode
     return f"{stamp} · {author_name or 'משתמש לא ידוע'}: {note['content']}"
 
 
@@ -3958,7 +4030,7 @@ def _sync_closure_notes_summary(db, school_id: str, academic_year: str, scope: s
     """Rewrites the legacy free-text column for one notes area from year_closure_notes.
     Non-fatal: the signed notes themselves are already saved; only the summary is stale."""
     try:
-        q = (db.table("year_closure_notes").select("author_id, content, created_at")
+        q = (db.table("year_closure_notes").select("author_id, is_legacy, content, created_at")
              .eq("school_id", school_id).eq("academic_year", academic_year).eq("scope", scope))
         if scope == "gefen":
             q = q.eq("division_type", division_type).eq("budget_name", budget_name)
@@ -4031,6 +4103,8 @@ def list_year_closure_notes(
             logger.warning("list_year_closure_notes profile enrichment failed (non-fatal): %s", exc)
     for r in rows:
         r["author_name"] = (profiles_map.get(r.get("author_id")) or {}).get("full_name")
+        if not r.get("author_id") and not r.get("is_legacy"):
+            r["author_name"] = support_mode.SYSTEM_NAME  # written in superadmin support mode
     return rows
 
 
@@ -5021,6 +5095,10 @@ def submit_update_request(
     if not is_delete_action and not _check_permission(db, user, "can_edit_school_directly"):
         if not _check_permission(db, user, "can_request_school_update"):
             raise HTTPException(status_code=403, detail="אין הרשאה להגיש בקשות עריכה")
+    if not is_delete_action and body.proposed_changes.get("symbol"):
+        cur = db.table("schools").select("symbol").eq("id", school_id).execute().data or []
+        _require_symbol_free(db, user, school_id, cur[0].get("symbol") if cur else None,
+                             str(body.proposed_changes["symbol"]))
     # Snapshot the values being changed at submit time, so the school's activity log can show
     # "before" for every requested field (also after the request is resolved). Non-fatal.
     original_values = None
@@ -5191,6 +5269,13 @@ def review_update_request(
             if body.approved_fields is not None:
                 changes = {k: v for k, v in changes.items() if k in body.approved_fields}
             changes.pop("stage", None)  # derived from the Gefen accounts — see update_school
+            # Before anything is applied: a symbol another card already has is refused.
+            symbol_before = None
+            if changes.get("symbol"):
+                cur = db.table("schools").select("symbol").eq("id", req["school_id"]).eq("org_id", user["org_id"]).execute().data or []
+                if cur:
+                    symbol_before = cur[0].get("symbol")
+                    _require_symbol_free(db, user, req["school_id"], symbol_before, changes["symbol"])
             # "gefen_accounts@<year>" (a list of account labels): approving applies the year's
             # list — the approver is a manager, so removals are confirmed by the approval itself.
             for key in [k for k in changes if k.startswith(GEFEN_ACCOUNTS_REQUEST_PREFIX)]:
@@ -5225,6 +5310,8 @@ def review_update_request(
                         source="update_request", action="updated", request_id=req_id,
                         before=activity_before, after=updated.data[0],
                     )
+                    if "symbol" in changes:
+                        _relink_if_symbol_changed(db, user, req["school_id"], symbol_before, updated.data[0])
                 # A contact phone changed → calls with that number may belong to past meetings too.
                 if old_phones is not None and updated.data and _school_phone_suffixes(updated.data[0]) != old_phones:
                     background_tasks.add_task(_resync_school_meetings_after_contact_change, user["org_id"], req["school_id"])
@@ -6333,10 +6420,12 @@ def _build_reminder_email_html(recipient_name: str, when_lamed: str, when_bet: s
 
 
 def _build_secretary_upload_email_html(recipient_name: str, when_bet: str, school_name: str,
-                                        year_groups: list[tuple[str, list[str]]], upload_url: str, no_baseline: bool,
+                                        year_groups: list[tuple[str, list[tuple[str, str | None]]]], upload_url: str,
                                         meeting_date: str, start_time: str | None, advisor_name: str,
                                         opt_out_link: str | None = None) -> str:
+    """year_groups = [(year, [(file label, download hint)])] — see meeting_upload_logic.email_lines."""
     from datetime import date
+    from meeting_upload_logic import HOW_TO_DOWNLOAD_NOTE, files_list_email_html
     first_name = (recipient_name or "").strip().split(" ")[0]
     greeting = f"היי {first_name}," if first_name else "היי,"
     date_fmt = date.fromisoformat(meeting_date).strftime("%d/%m/%y")
@@ -6348,16 +6437,9 @@ def _build_secretary_upload_email_html(recipient_name: str, when_bet: str, schoo
     items_html = "".join(
         "<p style='margin:0 0 6px 0; font-weight:700; color:#1e293b;'>"
         f"עבור שנת הלימודים {year}:</p>"
-        "<ul style='margin:0 0 16px 0; padding-inline-start:20px; color:#334155;'>"
-        + "".join(f"<li style='margin-bottom:4px'>{item}</li>" for item in items)
-        + "</ul>"
-        for year, items in year_groups
+        + files_list_email_html(lines)
+        for year, lines in year_groups
     )
-    baseline_note = (
-        "<p style='margin:0 0 16px 0; color:#b45309; background:#fffbeb; border:1px solid #fde68a; "
-        "border-radius:8px; padding:10px 14px; font-size:13px;'>"
-        "טרם בוצעה בדיקה עבור בית הספר בשנת הלימודים הנוכחית — הרשימה למטה כללית.</p>"
-    ) if no_baseline else ""
     opt_out_html = _opt_out_footer_html(opt_out_link)
     return f"""
 <html>
@@ -6373,9 +6455,8 @@ def _build_secretary_upload_email_html(recipient_name: str, when_bet: str, schoo
       <p style="margin: 0 0 16px 0; font-size: 15px;">{greeting}</p>
       <p style="margin: 0 0 16px 0; color: #334155; line-height: 1.8;">
         לקראת הפגישה שתתקיים {when_bet}, <b>{date_fmt}</b>{time_clause}{advisor_clause} על תקציב הגפ"ן,
-        נשמח <b>שתעלו עוד היום</b> את הקבצים הבאים בקישור המצורף כדי שנוכל להיערך בהתאם:
+        נשמח <b>שתעלו עוד היום</b> את <b>קבצי האקסל הבאים</b> בקישור המצורף כדי שנוכל להיערך בהתאם:
       </p>
-      {baseline_note}
       {items_html}
       <div style="text-align: center; margin-bottom: 8px;">
         <a href="{upload_url}"
@@ -6385,6 +6466,7 @@ def _build_secretary_upload_email_html(recipient_name: str, when_bet: str, schoo
           העלאת קבצים
         </a>
       </div>
+      <p style="margin: 8px 0 0 0; font-size: 13px; color: #64748b; text-align: center;">{HOW_TO_DOWNLOAD_NOTE}</p>
     </div>
     <div style="background: #f1f5f9; padding: 12px 24px; text-align: center;">
       <p style="margin: 0; font-size: 11px; color: #94a3b8;">נשלח אוטומטית מגפן AI</p>
@@ -6759,7 +6841,7 @@ def send_due_reminders(request: Request, school_id: str | None = None):
                         # Grouped by academic year — each year gets its own "עבור שנת הלימודים
                         # X:" header followed by that year's own file list, rather than
                         # suffixing the year onto every single line.
-                        year_groups = [(y, [i["label"] for i in cl["items"]]) for y, cl in year_checklists]
+                        year_groups = [(y, email_lines(cl["items"], cl.get("multi_division", False))) for y, cl in year_checklists]
                         upload_url = f"{os.getenv('APP_URL', '')}/upload/{token}"
                         html = _build_secretary_upload_email_html(
                             recipient_name=p.get("name") or "",
@@ -6767,7 +6849,6 @@ def send_due_reminders(request: Request, school_id: str | None = None):
                             school_name=school.get("name", ""),
                             year_groups=year_groups,
                             upload_url=upload_url,
-                            no_baseline=any(cl["no_baseline_this_year"] for _, cl in year_checklists),
                             meeting_date=m["meeting_date"],
                             start_time=m.get("start_time"),
                             advisor_name=advisor_name,
@@ -7135,7 +7216,8 @@ def _reconcile_meeting_from_outlook(db, org_id: str, meeting: dict, prefetched: 
         # Moved in Outlook to another day: its calls follow. On its own thread — this runs inside
         # the Graph webhook request, which must answer quickly (a provider pull can take seconds).
         if str(meeting.get("meeting_date")) != str(moved_before.get("meeting_date")):
-            threading.Thread(target=_resync_meeting_calls_after_move, args=(org_id, meeting["id"]),
+            threading.Thread(target=contextvars.copy_context().run,  # keeps support mode (support_mode.py)
+                             args=(_resync_meeting_calls_after_move, org_id, meeting["id"]),
                              name=f"outlook-move-calls-{meeting['id']}", daemon=True).start()
     return {"action": action, "checked": checked}
 
@@ -9215,7 +9297,7 @@ def batch_get_partial_updates(
         segment = {
             "id": r["id"],
             "author_id": r["author_id"],
-            "author_name": author_profile.get("full_name"),
+            "author_name": author_profile.get("full_name") if r["author_id"] else support_mode.SYSTEM_NAME,
             "author_role": author_profile.get("role"),
             "content": r["content"],
             "created_at": r["created_at"],
@@ -9286,8 +9368,8 @@ def _get_partial_segment_author(db, school_id: str, segment_id: str) -> tuple[st
     author_id = existing.data[0]["author_id"]
     author_role = None
     try:
-        prof = db.table("profiles").select("role").eq("id", author_id).execute()
-        if prof.data:
+        prof = db.table("profiles").select("role").eq("id", author_id).execute() if author_id else None
+        if prof and prof.data:
             author_role = prof.data[0].get("role")
     except Exception as exc:
         logger.warning("partial-updates author role lookup failed (fails closed on cross-user actions): %s", exc)
@@ -9295,6 +9377,8 @@ def _get_partial_segment_author(db, school_id: str, segment_id: str) -> tuple[st
 
 
 def _can_edit_partial_segment(user: dict, author_id: str, author_role: str | None) -> bool:
+    if author_id is None:
+        return user["role"] == "owner"  # written by "מערכת" (support mode) — owner only
     if user["id"] == author_id:
         return True
     if not author_role:
@@ -9305,6 +9389,8 @@ def _can_edit_partial_segment(user: dict, author_id: str, author_role: str | Non
 def _can_delete_partial_segment(user: dict, author_id: str, author_role: str | None) -> bool:
     if user["role"] not in ("owner", "manager"):
         return False
+    if author_id is None:
+        return user["role"] == "owner"  # written by "מערכת" (support mode) — owner only
     if user["id"] == author_id:
         return True
     if not author_role:
@@ -9366,7 +9452,7 @@ def _group_school_note_rows(rows: list[dict], profiles_map: dict) -> list[dict]:
         segment = {
             "id": r["id"],
             "author_id": r["author_id"],
-            "author_name": "מיובא מאקסל" if r.get("imported_from_excel") else author_profile.get("full_name"),
+            "author_name": "מיובא מאקסל" if r.get("imported_from_excel") else (author_profile.get("full_name") if r["author_id"] else support_mode.SYSTEM_NAME),
             "author_role": author_profile.get("role"),
             "content": r["content"],
             "created_at": r["created_at"],
@@ -9486,8 +9572,8 @@ def _get_school_note_author(db, school_id: str, segment_id: str) -> tuple[str, s
     note_type = existing.data[0]["note_type"]
     author_role = None
     try:
-        prof = db.table("profiles").select("role").eq("id", author_id).execute()
-        if prof.data:
+        prof = db.table("profiles").select("role").eq("id", author_id).execute() if author_id else None
+        if prof and prof.data:
             author_role = prof.data[0].get("role")
     except Exception as exc:
         logger.warning("school-notes author role lookup failed (fails closed on cross-user actions): %s", exc)
@@ -9495,6 +9581,8 @@ def _get_school_note_author(db, school_id: str, segment_id: str) -> tuple[str, s
 
 
 def _can_edit_school_note(user: dict, author_id: str, author_role: str | None) -> bool:
+    if author_id is None:
+        return user["role"] == "owner"  # written by "מערכת" (support mode) — owner only
     if user["id"] == author_id:
         return True
     if not author_role:
@@ -9505,6 +9593,8 @@ def _can_edit_school_note(user: dict, author_id: str, author_role: str | None) -
 def _can_delete_school_note(user: dict, author_id: str, author_role: str | None) -> bool:
     if user["role"] not in ("owner", "manager"):
         return False
+    if author_id is None:
+        return user["role"] == "owner"  # written by "מערכת" (support mode) — owner only
     if user["id"] == author_id:
         return True
     if not author_role:
@@ -9623,7 +9713,7 @@ def batch_get_quarterly_notes_summary(
                 latest_segment = {
                     "id": latest_row["id"],
                     "author_id": latest_row["author_id"],
-                    "author_name": author_profile.get("full_name"),
+                    "author_name": author_profile.get("full_name") if latest_row["author_id"] else support_mode.SYSTEM_NAME,
                     "author_role": author_profile.get("role"),
                     "content": latest_row["content"],
                     "created_at": latest_row["created_at"],
@@ -9652,7 +9742,7 @@ def _enrich_school_files_authors(db, rows: list[dict]) -> list[dict]:
             logger.warning("school-files profile enrichment failed (non-fatal): %s", exc)
     for r in rows:
         author_profile = profiles_map.get(r["author_id"]) or {}
-        r["author_name"] = author_profile.get("full_name")
+        r["author_name"] = author_profile.get("full_name") if r["author_id"] else support_mode.SYSTEM_NAME
         r["author_role"] = author_profile.get("role")
     return rows
 
@@ -9752,8 +9842,8 @@ def _get_school_file(db, school_id: str, file_id: str) -> tuple[str, str | None,
     author_id = row["author_id"]
     author_role = None
     try:
-        prof = db.table("profiles").select("role, full_name").eq("id", author_id).execute()
-        if prof.data:
+        prof = db.table("profiles").select("role, full_name").eq("id", author_id).execute() if author_id else None
+        if prof and prof.data:
             author_role = prof.data[0].get("role")
             row["author_name"] = prof.data[0].get("full_name")
     except Exception as exc:
@@ -9762,6 +9852,8 @@ def _get_school_file(db, school_id: str, file_id: str) -> tuple[str, str | None,
 
 
 def _can_edit_school_file(user: dict, author_id: str, author_role: str | None) -> bool:
+    if author_id is None:
+        return user["role"] == "owner"  # written by "מערכת" (support mode) — owner only
     if user["id"] == author_id:
         return True
     if not author_role:
@@ -10259,7 +10351,22 @@ def _recompute_meeting_call_activity(db, org_id: str, school_id: str, meeting_da
     linked_calls = _links_as_calls(day_links) + [c for c in calls_for_school if c["call_id"] in current]
     attributable = [c for c in attributable if c["call_id"] in current or not call_conversations.find_mirror(c, linked_calls)]
     attributable, _ = call_conversations.collapse_mirrors(attributable, preferred_ids=set(current))
-    assignments = _attribute_calls_to_meetings(attributable, meetings_for_day, current)
+    # A call of someone who performs none of the day's meetings waits for their answer
+    # (meeting_call_questions) instead of joining another advisor's meeting.
+    regular, legacy, legacy_meetings, questions, kept = meeting_call_questions.split_calls(
+        attributable, meetings_for_day, current)
+    assignments = _attribute_calls_to_meetings(regular, meetings_for_day, current)
+    assignments.update(_attribute_calls_to_meetings(legacy, legacy_meetings, current))
+    assignments.update(kept)
+    try:
+        # Nothing to ask and no call that could close a question: no extra query (most syncs).
+        if questions or regular or legacy or kept:
+            meeting_call_questions.sync_questions(
+                db, org_id, school_id, meeting_date, {c["call_id"]: c for c in attributable}, questions,
+                {c["call_id"] for c in regular + legacy} | set(kept),
+                meeting_call_questions.existing_for_day(db, school_id, meeting_date), meetings_for_day)
+    except Exception as exc:
+        logger.warning("meeting call questions sync failed (non-fatal) school=%s day=%s: %s", school_id, meeting_date, exc)
 
     rows = []
     for c in attributable:
@@ -10319,7 +10426,19 @@ def _rehome_call_links(db, meeting_id: str, school_id: str, meeting_date) -> lis
         for r in db.table("meeting_call_links").select("*").eq("meeting_id", meeting_id).execute().data or []
         if _call_date_il(r.get("call_time")) == day
     ]
-    assignments = _attribute_calls_to_meetings(links, others)
+    # Same rule as a new call: one of nobody's meetings among `others` becomes a question to the
+    # person on it, never a link to another advisor's meeting.
+    regular, legacy, legacy_meetings, questions, _kept = meeting_call_questions.split_calls(links, others)
+    assignments = _attribute_calls_to_meetings(regular, others)
+    assignments.update(_attribute_calls_to_meetings(legacy, legacy_meetings))
+    if questions and links:
+        try:
+            meeting_call_questions.sync_questions(
+                db, links[0]["org_id"], school_id, day, {c["call_id"]: c for c in links}, questions,
+                {c["call_id"] for c in regular + legacy},
+                meeting_call_questions.existing_for_day(db, school_id, day), others)
+        except Exception as exc:
+            logger.warning("meeting call questions on rehome failed (non-fatal) school=%s day=%s: %s", school_id, day, exc)
     for call_id, target_id in assignments.items():
         db.table("meeting_call_links").update({"meeting_id": target_id, "source": "auto"}) \
             .eq("meeting_id", meeting_id).eq("call_id", call_id).execute()
@@ -10832,6 +10951,29 @@ def get_meeting_actual_detail(school_id: str, meeting_id: str, user: Annotated[d
         user_ids = e.get("user_ids") or ([e["created_by"]] if e.get("created_by") else [])
         e["users"] = [{"id": uid, "full_name": names_by_id.get(uid)} for uid in user_ids]
 
+    # Calls of people who don't perform the meeting (meeting_call_questions): waiting for an
+    # answer / answered "no" are listed apart (not counted); one attached by an answer can be
+    # taken out again. Non-fatal.
+    other_users_calls = []
+    can_answer_others = False
+    if meeting.get("meeting_date"):
+        try:
+            q_rows = (db.table(meeting_call_questions.TABLE).select("*")
+                      .eq("school_id", school_id).eq("meeting_date", meeting["meeting_date"]).execute().data or [])
+            linked_q = {r["call_id"]: r["id"] for r in q_rows
+                        if r.get("status") == "linked" and r.get("linked_meeting_id") == meeting_id}
+            for c in calls_out:
+                c["question_id"] = linked_q.get(c["call_id"])
+            other_users_calls = meeting_call_questions.describe(db, [
+                r for r in q_rows if r.get("status") in ("pending", "not_related")
+                and meeting_id in (r.get("candidate_meeting_ids") or [])])
+            can_answer_others = (user["id"] in meeting_overlaps.advisor_ids(meeting)
+                                 or _manages_others_meetings(db, user))
+            for q in other_users_calls:
+                q["can_answer"] = can_answer_others or user["id"] in q["asked_user_ids"]
+        except Exception as exc:
+            logger.warning("actual-detail call questions failed (non-fatal) for meeting %s: %s", meeting_id, exc)
+
     other_meetings_same_day = []
     if meeting.get("meeting_date"):
         other_meetings_same_day = (
@@ -10852,6 +10994,8 @@ def get_meeting_actual_detail(school_id: str, meeting_id: str, user: Annotated[d
         "offline_entries": offline_entries,
         "offline_blocks": offline_blocks,
         "other_meetings_same_day": other_meetings_same_day,
+        "other_users_calls": other_users_calls,
+        "can_detach_answered_calls": can_answer_others,
         "meeting_patch": {
             "status": meeting.get("status"),
             "calls_start_time": meeting.get("calls_start_time"),
@@ -10911,10 +11055,123 @@ def reassign_call_link(meeting_id: str, call_id: str, body: ReassignCallIn, user
         "linked_at": datetime.now(timezone.utc).isoformat(),
     }).eq("id", link["id"]).execute()
 
+    # A call attached by an answer ("is it related?") follows the move, so taking it out later
+    # still finds it.
+    try:
+        db.table(meeting_call_questions.TABLE).update({"linked_meeting_id": body.target_meeting_id})             .eq("org_id", user["org_id"]).eq("call_id", call_id).eq("status", "linked").execute()
+    except Exception as exc:
+        logger.warning("call question follow-up of a reassign failed (non-fatal) %s: %s", call_id, exc)
+
     _recompute_meeting_aggregates(db, meeting_id)
     _recompute_meeting_aggregates(db, body.target_meeting_id)
     _maybe_auto_complete_meeting(db, user["org_id"], body.target_meeting_id)
     return {"ok": True}
+
+
+class MeetingCallQuestionAnswerIn(BaseModel):
+    # The meeting the call belongs to ("כן"); null = not related to any of them ("לא" / "הסר מהפגישה").
+    meeting_id: str | None = None
+    # With "no": also every other call of the person with this school that day (waiting ones and
+    # later ones). Only the person on the call can give it.
+    apply_to_day: bool = False
+
+
+@router.get("/meetings/call-questions/{question_id}")
+def get_meeting_call_question(question_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """One question, for the bell row — the person on the call, or anyone with the card."""
+    db = get_admin_client()
+    rows = (db.table(meeting_call_questions.TABLE).select("*").eq("id", question_id)
+            .eq("org_id", user["org_id"]).execute().data or [])
+    if not rows:
+        raise HTTPException(status_code=404, detail="השאלה לא נמצאה")
+    if user["id"] not in (rows[0].get("asked_user_ids") or []):
+        _require_school_access_for_meeting_activity(db, user, rows[0]["school_id"])
+    return {"question": meeting_call_questions.describe(db, rows)[0]}
+
+
+@router.post("/meetings/call-questions/{question_id}/answer")
+def answer_meeting_call_question(question_id: str, body: MeetingCallQuestionAnswerIn,
+                                 user: Annotated[dict, Depends(get_current_user)]):
+    """Answers "is your call related to this meeting?" (meeting_call_questions). Allowed: the
+    person on the call, a performing advisor of one of the day's meetings it may belong to, or
+    whoever manages others' meetings. "yes" = a manual link (never moved by a recompute); "no" =
+    out of the meeting, and a call attached earlier this way is taken out again."""
+    db = get_admin_client()
+    rows = (db.table(meeting_call_questions.TABLE).select("*").eq("id", question_id)
+            .eq("org_id", user["org_id"]).execute().data or [])
+    if not rows:
+        raise HTTPException(status_code=404, detail="השאלה לא נמצאה")
+    q = rows[0]
+    day_meetings = (db.table("meetings").select(_ATTRIBUTION_MEETING_SELECT + ", school_id, meeting_date")
+                    .eq("school_id", q["school_id"]).eq("meeting_date", q["meeting_date"]).execute().data or [])
+    by_id = {m["id"]: m for m in day_meetings}
+    asked = user["id"] in (q.get("asked_user_ids") or [])
+    performs = any(user["id"] in meeting_overlaps.advisor_ids(by_id[i])
+                   for i in (q.get("candidate_meeting_ids") or []) + [q.get("linked_meeting_id")] if i in by_id)
+    if not asked:
+        # Anyone but the person on the call must be able to open the card.
+        _require_school_access_for_meeting_activity(db, user, q["school_id"])
+        if not (performs or _manages_others_meetings(db, user)):
+            raise HTTPException(status_code=403, detail="רק מי שביצע את השיחה, יועץ מבצע של הפגישה או מנהל יכולים לענות")
+
+    target = None
+    if body.meeting_id:
+        target = by_id.get(body.meeting_id)
+        if not target or target.get("status") not in meeting_overlaps.LIVE_STATUSES:
+            raise HTTPException(status_code=400, detail="אפשר לצרף את השיחה רק לפגישה פעילה של המוסד מאותו יום")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    day_wide = bool(body.apply_to_day and not target and asked)
+    previous = None
+    with booking_lock.booking_locks([f"callq:{question_id}"]):
+        link = (db.table("meeting_call_links").select("id, meeting_id")
+                .eq("org_id", user["org_id"]).eq("call_id", q["call_id"]).execute().data or [])
+        previous = link[0]["meeting_id"] if link else None
+        if target:
+            db.table("meeting_call_links").upsert({
+                "org_id": user["org_id"], "meeting_id": target["id"], "school_id": q["school_id"],
+                "call_id": q["call_id"], "call_time": q.get("call_time"),
+                "duration_seconds": q.get("duration_seconds") or 0,
+                **{k: q.get(k) for k in ("contact_name", "contact_role", "counterpart_phone", "advisor_id",
+                                         "counterpart_user_id", "own_key", "direction")},
+                "source": "manual", "linked_by": user["id"], "linked_at": now_iso,
+            }, on_conflict="org_id,call_id").execute()
+        elif previous and q.get("status") == "linked" and previous == q.get("linked_meeting_id"):
+            db.table("meeting_call_links").delete().eq("id", link[0]["id"]).execute()
+        else:
+            previous = None
+        db.table(meeting_call_questions.TABLE).update({
+            "status": "linked" if target else "not_related", "answered_by": user["id"], "answered_at": now_iso,
+            "linked_meeting_id": target["id"] if target else None,
+            **({"applies_to_day": True} if day_wide else {}),
+        }).eq("id", question_id).execute()
+
+    changed = [mid for mid in {previous, target["id"] if target else None} if mid]
+    for mid in changed:
+        _recompute_meeting_aggregates(db, mid)
+    if target:
+        _maybe_auto_complete_meeting(db, user["org_id"], target["id"])
+    meta = {"call_id": q["call_id"], "call_time": q.get("call_time"), "contact_name": q.get("contact_name"),
+            "caller_id": q.get("advisor_id")}
+    for mid, action in ([(target["id"], "call_attached")] if target else []) + \
+            ([(previous, "call_detached")] if previous and previous != (target or {}).get("id") else []):
+        meeting_activity.log_meeting_activity(
+            db, meeting_id=mid, school_id=q["school_id"], org_id=user["org_id"], actor_id=user["id"],
+            actor_type="user", source=None, action=action, meta=meta)
+    closed = []
+    if day_wide:
+        # The person's other calls of the day still waiting get the same answer.
+        try:
+            closed = (db.table(meeting_call_questions.TABLE).update({
+                "status": "not_related", "answered_by": user["id"], "answered_at": now_iso, "applies_to_day": True,
+            }).eq("org_id", user["org_id"]).eq("school_id", q["school_id"]).eq("meeting_date", q["meeting_date"])
+                .eq("status", "pending").contains("asked_user_ids", [user["id"]]).execute().data or [])
+        except Exception as exc:
+            logger.warning("day-wide call question answer failed (non-fatal) %s: %s", question_id, exc)
+    meeting_call_questions.mark_notifications_read(db, [q["call_id"], *(r["call_id"] for r in closed)], now_iso)
+    fresh = db.table(meeting_call_questions.TABLE).select("*").eq("id", question_id).execute().data or []
+    return {"question": (meeting_call_questions.describe(db, fresh) or [None])[0],
+            "closed_question_ids": [r["id"] for r in closed]}
 
 
 class OfflineWorkIn(BaseModel):
@@ -14123,10 +14380,12 @@ def _merge_school_activity(events: list[dict]) -> list[dict]:
 
 
 @router.get("/{school_id}/activity")
-def get_school_activity(school_id: str, user: Annotated[dict, Depends(get_current_user)]):
+def get_school_activity(school_id: str, user: Annotated[dict, Depends(get_current_user)], fields: str | None = None):
     """Activity log ("תיעוד פעולות") of the school card's "פרטי בית הספר" tab — newest first.
     Merges direct changes (school_activity, see school_activity.py) with update requests
-    (school_update_requests: requester, per-field before/after and approve/reject decision)."""
+    (school_update_requests: requester, per-field before/after and approve/reject decision).
+    `fields` (comma-separated) narrows it to those fields."""
+    only = {f.strip() for f in (fields or "").split(",") if f.strip()} or None
     school, rows, requests = None, [], []
     for attempt in range(2):
         try:
@@ -14151,6 +14410,17 @@ def get_school_activity(school_id: str, user: Annotated[dict, Depends(get_curren
             else:
                 logger.error("get_school_activity failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+
+    if only:
+        narrowed = []
+        for r in rows:
+            ch = {k: v for k, v in (r.get("changes") or {}).items() if k in only}
+            if ch:
+                narrowed.append({**r, "changes": ch})
+        rows = narrowed
+        requests = [{**q, "proposed_changes": {k: v for k, v in (q.get("proposed_changes") or {}).items() if k in only}}
+                    for q in requests]
+        requests = [q for q in requests if q["proposed_changes"]]
 
     # Changes applied by approving a request are shown inside that request's card, not twice.
     applied_by_request: dict[str, dict] = {}
@@ -14218,7 +14488,7 @@ def get_school_activity(school_id: str, user: Annotated[dict, Depends(get_curren
         })
 
     # Schools created before the log existed: derive the creation row from the school itself.
-    if school and not any(e["kind"] == "created" for e in events):
+    if school and not only and not any(e["kind"] == "created" for e in events):
         events.append({
             "id": f"legacy-{school_id}",
             "kind": "created",
@@ -14503,7 +14773,7 @@ def _get_owner_id(db, user: dict) -> str:
     org_id on profiles is the organizations table ID, NOT the owner's profile ID.
     To find the owner: query profiles WHERE role='owner' AND org_id=user['org_id'].
     """
-    if user["role"] == "owner":
+    if user["role"] == "owner" and not user.get("support_mode"):
         return user["id"]
     if user.get("org_id"):
         rows = db.table("profiles").select("id").eq("role", "owner").eq("org_id", user["org_id"]).execute().data or []

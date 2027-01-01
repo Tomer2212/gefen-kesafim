@@ -1,7 +1,11 @@
+import html
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 
 from academic_years import DEFAULT_ACADEMIC_YEAR
+
+logger = logging.getLogger(__name__)
 
 UPLOAD_TOKEN_GRACE_DAYS = 3
 
@@ -110,10 +114,40 @@ def _known_finance_software(fs: str | None) -> bool:
     return fs in FINANCE_SOFTWARE_ONLY_KINDS
 
 
-def _finance_label(fs: str, budget_names: list[str], suffix: str = "") -> str:
-    fs_label = FINANCE_SOFTWARE_LABELS.get(fs, fs)
-    budgets_part = f" {', '.join(budget_names)}" if budget_names else ""
-    return f"קובץ פירוט הוצאות{budgets_part} מתוכנת הכספים ({fs_label}){suffix}"
+# Item names. "{budget}" in a label_template is where several budgets' items are joined into one
+# email line ("גפן, תקומה"); the budget's own label has its name there.
+BUDGET_SLOT = "{budget}"
+
+
+def _with_budget(template: str, budget: str | None) -> str:
+    return template.replace(f" {BUDGET_SLOT}", f" {budget}" if budget else "")
+
+
+def _tikhnun_label(suffix: str = "") -> str:
+    return f"קובץ אקסל תכנון תקציב{suffix}"
+
+
+def _gefen_template(suffix: str = "") -> str:
+    return f"קובץ אקסל דיווח ביצוע {BUDGET_SLOT}{suffix}"
+
+
+def _finance_template(fs: str | None, suffix: str = "") -> str:
+    software = f" ({FINANCE_SOFTWARE_LABELS[fs]})" if fs in FINANCE_SOFTWARE_LABELS else ""
+    return f"קובץ אקסל פירוט הוצאות {BUDGET_SLOT} מתוכנת הכספים{software}{suffix}"
+
+
+def _item(kind: str, template: str, division: str | None, budget: str | None = None, **extra) -> dict:
+    return {"label": _with_budget(template, budget), "label_template": template, "kind": kind,
+            "division_type": division, "budget_name": budget, **extra}
+
+
+def _finance_items(fs: str | None, budgets: list[str], division: str | None, suffix: str = "") -> list[dict]:
+    """Kesafim2000 exports one file per budget, so it gets one item per known budget; the other
+    software exports every budget in one file."""
+    template = _finance_template(fs, suffix)
+    if fs == "kesafim2000" and budgets:
+        return [_item("finance", template, division, b, finance_software=fs) for b in budgets]
+    return [_item("finance", template, division, finance_software=fs)]
 
 
 def _generic_checklist(school: dict, accounts: list[dict], division_scope: list[str] | None, multi_division: bool) -> dict:
@@ -125,27 +159,18 @@ def _generic_checklist(school: dict, accounts: list[dict], division_scope: list[
 
     item_division = division_scope[0] if division_scope else None
     if item_division:
-        division_label = DIVISION_LABELS.get(item_division, item_division)
-        tikhnun_label = f"קובץ תכנון ({division_label})"
-        gefen_label = f"קובץ דיווח ביצוע (כלל התקציבים - {division_label})"
-        finance_suffix = f" - {division_label}"
+        suffix = f" - {DIVISION_LABELS.get(item_division, item_division)}"
     else:
-        tikhnun_label = "קובץ תכנון (כלל החטיבות)"
-        gefen_label = "קובץ דיווח ביצוע (כלל התקציבים והחטיבות)"
-        finance_suffix = ""
+        suffix = " (כלל החטיבות)" if multi_division else ""
 
     items = [
-        {"label": tikhnun_label, "kind": "tikhnun", "division_type": item_division, "budget_name": None},
-        {"label": gefen_label, "kind": "gefen", "division_type": item_division, "budget_name": None},
+        _item("tikhnun", _tikhnun_label(suffix), item_division),
+        _item("gefen", _gefen_template(suffix), item_division),
     ]
-    if finance_softwares:
-        for fs in finance_softwares:
-            items.append({"label": _finance_label(fs, [], finance_suffix), "kind": "finance", "division_type": item_division, "budget_name": None, "finance_software": fs})
-    else:
-        # Neither gefen_accounts nor the school itself has a finance_software on record —
-        # still ask for *something*, generically, rather than silently dropping the
-        # requirement entirely (matches this branch's whole "generic when unknown" intent).
-        items.append({"label": f"קובץ מתוכנת הכספים{finance_suffix}", "kind": "finance", "division_type": item_division, "budget_name": None, "finance_software": None})
+    # Neither gefen_accounts nor the school itself has a finance_software on record — still ask
+    # for *something*, generically, rather than silently dropping the requirement.
+    for fs in finance_softwares or [None]:
+        items += _finance_items(fs, [], item_division, suffix)
     return {
         "items": items,
         "no_baseline_this_year": True,
@@ -191,9 +216,9 @@ def build_upload_checklist(db, school: dict, academic_year: str | None = None, d
     for div in divisions:
         suffix = f" - {DIVISION_LABELS.get(div, div)}" if show_suffix else ""
         budgets = sorted({m["budget_name"] for m in scoped_metrics if m.get("division_type") == div and m.get("budget_name")})
-        items.append({"label": f"תכנון{suffix}", "kind": "tikhnun", "division_type": div, "budget_name": None})
+        items.append(_item("tikhnun", _tikhnun_label(suffix), div))
         for b in budgets:
-            items.append({"label": f"דיווח ביצוע {b}{suffix}", "kind": "gefen", "division_type": div, "budget_name": b})
+            items.append(_item("gefen", _gefen_template(suffix), div, b))
 
     # A whole-school finance item stays division-free; a scoped one must be answered for its own division.
     finance_division = divisions[0] if division_scope and divisions else None
@@ -201,13 +226,164 @@ def build_upload_checklist(db, school: dict, academic_year: str | None = None, d
     finance_softwares = {a["finance_software"] for a in accounts if a.get("division_type") in divisions and _known_finance_software(a.get("finance_software"))}
     if not finance_softwares and _known_finance_software(school.get("finance_software")):
         finance_softwares = {school["finance_software"]}
-    if finance_softwares:
-        for fs in sorted(finance_softwares):
-            items.append({"label": _finance_label(fs, all_budgets), "kind": "finance", "division_type": finance_division, "budget_name": None, "finance_software": fs})
-    else:
-        items.append({"label": "קובץ מתוכנת הכספים", "kind": "finance", "division_type": finance_division, "budget_name": None, "finance_software": None})
+    for fs in sorted(finance_softwares) or [None]:
+        items += _finance_items(fs, all_budgets, finance_division)
 
     return {"items": items, "no_baseline_this_year": False, "divisions": divisions, "multi_division": multi_division}
+
+
+# ---------------------------------------------------------------------------
+# What the school is told about each file — computed when shown, never stored, so a check file
+# request's saved list (requested_items) gets it too.
+# ---------------------------------------------------------------------------
+
+GUIDE_KEYS = ("tikhnun", "gefen", "kesafim2000", "payscool", "schoolcash", "finance_unknown")
+
+
+def item_key(item: dict) -> str:
+    return "|".join(str(item.get(k) or "") for k in ("kind", "finance_software", "division_type", "budget_name"))
+
+
+def can_mark_no_expenses(item: dict) -> bool:
+    """Only a Kesafim2000 file of one budget: a budget with no expenses yet may have nothing to export."""
+    return item.get("kind") == "finance" and item.get("finance_software") == "kesafim2000" and bool(item.get("budget_name"))
+
+
+def _budget_group(item: dict) -> tuple | None:
+    """Items of one file kind that differ only by budget (one line in an email)."""
+    if not (item.get("label_template") and item.get("budget_name")):
+        return None
+    return item.get("kind"), item.get("finance_software"), item.get("division_type"), item["label_template"]
+
+
+def item_guidance(item: dict, multi_division: bool = False, budgets_in_group: int = 2) -> dict:
+    """{hint, guide}: the one line said about the file (email + upload page) and which "איך
+    מורידים?" explanation the page opens. An item with no division at a school with several
+    divisions is downloaded once per division. budgets_in_group = how many budgets of the same
+    file are asked for: with only one, "a separate file per budget" would only confuse."""
+    kind = item.get("kind")
+    every_division = multi_division and not item.get("division_type")
+    and_division = " ולכל חטיבה" if every_division else ""
+    one_budget = bool(item.get("budget_name")) and budgets_in_group < 2
+    if kind == "tikhnun":
+        once = "פעם אחת בלבד לכל חטיבה" if every_division else "פעם אחת בלבד"
+        return {"guide": "tikhnun", "hint": f"מורידים {once}, גם אם יש כמה תקציבים"}
+    if kind == "gefen":
+        if one_budget:
+            hint = None
+        elif item.get("budget_name"):
+            hint = "קובץ נפרד לכל תקציב"
+        else:
+            hint = f"מורידים בנפרד לכל תקציב{and_division}, ומעלים את כולם"
+        return {"guide": "gefen", "hint": hint}
+    if kind == "finance":
+        fs = item.get("finance_software")
+        if fs == "kesafim2000":
+            if one_budget:
+                hint = "מסננים לפי סוג התקציב לפני ההורדה"
+            elif item.get("budget_name"):
+                hint = "קובץ נפרד לכל סוג תקציב"
+            else:
+                hint = f"מורידים בנפרד לכל סוג תקציב{and_division}, ומעלים את כולם"
+            return {"guide": "kesafim2000", "hint": hint}
+        if fs == "payscool":
+            return {"guide": "payscool", "hint": 'מורידים פעם אחת, אחרי סימון "קבץ לפי סוג תקציב"'}
+        if fs == "schoolcash":
+            return {"guide": "schoolcash", "hint": "מורידים לפי סוג תקציב"}
+        return {"guide": "finance_unknown", "hint": "מורידים לפי סוג תקציב"}
+    return {"guide": None, "hint": None}
+
+
+def _group_sizes(items: list[dict]) -> dict[tuple, int]:
+    sizes: dict[tuple, int] = {}
+    for item in items:
+        group = _budget_group(item)
+        if group:
+            sizes[group] = sizes.get(group, 0) + 1
+    return sizes
+
+
+def _division_label(item: dict) -> str | None:
+    """Which division the item's own name says it is for — read from the label, so a request saved
+    before this existed (requested_items) shows the same thing its name always said."""
+    label = item.get("label") or ""
+    division = DIVISION_LABELS.get(item.get("division_type") or "")
+    if division and f" - {division}" in label:
+        return division
+    if "(כלל החטיבות)" in label:
+        return "כלל החטיבות"
+    return None
+
+
+def public_items(comparison: dict, multi_division: bool = False) -> list[dict]:
+    """The checklist as the school's upload page shows it. kind / finance_software / budget_name /
+    division_label let the page group the files by kind (one title per kind, a row per budget)."""
+    sizes = _group_sizes(comparison["items"])
+    return [{
+        "label": i["label"],
+        "received": i["received"],
+        "no_expenses": bool(i.get("no_expenses")),
+        "item_key": item_key(i),
+        "can_mark_no_expenses": can_mark_no_expenses(i),
+        "kind": i.get("kind"),
+        "finance_software": i.get("finance_software") if i.get("finance_software") in FINANCE_SOFTWARE_LABELS else None,
+        "budget_name": i.get("budget_name"),
+        "division_label": _division_label(i),
+        **item_guidance(i, multi_division, sizes.get(_budget_group(i), 0)),
+    } for i in comparison["items"]]
+
+
+def email_lines(items: list[dict], multi_division: bool = False) -> list[tuple[str, str | None]]:
+    """[(label, hint)] for an email: one budget's items of the same file kind are joined into one
+    line ("קובץ אקסל דיווח ביצוע גפן, תקומה"), so the email stays short."""
+    sizes = _group_sizes(items)
+    lines: list[tuple[str, str | None]] = []
+    groups: dict[tuple, int] = {}
+    budgets: dict[int, list[str]] = {}
+    for item in items:
+        group = _budget_group(item)
+        if not group:
+            lines.append((item["label"], item_guidance(item, multi_division)["hint"]))
+            continue
+        if group not in groups:
+            groups[group] = len(lines)
+            lines.append(("", item_guidance(item, multi_division, sizes[group])["hint"]))
+            budgets[groups[group]] = []
+        index = groups[group]
+        budgets[index].append(item["budget_name"])
+        lines[index] = (_with_budget(group[3], ", ".join(budgets[index])), lines[index][1])
+    return lines
+
+
+def files_list_email_html(lines: list[tuple[str, str | None]]) -> str:
+    """The file list of a file-request email: each file in bold, its download hint under it."""
+    rows = "".join(
+        "<li style='margin-bottom:8px'>"
+        f"<b>{html.escape(label, quote=False)}</b>"
+        + (f"<br><span style='font-size:13px; color:#64748b;'>{html.escape(hint, quote=False)}</span>" if hint else "")
+        + "</li>"
+        for label, hint in lines
+    )
+    return f"<ul style='margin: 4px 0 12px 0; padding: 0 22px 0 0; color: #334155;'>{rows}</ul>"
+
+
+HOW_TO_DOWNLOAD_NOTE = "לא בטוחים איך מורידים? בקישור יש הסבר עם צילומי מסך לכל קובץ."
+
+
+def fetch_no_expenses(db, source: str, ref_id: str, academic_year: str | None = None) -> dict[str, set[str]]:
+    """{academic_year: item keys} the school marked "אין הוצאות בתקציב זה" (source = "meeting" |
+    "check", ref_id = meeting id | batch id). Non-fatal: a failed read just shows nothing marked."""
+    try:
+        query = db.table("upload_no_expenses").select("academic_year, item_key").eq("source", source).eq("ref_id", ref_id)
+        if academic_year:
+            query = query.eq("academic_year", academic_year)
+        out: dict[str, set[str]] = {}
+        for r in query.execute().data or []:
+            out.setdefault(r["academic_year"], set()).add(r["item_key"])
+        return out
+    except Exception as exc:
+        logger.warning("upload_no_expenses read failed (non-fatal): %s", exc)
+        return {}
 
 
 def file_type_label(identified_type: str | None, division_type: str | None, budgets: list[str] | None, multi_division: bool = False) -> str:
@@ -224,28 +400,47 @@ def file_type_label(identified_type: str | None, division_type: str | None, budg
         b = ", ".join(budgets) if budgets else ""
         return f"תכנון{' (' + b + ')' if b else ''}{division_part}"
     if identified_type in FINANCE_SOFTWARE_ONLY_KINDS:
-        return f"קובץ פירוט הוצאות מ{FINANCE_SOFTWARE_LABELS.get(identified_type, identified_type)}{division_part}"
+        budgets_part = f" {', '.join(budgets)}" if budgets else ""
+        return f"קובץ פירוט הוצאות{budgets_part} מ{FINANCE_SOFTWARE_LABELS.get(identified_type, identified_type)}{division_part}"
     return "לא זוהה"
 
 
 def reusable_finance_file(item: dict, received_files: list[dict]) -> dict | None:
     """For a still-missing per-division finance item: an uploaded file of the same software
     that an advisor could confirm also serves this division. Detection can't always tell — a
-    combined export looks single-division when the other division had no expenses."""
+    combined export looks single-division when the other division had no expenses. A file known
+    to be another budget's is never offered."""
     if item.get("kind") != "finance" or not item.get("division_type"):
         return None
     software = item.get("finance_software")
+    budget = item.get("budget_name")
     return next((
         f for f in received_files
         if f.get("identified_type") in FINANCE_SOFTWARE_ONLY_KINDS and (not software or f.get("identified_type") == software)
+        and (not budget or not f.get("budgets") or budget in f["budgets"])
     ), None)
 
 
-def compute_upload_comparison(checklist: dict, received_files: list[dict]) -> dict:
+def _budget_received(item: dict, files: list[dict], open_budgets: set[str]) -> bool:
+    """One budget's item (gefen / Kesafim2000), given the files of its division and kind. A file
+    whose budget couldn't be told satisfies at most one still-open budget item, lowest name first,
+    so one file is never counted twice. open_budgets = this group's budgets nothing settled yet."""
+    budget = item["budget_name"]
+    confirmed = {b for f in files for b in (f.get("budgets") or [])}
+    if budget in confirmed:
+        return True
+    unconfirmed = sum(1 for f in files if not f.get("budgets"))
+    claimed_by_earlier = sum(1 for b in open_budgets if b < budget and b not in confirmed)
+    return unconfirmed > claimed_by_earlier
+
+
+def compute_upload_comparison(checklist: dict, received_files: list[dict], no_expenses: set[str] | None = None) -> dict:
     """received_files: rows from meeting_upload_files (identified_type,
     division_type, budgets, covers_divisions). Purely a lightweight expected-vs-received diff —
     does NOT run the real reconciliation. Files are a shared pool for the meeting: a file
-    counts for every division it serves, whoever uploaded it."""
+    counts for every division it serves, whoever uploaded it. no_expenses = item keys the school
+    marked "אין הוצאות בתקציב זה" (fetch_no_expenses) — those count as received."""
+    no_expenses = no_expenses or set()
     divisions_expected = checklist.get("divisions") or []
     tikhnun_needed = max(1, len(divisions_expected)) if divisions_expected else 1
     # A school with 0 or 1 real divisions (יסודי, or any non-six-year school) — the file
@@ -269,11 +464,27 @@ def compute_upload_comparison(checklist: dict, received_files: list[dict]) -> di
     )
     finance_files = [f for f in received_files if f.get("identified_type") in FINANCE_SOFTWARE_ONLY_KINDS]
 
+    marked = {item_key(i) for i in checklist["items"] if can_mark_no_expenses(i) and item_key(i) in no_expenses}
+
+    def finance_candidates(item: dict) -> list[dict]:
+        fs = item.get("finance_software")
+        div = item.get("division_type")
+        candidates = [f for f in finance_files if not fs or f["identified_type"] == fs]
+        if div and is_multi_division:
+            # An unclassified file (from before classification existed) still counts.
+            candidates = [f for f in candidates if file_divisions(f) is None or _division_key(div) in file_divisions(f)]
+        return candidates
+
     result_items = []
     for item in checklist["items"]:
         kind = item["kind"]
         div = item.get("division_type")
         div_key = _division_key(div)
+        if item_key(item) in marked:
+            # A file of that very budget that arrived anyway wins over the mark.
+            has_file = any(item["budget_name"] in (f.get("budgets") or []) for f in finance_candidates(item))
+            result_items.append({**item, "received": True, "no_expenses": not has_file})
+            continue
         if kind == "tikhnun":
             if div and is_multi_division:
                 received = div_key in tikhnun_covered or tikhnun_unknown_count >= tikhnun_uncovered_items
@@ -305,12 +516,16 @@ def compute_upload_comparison(checklist: dict, received_files: list[dict]) -> di
                 )
                 received = unconfirmed_count > claimed_by_earlier_items
         elif kind == "finance":
-            fs = item.get("finance_software")
-            candidates = [f for f in finance_files if not fs or f["identified_type"] == fs]
-            if div and is_multi_division:
-                # An unclassified file (from before classification existed) still counts.
-                candidates = [f for f in candidates if file_divisions(f) is None or div_key in file_divisions(f)]
-            received = bool(candidates)
+            candidates = finance_candidates(item)
+            if item.get("budget_name"):
+                open_budgets = {
+                    i["budget_name"] for i in checklist["items"]
+                    if i["kind"] == "finance" and i.get("budget_name") and item_key(i) not in marked
+                    and i.get("finance_software") == item.get("finance_software") and i.get("division_type") == div
+                }
+                received = _budget_received(item, candidates, open_budgets)
+            else:
+                received = bool(candidates)
         else:
             received = False
         result_items.append({**item, "received": received})

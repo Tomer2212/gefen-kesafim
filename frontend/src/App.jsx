@@ -20,7 +20,9 @@ import { GuideProvider } from "./context/GuideContext";
 import GuideWindow from "./components/GuideWindow";
 import ChatWidget from "./components/ChatWidget";
 import NewVersionBanner from "./components/NewVersionBanner";
+import SupportModeBanner from "./components/SupportModeBanner";
 import RouteErrorScreen from "./components/RouteErrorScreen";
+import { ErrorReportPopupHost } from "./components/ErrorReportPopup";
 import axios from "axios";
 import { supabase } from "./lib/supabase";
 import { registerDeviceSession } from "./lib/deviceSession";
@@ -97,6 +99,8 @@ function AppLayout() {
       <GuideWindow />
       {CHAT_WIDGET_ENABLED && <ChatWidget />}
       <NewVersionBanner />
+      <SupportModeBanner />
+      <ErrorReportPopupHost />
     </>
   );
 }

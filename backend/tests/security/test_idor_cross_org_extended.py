@@ -2466,13 +2466,19 @@ def test_capacity_preview_never_reads_another_orgs_school(org_b_client):
 
 
 def test_capacity_preview_own_org_school_works(org_b_client):
+    # A month still ahead (a past month has nothing left to book, so it isn't listed).
+    import calendar
+    from datetime import date
+    today = date.today()
+    y, m = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
+    mm = f"{m:02d}"
     resp = org_b_client.post("/rounds/capacity-preview", json={
         "school_ids": [ORG_B_SCHOOL_ID], "requirement": {"meeting_service_type": "gefen"},
-        "start_date": "2026-12-01", "end_date": "2026-12-31",
-        "meetings": {ORG_B_SCHOOL_ID: {"gefen": {"months": {"12": 1}, "physical": []}}},
+        "start_date": f"{y}-{mm}-01", "end_date": f"{y}-{mm}-{calendar.monthrange(y, m)[1]}",
+        "meetings": {ORG_B_SCHOOL_ID: {"gefen": {"months": {mm: 1}, "physical": []}}},
     })
     assert resp.status_code == 200, resp.text
-    assert {m["month"] for m in resp.json()["months"]} == {"12"}
+    assert {m["month"] for m in resp.json()["months"]} == {mm}
 
 
 # שעות עבודה (/org-settings/work-hours) and the round's blocked dates (/rounds/blocked-dates-preview).
@@ -3138,3 +3144,101 @@ def test_return_impact_advisor_rejected(make_client):
     advisor = make_client(_user(ORG_B_OWNER_ID, ORG_B_ID, "advisor"))
     r = advisor.get(f"/directory/client-list/{ORG_B_SCHOOL_ID}/return-impact")
     assert r.status_code == 403
+
+
+# ===========================================================================
+# "תקלות" — error reports (support_errors_router.py): a user adds a description only to their
+# own report, and a browser report never merges into another org's report.
+# ===========================================================================
+
+def _new_error_report(client, admin_db, key=None) -> tuple[str, str]:
+    import json, uuid
+    payload = {"kind": "js", "message": f"security test {uuid.uuid4().hex}", "user_visible": True}
+    if key:
+        payload["correlation_key"] = key
+    rid = client.post("/support-errors/report", data={"payload": json.dumps(payload)}).json()["report_id"]
+    gid = admin_db.table("error_reports").select("group_id").eq("id", rid).execute().data[0]["group_id"]
+    return rid, gid
+
+
+def test_error_report_note_cross_org_rejected(org_a_client, org_b_client, admin_db):
+    rid, gid = _new_error_report(org_b_client, admin_db)
+    try:
+        assert org_a_client.post(f"/support-errors/{rid}/note", data={"text": "x"}).status_code == 404
+        assert org_b_client.post(f"/support-errors/{rid}/note", data={"text": "מה קרה"}).status_code == 200
+    finally:
+        admin_db.table("error_groups").delete().eq("id", gid).execute()
+
+
+def test_error_report_never_merges_into_another_users(org_b_client, org_b_manager_client, admin_db):
+    # Same rule (another org OR another user) — tested inside org B: org A stays read-only.
+    import uuid
+    key = f"req:{uuid.uuid4().hex[:16]}"
+    rid_b, gid_b = _new_error_report(org_b_client, admin_db, key)
+    rid_a, gid_a = _new_error_report(org_b_manager_client, admin_db, key)
+    try:
+        assert rid_a != rid_b
+        row_b = admin_db.table("error_reports").select("org_id").eq("id", rid_b).execute().data[0]
+        assert row_b["org_id"] == ORG_B_ID
+    finally:
+        admin_db.table("error_groups").delete().in_("id", list({gid_a, gid_b})).execute()
+
+
+def test_error_reports_list_superadmin_only(org_b_client):
+    assert org_b_client.get("/support-errors/groups").status_code == 403
+
+
+# ===========================================================================
+# School symbol check — a card's symbol may not change to another card's (2026-12-31)
+# ===========================================================================
+
+def test_symbol_check_cross_org_rejected(org_b_client):
+    resp = org_b_client.get(f"/schools/{ORG_A_SCHOOL_ID}/symbol-check", params={"symbol": "123456"})
+    assert resp.status_code in (403, 404), resp.text
+
+
+def test_symbol_check_same_org_still_works(org_b_client, admin_db):
+    others = (
+        admin_db.table("schools").select("id, symbol").eq("org_id", ORG_B_ID).neq("id", ORG_B_SCHOOL_ID)
+        .neq("status", "deleted").not_.is_("symbol", "null").neq("symbol", "").limit(1).execute().data
+    )
+    own = admin_db.table("schools").select("symbol").eq("id", ORG_B_SCHOOL_ID).execute().data[0]
+    if others and others[0]["symbol"].strip() != (own.get("symbol") or "").strip():
+        resp = org_b_client.get(f"/schools/{ORG_B_SCHOOL_ID}/symbol-check", params={"symbol": others[0]["symbol"]})
+        assert resp.status_code == 200, resp.text
+        taken = resp.json()["taken"]
+        assert taken["code"] == "symbol_taken" and taken["existing_school_id"] == others[0]["id"]
+    # Its own symbol is never "taken".
+    resp = org_b_client.get(f"/schools/{ORG_B_SCHOOL_ID}/symbol-check", params={"symbol": own.get("symbol") or "1"})
+    assert resp.status_code == 200 and resp.json()["taken"] is None
+
+
+def test_symbol_check_never_reports_another_orgs_school(org_b_client, admin_db):
+    a_symbols = {
+        (r.get("symbol") or "").strip() for r in
+        admin_db.table("schools").select("symbol").eq("org_id", ORG_A_ID).neq("symbol", "").limit(50).execute().data
+    }
+    b_symbols = {
+        (r.get("symbol") or "").strip() for r in
+        admin_db.table("schools").select("symbol").eq("org_id", ORG_B_ID).execute().data
+    }
+    only_a = sorted(a_symbols - b_symbols - {""})
+    assert only_a
+    resp = org_b_client.get(f"/schools/{ORG_B_SCHOOL_ID}/symbol-check", params={"symbol": only_a[0]})
+    assert resp.status_code == 200 and resp.json()["taken"] is None
+
+
+def test_update_school_refuses_another_cards_symbol(org_b_client, admin_db):
+    own = admin_db.table("schools").select("name, symbol").eq("id", ORG_B_SCHOOL_ID).execute().data[0]
+    others = (
+        admin_db.table("schools").select("symbol").eq("org_id", ORG_B_ID).neq("id", ORG_B_SCHOOL_ID)
+        .neq("status", "deleted").not_.is_("symbol", "null").neq("symbol", "").limit(20).execute().data
+    )
+    other = next((o["symbol"] for o in others if o["symbol"].strip() != (own.get("symbol") or "").strip()), None)
+    if not other:
+        pytest.skip("org B has no second school with a symbol")
+    resp = org_b_client.put(f"/schools/{ORG_B_SCHOOL_ID}", json={"name": own["name"], "symbol": other})
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["code"] == "symbol_taken"
+    after = admin_db.table("schools").select("symbol").eq("id", ORG_B_SCHOOL_ID).execute().data[0]
+    assert after["symbol"] == own["symbol"]

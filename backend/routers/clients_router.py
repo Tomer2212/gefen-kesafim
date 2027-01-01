@@ -11,6 +11,7 @@ from pydantic import BaseModel, field_validator
 
 import client_entities
 import school_activity
+import support_mode
 from academic_years import DEFAULT_ACADEMIC_YEAR
 from auth import get_current_user
 from routers.schools_router import (
@@ -175,10 +176,17 @@ class AdoptIn(BaseModel):
 
 
 @router.post("/adopt")
-def adopt_client(body: AdoptIn, user: Annotated[dict, Depends(get_current_user)]):
+def adopt_client(body: AdoptIn, user: Annotated[dict, Depends(get_current_user)], view: bool = False):
     """The org's card for a district / ownership, created on first use (opening it, or picking it
-    for a meeting). Any org user may — it only opens a card, it doesn't mark a client."""
+    for a meeting). Any org user may — it only opens a card, it doesn't mark a client.
+    `view`: opened from the browsing table — in superadmin support mode nothing is created."""
     db = get_admin_client()
+    if view and support_mode.is_active():
+        rows = (db.table("schools").select("*").eq("org_id", user["org_id"])
+                .eq("client_type", body.type).eq("entity_key", body.key.strip()).execute().data or [])
+        if not rows:
+            raise HTTPException(status_code=409, detail=support_mode.VIEW_ONLY_DETAIL)
+        return _row_out(rows[0])
     row, created = client_entities.adopt(db, user["org_id"], body.type, body.key.strip())
     if created:
         school_activity.log_school_activity(

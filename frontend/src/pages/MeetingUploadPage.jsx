@@ -4,6 +4,7 @@ import axios from "axios";
 import logoImg from "../assets/logo.png";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { SwapFileButton } from "../components/YearMismatchModal";
+import HowToDownload, { hasDownloadGuide } from "../components/upload/FileDownloadGuide";
 
 const UPLOAD_TIMEOUT_MS = 180000;
 const MAX_CHECKLIST_POLLS = 40;
@@ -141,6 +142,9 @@ function FileReviewModal({ rows, academicYear, sending, onSend, onSwap, onRemove
                   {!row.checking && !row.valid && !yearMismatch && (
                     <div role="alert" className="text-xs font-semibold text-red-600 mt-1">{row.reason}</div>
                   )}
+                  {!row.checking && !row.valid && row.status === "unscoped_budget" && (
+                    <div className="mt-1"><HowToDownload guideKey={row.kind} /></div>
+                  )}
                   {!row.checking && row.swapError && (
                     <div role="alert" className="text-xs text-amber-700 mt-1">הקובץ החלופי לא נבדק: {row.swapError}</div>
                   )}
@@ -172,6 +176,116 @@ function FileReviewModal({ rows, academicYear, sending, onSend, onSwap, onRemove
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+// The checklist grouped for the eye: two areas side by side ("ממערכת גפן" / from the school's
+// finance software), in each one title per kind of file — its hint and "איך מורידים?" once —
+// and under it a row per budget / division. Only the layout; every item is still one row.
+// Short on purpose: the list's heading already says they are all Excel files.
+const GROUP_TITLES = { tikhnun: "תכנון תקציב", gefen: "דיווח ביצוע", finance: "פירוט הוצאות" };
+const SOFTWARE_NAMES = { kesafim2000: "כספים2000", payscool: "פייסקול", schoolcash: "סקולקאש" };
+
+function rowName(item) {
+  return [item.budget_name, item.division_label].filter(Boolean).join(" · ");
+}
+
+function groupItems(items) {
+  const groups = [];
+  const byKey = {};
+  items.forEach(item => {
+    // An item of an unknown kind (an old saved request) stays a row of its own, under its full name.
+    const key = GROUP_TITLES[item.kind] ? `${item.kind}|${item.finance_software || ""}` : `single|${item.item_key || item.label}`;
+    if (!byKey[key]) {
+      byKey[key] = { key, kind: item.kind, financeSoftware: item.finance_software, items: [] };
+      groups.push(byKey[key]);
+    }
+    byKey[key].items.push(item);
+  });
+  return groups;
+}
+
+function StatusMark({ done }) {
+  return (
+    <span aria-hidden="true" className={`shrink-0 w-4 text-center ${done ? "text-green-600" : "text-slate-400"}`}>
+      {done ? "✓" : "○"}
+    </span>
+  );
+}
+
+// One file to upload, in one line: its status and its name (budget / division). The "אין הוצאות
+// בתקציב זה" mark was taken off the page (decided 2026-12-31: a budget with no expenses still has a
+// file to download and upload); the server still honors a mark, so it can come back if needed.
+function ChecklistRow({ item, name }) {
+  const done = item.received;
+  return (
+    <li className="py-1.5 flex items-center gap-2">
+      <StatusMark done={done} />
+      <span className={`flex-1 min-w-0 ${done ? "text-slate-500 line-through" : "text-slate-800 font-medium"}`}>
+        {name}
+      </span>
+    </li>
+  );
+}
+
+// One kind of file: bold title with its hint and "איך מורידים?" once, then a row per budget.
+// A kind with a single, unnamed file shows its status in the title line itself.
+function ChecklistGroup({ group, showSoftware }) {
+  const allDone = group.items.every(i => i.received);
+  const openItem = group.items.find(i => !i.received) || group.items[0];
+  const single = group.items.length === 1 && !rowName(group.items[0]);
+  const title = GROUP_TITLES[group.kind]
+    ? `${GROUP_TITLES[group.kind]}${showSoftware && SOFTWARE_NAMES[group.financeSoftware] ? ` (${SOFTWARE_NAMES[group.financeSoftware]})` : ""}`
+    : group.items[0].label;
+  const guide = !allDone && hasDownloadGuide(openItem.guide) ? openItem.guide : null;
+
+  return (
+    <div className="py-2.5 border-b border-slate-100 last:border-b-0">
+      <div className="flex items-start gap-2">
+        {single && <StatusMark done={allDone} />}
+        {/* The hint always sits to the left of the title (never under it); a long one wraps in its own place. */}
+        <p className="flex-1 min-w-0 flex items-baseline gap-x-2">
+          <span className={`${GROUP_TITLES[group.kind] ? "shrink-0" : "min-w-0"} font-bold ${allDone ? "text-slate-500" : "text-slate-800"} ${single && allDone ? "line-through" : ""}`}>{title}</span>
+          {!allDone && openItem.hint && <span className="min-w-0 text-xs text-slate-500">{openItem.hint}</span>}
+        </p>
+        {guide && <HowToDownload guideKey={guide} />}
+      </div>
+      {/* A single, unnamed file shows its status in the title line itself. */}
+      {!single && (
+        <ul className="mt-1 text-sm">
+          {group.items.map((item, i) => (
+            <ChecklistRow key={item.item_key || i} item={item} name={rowName(item) || item.label} />
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function ChecklistArea({ title, groups, showSoftware }) {
+  if (!groups.length) return null;
+  return (
+    <section className="border border-slate-200 rounded-2xl bg-white/70 overflow-hidden">
+      <h4 className="px-4 py-2 bg-slate-100 text-sm font-bold text-slate-700">{title}</h4>
+      <div className="px-4 text-sm">
+        {groups.map(g => <ChecklistGroup key={g.key} group={g} showSoftware={showSoftware} />)}
+      </div>
+    </section>
+  );
+}
+
+function Checklist({ items }) {
+  const groups = groupItems(items);
+  const finance = groups.filter(g => g.kind === "finance");
+  const gefen = groups.filter(g => g.kind !== "finance");
+  const softwares = [...new Set(finance.map(g => g.financeSoftware || ""))];
+  const oneSoftware = softwares.length === 1 ? SOFTWARE_NAMES[softwares[0]] : null;
+  return (
+    <div className={`grid gap-3 items-start ${gefen.length && finance.length ? "md:grid-cols-2" : ""}`}>
+      <ChecklistArea title="ממערכת גפן" groups={gefen} />
+      <ChecklistArea title={oneSoftware ? `מ${oneSoftware}` : "מתוכנת הכספים"} groups={finance}
+        showSoftware={!oneSoftware} />
     </div>
   );
 }
@@ -223,6 +337,7 @@ function YearUploadSection({ apiBase, token, year, standalone, onResult, onUploa
       kind: result?.kind,
       valid: !!result?.valid,
       reason: result?.reason || "לא הצלחנו לבדוק את הקובץ. נסו שוב.",
+      status: result?.status || null,
       detectedYear: result?.detected_academic_year || null,
       checking: false,
     };
@@ -312,24 +427,11 @@ function YearUploadSection({ apiBase, token, year, standalone, onResult, onUploa
         )}
       </div>
 
-      {year.no_baseline_this_year && (
-        <p className="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-4 py-2 mb-4">
-          טרם בוצעה בדיקה עבור בית הספר בשנת הלימודים הזו — הרשימה למטה כללית.
-        </p>
-      )}
-
       <div className="mb-4">
-        <h3 className="text-sm font-semibold text-slate-700 mb-2">קבצים נדרשים:</h3>
-        <ul className="text-sm space-y-1.5">
-          {year.items.map((item, i) => (
-            <li key={i} className="flex items-center gap-2">
-              <span aria-hidden="true" className={item.received ? "text-green-600" : "text-slate-400"}>
-                {item.received ? "✓" : "○"}
-              </span>
-              <span className={item.received ? "text-slate-500 line-through" : "text-slate-700"}>{item.label}</span>
-            </li>
-          ))}
-        </ul>
+        <h3 className="text-sm font-semibold text-slate-700 mb-2">
+          קבצי <b className="font-bold underline underline-offset-4 text-slate-900">האקסל</b> הנדרשים:
+        </h3>
+        <Checklist items={year.items} />
         {year.gefen_budgets_pending && polling && (
           <p role="status" aria-label="מעבד נתונים" className="text-xs text-blue-600 mt-2 flex items-center gap-1.5">
             <span aria-hidden="true" className="inline-block w-3 h-3 border-2 border-blue-400 border-t-transparent rounded-full animate-spin" />
@@ -364,6 +466,9 @@ function YearUploadSection({ apiBase, token, year, standalone, onResult, onUploa
           גררו לכאן קבצים, או לחצו לבחירה
         </p>
       </div>
+      <p className="text-xs text-slate-500 text-center -mt-1 mb-3">
+        מעלים את קובצי האקסל המקוריים, כפי שהורדו, ללא שינויים.
+      </p>
 
       {pendingFiles.length > 0 && (
         <div className="mb-4">
@@ -458,7 +563,7 @@ export default function MeetingUploadPage({ kind = "meeting" }) {
 
   return (
     <div dir="rtl" className="bg-scene min-h-screen flex items-center justify-center p-4">
-      <div className={`w-full anim-fade-up ${multiYear ? "max-w-3xl" : "max-w-lg"}`}>
+      <div className="w-full anim-fade-up max-w-5xl">
         <div className="glass-card rounded-3xl px-8 py-10">
           <div className="flex justify-center mb-6">
             <img src={logoImg} alt="גפן AI לוגו" className="h-20 w-auto object-contain" />
@@ -509,7 +614,8 @@ export default function MeetingUploadPage({ kind = "meeting" }) {
                 </p>
               )}
 
-              <div className={multiYear ? "grid grid-cols-1 sm:grid-cols-2 gap-4 items-start" : ""}>
+              {/* Years one under the other: each one's checklist is already two areas wide. */}
+              <div className={multiYear ? "flex flex-col gap-4" : ""}>
                 {data.years.map(year => (
                   <YearUploadSection
                     key={year.academic_year}

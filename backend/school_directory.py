@@ -66,7 +66,7 @@ DIRECTORY_SELECT = (
     "id, symbol, name, ministry_stage, address, city, education_authority, phone, phone_valid, "
     "principal_name, supervision, sector, grade_levels, grades_raw, ownership_code, ownership_name, district, missing_since, study_days, "
     "education_type, education_type_other_text, legal_status, legal_status_other_text, "
-    "teaching_language, teaching_language_other_text, founded_year"
+    "teaching_language, teaching_language_other_text, founded_year, origin, institution_kind"
 )
 
 # The org copy's columns a directory row shows (its values win over the directory's — _merge_item).
@@ -254,7 +254,8 @@ def diff_directory(existing: list[dict], incoming: list[dict]) -> dict:
         }
         if fields:
             changed.append({"symbol": rec["symbol"], "name": rec["name"], "fields": fields})
-    missing = [s for s, r in by_symbol.items() if s not in incoming_symbols and not r.get("missing_since")]
+    missing = [s for s, r in by_symbol.items() if s not in incoming_symbols and not r.get("missing_since")
+               and r.get("origin", "official") == "official"]
     return {
         "total": len(incoming),
         "new": len(new),
@@ -296,16 +297,22 @@ def fetch_all_directory(db) -> list[dict]:
 
 def publish(db, records: list[dict], source_label: str) -> dict:
     """Upserts the file into the directory (by symbol) and marks entries absent from it as
-    missing (never deletes — orgs may have copies of them)."""
+    missing (never deletes — orgs may have copies of them). Only origin='official' rows can be marked
+    missing: an institution the school file never lists (origin 'infocenter' — היל"ה, פנימיות, מרכזי
+    העשרה from the Ministry's full institutions report) stays. When the file does
+    list it, the file's row takes over; its institution_kind is kept."""
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
     clear_directory_cache()
     existing = {r["symbol"]: r for r in fetch_all_directory(db)}
-    rows = [{**r, "source_label": source_label, "missing_since": None, "updated_at": now} for r in records]
+    rows = [{**r, "source_label": source_label, "missing_since": None, "updated_at": now, "origin": "official",
+             "institution_kind": (existing.get(r["symbol"]) or {}).get("institution_kind")}
+            for r in records]
     for i in range(0, len(rows), 500):
         db.table("school_directory").upsert(rows[i:i + 500], on_conflict="symbol").execute()
     incoming = {r["symbol"] for r in records}
-    gone = [r["id"] for s, r in existing.items() if s not in incoming and not r.get("missing_since")]
+    gone = [r["id"] for s, r in existing.items()
+            if s not in incoming and not r.get("missing_since") and r.get("origin", "official") == "official"]
     if gone:
         db.table("school_directory").update({"missing_since": now}).in_("id", gone).execute()
     return {"upserted": len(rows), "marked_missing": len(gone)}
@@ -396,6 +403,15 @@ def _school_status(db, school_id: str) -> dict | None:
     return rows[0] if rows else None
 
 
+def existing_copy_id(db, org_id: str, directory_id: str) -> str | None:
+    """The org's live copy of a directory school, read only (adopt without its writes)."""
+    link = _existing_link(db, org_id, directory_id)
+    school = _school_status(db, link["school_id"]) if link else None
+    if school and school["status"] not in ("deleted", "pending_deletion"):
+        return school["id"]
+    return None
+
+
 def is_linked(db, school_id: str) -> bool:
     return bool(db.table("school_directory_links").select("id").eq("school_id", school_id).execute().data)
 
@@ -406,6 +422,43 @@ def ensure_linked(db, org_id: str, school_id: str, symbol: str | None, actor_id:
         return True
     link_school_if_in_directory(db, org_id, school_id, symbol, "manual", actor_id)
     return is_linked(db, school_id)
+
+
+def relink_after_symbol_change(db, org_id: str, school_id: str, symbol: str | None,
+                               actor_id: str | None = None) -> None:
+    """A card's symbol was corrected: tie it to the directory entry of its new symbol, unless
+    another card of the org is linked to that entry (that card is the school's — never moved).
+    Unlinked → a new link; linked to another entry (the old, wrong symbol) → the link moves.
+    When the card can't take the new symbol's entry (not in the directory, or another card holds
+    it), a link to an entry of ANOTHER symbol is dropped — it would keep sending this card's emails
+    under another school's official name — except on a directory copy, which is reachable only
+    through its link. 2026-12-31 (גפני שלו, 682682): a card saved with a typo stayed unlinked
+    after the fix. Never touches a `schools` column. Non-fatal."""
+    sym = (symbol or "").strip()
+    if not sym:
+        return
+    try:
+        own = db.table("school_directory_links").select("id, directory_id").eq("school_id", school_id).execute().data or []
+        rows = db.table("school_directory").select(DIRECTORY_SELECT).eq("symbol", sym).execute().data or []
+        entry = rows[0] if rows else None
+        taken = _existing_link(db, org_id, entry["id"]) if entry else None
+        if entry and not taken:
+            values = {"directory_id": entry["id"], "base": copy_fields(entry), "linked_via": "symbol_fix", "created_by": actor_id}
+            if own:
+                db.table("school_directory_links").update(values).eq("id", own[0]["id"]).execute()
+            else:
+                db.table("school_directory_links").insert({"org_id": org_id, "school_id": school_id, **values}).execute()
+            return
+        if not own or (entry and own[0]["directory_id"] == entry["id"]):
+            return
+        linked = db.table("school_directory").select("symbol").eq("id", own[0]["directory_id"]).execute().data or []
+        if linked and (linked[0].get("symbol") or "").strip() == sym:
+            return
+        status = (_school_status(db, school_id) or {}).get("status")
+        if status != "directory":
+            db.table("school_directory_links").delete().eq("id", own[0]["id"]).execute()
+    except Exception as exc:
+        logger.warning("directory relink after symbol change skipped for %s (non-fatal): %s", school_id, exc)
 
 
 def official_names(db, org_id: str | None, schools: list[dict]) -> dict:
@@ -763,6 +816,8 @@ def _merge_item(entry: dict, copy: dict | None, met: bool = False) -> dict:
         "grade_levels": entry.get("grade_levels") or [],
         "grades_raw": entry.get("grades_raw"),
         "study_days": entry.get("study_days") or [],
+        # Not a school (היל"ה, פנימיה, מרכז העשרה) — from the Ministry's full institutions report (infocenter).
+        "institution_kind": entry.get("institution_kind"),
         **{f: entry.get(f) for f in _PROFILE_FIELDS},
     }
 

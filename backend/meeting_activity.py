@@ -11,6 +11,8 @@ aggregate recompute send many identical saves, which must not flood the log.
 """
 import logging
 
+import support_mode
+
 logger = logging.getLogger(__name__)
 
 # Meeting fields shown in the activity log. Technical/noisy columns (calendar_sync,
@@ -120,6 +122,8 @@ def build_event(*, meeting_id: str, school_id: str | None, org_id: str | None, a
         changes = diff_fields(before, after)
         if not changes:
             return None
+    if actor_id and support_mode.actor(actor_id) is None:
+        actor_id, actor_type = None, "system"  # superadmin support mode — recorded as "מערכת"
     return {
         "meeting_id": meeting_id,
         "school_id": school_id or merged_after.get("school_id"),

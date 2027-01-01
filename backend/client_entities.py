@@ -21,7 +21,7 @@ Mirrored by frontend/src/constants/clientEntities.js — keep in sync.
 from fastapi import HTTPException
 
 # Same list (and order) as the school card's "מחוז" field — the only source for both.
-DISTRICTS = ["צפון", "דרום", "מרכז", "ירושלים", "תל-אביב", "חיפה", "חינוך התיישבותי", "חרדי"]
+DISTRICTS = ["צפון", "דרום", "מרכז", "ירושלים", "העיר ירושלים", "תל-אביב", "חיפה", "חינוך התיישבותי", "חרדי"]
 
 ENTITY_TYPES = ("district", "ownership")
 ENTITY_STATUS = "entity"

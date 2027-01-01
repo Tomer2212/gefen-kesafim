@@ -135,6 +135,9 @@ function UploadedFiles({ meetingId, uploads, onChanged }) {
               </span>
             ))} />
           )}
+          {(year.no_expenses || []).length > 0 && (
+            <FileLines title="בית הספר סימן שאין הוצאות:" className="text-slate-900" items={year.no_expenses} />
+          )}
         </div>
       ))}
       {uploads.all_received && <div className="font-semibold text-green-900">כל הקבצים התקבלו ✓</div>}

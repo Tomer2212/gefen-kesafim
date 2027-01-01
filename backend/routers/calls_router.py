@@ -2150,9 +2150,22 @@ def list_my_ambiguous_call_prompts(user: Annotated[dict, Depends(get_current_use
                 time.sleep(0.1)
             else:
                 logger.warning("list_my_ambiguous_call_prompts failed after 2 attempts: %s", exc)
-                return {"prompts": []}
+                return {"prompts": [], "meeting_questions": []}
 
-    return {"prompts": [{
+    # "Is your call related to X's meeting?" (meeting_call_questions) rides on this poll — no
+    # timer of its own. Non-fatal.
+    meeting_questions = []
+    try:
+        import meeting_call_questions as mcq
+        q_since = (datetime.now(timezone.utc) - mcq.POPUP_MAX_AGE).isoformat()
+        q_rows = (db.table(mcq.TABLE).select("*").eq("org_id", user["org_id"]).eq("status", "pending")
+                  .contains("asked_user_ids", [user["id"]]).gte("call_time", q_since)
+                  .order("call_time", desc=True).execute().data or [])
+        meeting_questions = [q for q in mcq.describe(db, q_rows) if q["candidates"]]
+    except Exception as exc:
+        logger.warning("meeting call questions prompt feed failed (non-fatal): %s", exc)
+
+    return {"meeting_questions": meeting_questions, "prompts": [{
         "call_id": r["call_id"],
         "call_time": r.get("call_time"),
         "direction": r.get("call_direction"),

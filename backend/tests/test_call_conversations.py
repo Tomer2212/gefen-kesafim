@@ -165,11 +165,38 @@ def test_manual_move_wins(monkeypatch):
 
 
 def test_deleting_a_meeting_keeps_its_calls(monkeypatch):
-    db = _db(SHOSH, DASI)
-    _recompute(db, [CALL], monkeypatch)
+    # Moved only to a meeting one of the call's sides performs.
+    shosh_too = {**DASI, "advisor_ids": ["dasi", "shosh"]}
+    db = _db(SHOSH, shosh_too)
+    db.table("meeting_call_links").insert({"org_id": "org", "meeting_id": "m1", "call_id": "a", "school_id": "s",
+                                           "call_time": CALL["start_time"], "duration_seconds": 7200,
+                                           "advisor_id": "shosh", "source": "auto"}).execute()
     assert sr._rehome_call_links(db, "m1", "s", DAY) == ["m2"]
     assert _links(db)[0]["meeting_id"] == "m2"
     assert sr._rehome_call_links(_db(SHOSH, {**DASI, "status": "cancelled"}), "m1", "s", DAY) == []
+
+
+def test_deleting_a_meeting_asks_before_moving_to_another_advisors_meeting(monkeypatch):
+    # meeting_call_questions (2026-12-31): Shosh's call never joins Dasi's meeting by itself.
+    db = _db(SHOSH, DASI)
+    _recompute(db, [CALL], monkeypatch)
+    assert sr._rehome_call_links(db, "m1", "s", DAY) == []
+    questions = db.tables.get("meeting_call_questions") or []
+    assert [(q["call_id"], q["candidate_meeting_ids"], q["asked_user_ids"]) for q in questions] == [("a", ["m2"], ["shosh"])]
+
+
+def test_other_users_call_waits_for_an_answer(monkeypatch):
+    # Shosh calls the school on a day only Dasi has a meeting: not counted, Shosh is asked.
+    db = _db(DASI)
+    assert _recompute(db, [CALL], monkeypatch) == {"m2": 0}
+    assert [q["status"] for q in db.tables["meeting_call_questions"]] == ["pending"]
+    # A second sync neither links it nor asks twice.
+    assert _recompute(db, [CALL], monkeypatch) == {"m2": 0}
+    assert len(db.tables["meeting_call_questions"]) == 1
+    # Shosh joins the meeting: the call goes in by itself and the question is closed.
+    db.table("meetings").update({"advisor_ids": ["dasi", "shosh"]}).eq("id", "m2").execute()
+    assert _recompute(db, [CALL], monkeypatch) == {"m2": 7200}
+    assert [q["status"] for q in db.tables["meeting_call_questions"]] == ["moot"]
 
 
 # --- overlaps ----------------------------------------------------------------------------------

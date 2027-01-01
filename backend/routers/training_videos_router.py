@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 
 _PRESIGNED_URL_TTL_SECONDS = 900  # 15 minutes
 
+# Orgs that keep the original PDF "אילו קבצים צריך להעלות" on the guide page; every other org sees
+# the per-file explanations of the school upload page (decided 2026-12-31: גפני שלו keeps the PDF).
+PDF_FILES_GUIDE_ORG_IDS = frozenset({"4e0221ff-3596-452f-a6f7-462520d69ee6"})
+
 
 def _env(name: str) -> str | None:
     # Defends against trailing newlines/whitespace from pasting values into a host's env var UI.
@@ -36,6 +40,11 @@ def _r2_client():
         config=Config(signature_version="s3v4"),
         region_name="auto",
     )
+
+
+@router.get("/files-guide")
+def files_guide(user: Annotated[dict, Depends(get_current_user)]):
+    return {"mode": "pdf" if user.get("org_id") in PDF_FILES_GUIDE_ORG_IDS else "guides"}
 
 
 @router.get("/")

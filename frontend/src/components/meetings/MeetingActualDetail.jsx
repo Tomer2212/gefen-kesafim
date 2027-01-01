@@ -116,6 +116,35 @@ function DeleteOfflineBlockModal({ block, part, partsCount, deleting, onConfirm,
   );
 }
 
+// Taking out a call that was attached by an answer to "is it related to the meeting?".
+function DetachCallModal({ call, busy, onConfirm, onCancel }) {
+  const { ref, handleKeyDown } = useFocusTrap(onCancel);
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ background: "rgba(15,23,42,0.55)" }}
+      onClick={e => { if (e.target === e.currentTarget) onCancel(); }}
+    >
+      <div ref={ref} role="alertdialog" aria-modal="true" aria-labelledby="detach-call-title"
+        onKeyDown={handleKeyDown} dir="rtl" className="glass-card rounded-2xl p-6 w-full max-w-md flex flex-col gap-5">
+        <div>
+          <h2 id="detach-call-title" className="font-bold text-slate-900 text-lg">להוציא את השיחה מהפגישה?</h2>
+          <p className="text-sm text-slate-600 mt-1">
+            השיחה של {call.advisor_name || "משתמש אחר"} עם {call.contact_name || "איש הקשר"} ב-<span dir="ltr">{formatCallTime(call.call_time)}</span> לא
+            תיספר יותר בזמן הפגישה. אפשר לצרף אותה שוב מכאן בכל זמן.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button onClick={onCancel} disabled={busy} autoFocus className="btn-ghost flex-1 whitespace-nowrap text-sm px-4 py-2">ביטול</button>
+          <button onClick={onConfirm} disabled={busy} className="btn-ghost flex-1 whitespace-nowrap text-sm px-4 py-2 text-red-600">
+            {busy ? "מוציא..." : "הוצא מהפגישה"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function EditScopeModal({ ask, onChoose, onCancel }) {
   const { ref, handleKeyDown } = useFocusTrap(onCancel);
   const { block, part, partsCount } = ask;
@@ -217,6 +246,10 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
   const [scopeAsk, setScopeAsk] = useState(null);
   // "הזמן הזה כבר דווח" — the server refused hours that overlap the user's other offline work.
   const [overlap, setOverlap] = useState(null);
+  // meeting_call_questions: a call to take out again / an answer being saved.
+  const [detachingCall, setDetachingCall] = useState(null);
+  const [questionBusy, setQuestionBusy] = useState(null);
+  const [questionError, setQuestionError] = useState("");
   const [reassignOpenFor, setReassignOpenFor] = useState(null);
   const reassignAnchorRef = useRef(null);
   const closeReassignMenu = useCallback(() => setReassignOpenFor(null), []);
@@ -333,6 +366,21 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
     await load();
   }
 
+  // "is it related to the meeting?" — answered from the panel ("צרף לפגישה" / "לא קשורה" / take out).
+  async function answerQuestion(questionId, meetingId) {
+    setQuestionBusy(questionId);
+    setQuestionError("");
+    try {
+      await axios.post(`/schools/meetings/call-questions/${questionId}/answer`, { meeting_id: meetingId });
+      setDetachingCall(null);
+      await load();
+    } catch (err) {
+      setQuestionError(errorText(err));
+    } finally {
+      setQuestionBusy(null);
+    }
+  }
+
   async function reassignCall(callId, targetMeetingId) {
     try { await axios.patch(`/schools/meetings/${meeting.id}/call-links/${callId}/reassign`, { target_meeting_id: targetMeetingId }); } catch { /* non-fatal */ }
     setReassignOpenFor(null);
@@ -358,6 +406,7 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
   const calls = detail?.calls || [];
   const offlineEntries = detail?.offline_entries || [];
   const otherMeetings = detail?.other_meetings_same_day || [];
+  const otherUsersCalls = detail?.other_users_calls || [];
   // An entry with block_id is a part of a span reported once and split around the calls
   // (backend offline_work_split); a span fully covered by calls has no part and gets its own row.
   const blocks = detail?.offline_blocks || [];
@@ -378,7 +427,10 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
   function renderCallRow(c) {
     return (
       <tr className="border-b border-slate-300 last:border-0">
-        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">שיחה</td>
+        <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">
+          שיחה
+          {c.question_id && <span className="block text-[11px] text-slate-400 leading-tight">צורפה לפי תשובה</span>}
+        </td>
         <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{c.advisor_name || "—"}</td>
         <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{counterpartLabels(c, c.counterpart_phone).role || "—"}</td>
         <td className="py-1.5 pl-2 text-slate-600 whitespace-nowrap">{counterpartLabels(c, c.counterpart_phone).name || "—"}</td>
@@ -432,7 +484,13 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
             )}
           </div>
         </td>
-        <td className="py-1.5 text-center text-slate-300 text-xs">—</td>
+        <td className="py-1.5 text-center">
+          {c.question_id && (detail?.can_detach_answered_calls || c.advisor_id === currentUser?.id) ? (
+            <button type="button" onClick={() => setDetachingCall(c)}
+              aria-label="הוצא את השיחה מהפגישה" title="הוצא את השיחה מהפגישה"
+              className="text-slate-400 hover:text-red-600 transition-colors text-xs">✕</button>
+          ) : <span className="text-slate-300 text-xs">—</span>}
+        </td>
       </tr>
     );
   }
@@ -696,6 +754,50 @@ export function MeetingActualDetail({ meeting, onMeetingPatched }) {
             + הוסף עדכון
           </button>
         </div>
+      )}
+
+      {otherUsersCalls.length > 0 && (
+        <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+          <h4 className="text-xs font-bold text-slate-600">שיחות של משתמשים אחרים מאותו יום — לא נספרות בפגישה</h4>
+          <p className="text-[11px] text-slate-500 mb-2">
+            מי שביצע את השיחות האלה לא מבצע את הפגישה, ולכן שיחה נכנסת לפגישה רק אחרי שאומרים שהיא קשורה אליה.
+          </p>
+          {questionError && <p role="alert" className="text-xs text-red-600 mb-1">{questionError}</p>}
+          <ul className="flex flex-col gap-1.5">
+            {otherUsersCalls.map(q => (
+              <li key={q.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+                <span className="font-medium text-slate-700">{(q.asked_names || []).join(", ") || "משתמש אחר"}</span>
+                <span>{q.contact_name || "איש קשר"}{q.contact_role ? ` (${q.contact_role})` : ""}</span>
+                <span dir="ltr">{formatCallTime(q.call_time)}–{computeCallEndHM(q.call_time, q.duration_seconds)}</span>
+                <span dir="ltr">{formatDuration(q.duration_seconds)}</span>
+                <span className={q.status === "pending" ? "text-amber-600" : "text-slate-400"}>
+                  {q.status === "pending" ? "ממתינה לתשובה" : `סומנה: לא קשורה${q.answered_by_name ? ` (${q.answered_by_name})` : ""}${q.applies_to_day ? " — תשובה לכל היום" : ""}`}
+                </span>
+                {q.can_answer && (
+                  <span className="flex items-center gap-2">
+                    <button type="button" disabled={questionBusy !== null} onClick={() => answerQuestion(q.id, meeting.id)}
+                      className="text-blue-700 hover:text-blue-900 hover:underline font-medium disabled:opacity-50">
+                      {questionBusy === q.id ? "שומר..." : "צרף לפגישה"}
+                    </button>
+                    {q.status === "pending" && (
+                      <button type="button" disabled={questionBusy !== null} onClick={() => answerQuestion(q.id, null)}
+                        className="text-slate-500 hover:text-slate-800 hover:underline disabled:opacity-50">לא קשורה</button>
+                    )}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {detachingCall && (
+        <DetachCallModal
+          call={detachingCall}
+          busy={questionBusy !== null}
+          onConfirm={() => answerQuestion(detachingCall.question_id, null)}
+          onCancel={() => setDetachingCall(null)}
+        />
       )}
 
       {deletingBlock && (

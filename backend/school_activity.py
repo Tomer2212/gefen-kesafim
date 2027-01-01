@@ -10,6 +10,8 @@ still logged here with `request_id` set, so the read endpoint can fold it into t
 """
 import logging
 
+import support_mode
+
 logger = logging.getLogger(__name__)
 
 _CONTACT_ROLES = ("principal", "secretary", "finance_contact")
@@ -130,6 +132,8 @@ def build_event(*, school_id: str, org_id: str | None, actor_id: str | None, sou
     elif action == "created":
         changes = _drop_mirrored_chativa(diff_fields({}, after, fields), after or {})
     # deleted / restored: no changes; file_uploaded / file_deleted: the file's details as given
+    if actor_id and support_mode.actor(actor_id) is None:
+        actor_id, actor_type = None, "system"  # superadmin support mode — recorded as "מערכת"
     return {
         "school_id": school_id,
         "org_id": org_id,

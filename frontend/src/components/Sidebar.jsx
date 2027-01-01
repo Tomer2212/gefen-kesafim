@@ -13,6 +13,7 @@ import AdvisorPendingPopup from "./AdvisorPendingPopup";
 import AttendanceMissingPopup from "./attendance/AttendanceMissingPopup";
 import { startPolling } from "../hooks/usePolling";
 import { getCaptchaToken, isCaptchaError, CAPTCHA_ERROR_MESSAGE } from "../lib/turnstile";
+import { getSupportOrg } from "../lib/supportMode";
 
 function readCachedAvatar() {
   try { return localStorage.getItem("avatar_url") || ""; } catch { return ""; }
@@ -346,7 +347,7 @@ export default function Sidebar({ dark = false }) {
   const [overduePopups, setOverduePopups] = useState([]);
   // Schools that left a round because their details changed, waiting for this manager's decision.
   const [membershipAlerts, setMembershipAlerts] = useState([]);
-  const { addMeetingReminder, addStatusReminder, addTaskReminder, addCallAttribReminder, addAmbiguousCallReminder, addGoalUpdateReminder, addReconciliationCompletedReminder, setUserName: setCtxUserName } = useMeetingReminders();
+  const { addMeetingReminder, addStatusReminder, addTaskReminder, addCallAttribReminder, addAmbiguousCallReminder, addMeetingCallQuestionReminder, addGoalUpdateReminder, addReconciliationCompletedReminder, setUserName: setCtxUserName } = useMeetingReminders();
   const prevCountRef = useRef(0);
   const lastPollTimeRef = useRef(Date.now());
   const notifPrefsRef = useRef({ meeting_reminder: true, meeting_reminder_minutes: 10 });
@@ -472,6 +473,7 @@ export default function Sidebar({ dark = false }) {
     }
 
     async function checkMeetingReminders() {
+      if (getSupportOrg()) return;  // support mode: the superadmin's own pop-ups don't belong in another org
       if (wakeRefreshRef.current) await wakeRefreshRef.current;
       const { data: { session } } = await supabase.auth.getSession();
       if (!sessionIsValid(session)) return;
@@ -548,6 +550,7 @@ export default function Sidebar({ dark = false }) {
     // "חלונית סוף פגישה" settings (meeting_end_prompts.py) — independent of the pre-meeting reminder
     // preference. Recording "shown" makes other tabs / the next poll skip it meanwhile.
     async function checkEndPrompts() {
+      if (getSupportOrg()) return;  // support mode: the superadmin's own pop-ups don't belong in another org
       if (wakeRefreshRef.current) await wakeRefreshRef.current;
       const { data: { session } } = await supabase.auth.getSession();
       if (!sessionIsValid(session)) return;
@@ -576,6 +579,7 @@ export default function Sidebar({ dark = false }) {
     // Unknown-number call prompts — an interrupting popup asking the advisor whether an
     // unrecognised number belongs to a school. Detected by the Voicenter cron; surfaced here.
     async function checkUnknownCallPrompts() {
+      if (getSupportOrg()) return;  // support mode: the superadmin's own pop-ups don't belong in another org
       if (wakeRefreshRef.current) await wakeRefreshRef.current;
       const { data: { session } } = await supabase.auth.getSession();
       if (!sessionIsValid(session)) return;
@@ -595,6 +599,7 @@ export default function Sidebar({ dark = false }) {
     // Ambiguous-contact call prompts — "which school was this call with?" for a contact
     // listed at several schools. Detected by the 5-min calls scan; surfaced here.
     async function checkAmbiguousCallPrompts() {
+      if (getSupportOrg()) return;  // support mode: the superadmin's own pop-ups don't belong in another org
       if (wakeRefreshRef.current) await wakeRefreshRef.current;
       const { data: { session } } = await supabase.auth.getSession();
       if (!sessionIsValid(session)) return;
@@ -605,6 +610,13 @@ export default function Sidebar({ dark = false }) {
           if (sessionStorage.getItem(key)) continue;
           sessionStorage.setItem(key, "1");
           addAmbiguousCallReminder({ ...p });
+        }
+        // "Is your call related to X's meeting?" rides on the same request.
+        for (const q of (res.data?.meeting_questions || [])) {
+          const key = `meeting-call-q-${q.id}`;
+          if (sessionStorage.getItem(key)) continue;
+          sessionStorage.setItem(key, "1");
+          addMeetingCallQuestionReminder(q);
         }
       } catch {
         // silent — must never block other polling
@@ -617,6 +629,7 @@ export default function Sidebar({ dark = false }) {
     // 5th poll only.
     let overduePolls = 0;
     async function checkOverdueMeetings() {
+      if (getSupportOrg()) return;  // support mode: the superadmin's own pop-ups don't belong in another org
       if (wakeRefreshRef.current) await wakeRefreshRef.current;
       const { data: { session } } = await supabase.auth.getSession();
       if (!sessionIsValid(session)) return;
@@ -650,6 +663,7 @@ export default function Sidebar({ dark = false }) {
     }
 
     async function checkRoundMembership() {
+      if (getSupportOrg()) return;  // support mode: the superadmin's own pop-ups don't belong in another org
       if (wakeRefreshRef.current) await wakeRefreshRef.current;
       const { data: { session } } = await supabase.auth.getSession();
       // An advisor gets these alerts only with "הרשאות ניהול" → משימות (rounds they created).

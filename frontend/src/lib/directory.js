@@ -3,9 +3,11 @@ import axios from "axios";
 // The org's private copy of a national-directory school ("מאגר בתי ספר"): returns the
 // existing copy, or creates one (status "directory" — hidden from every list). Throws an
 // Error with a Hebrew message on failure.
-export async function adoptDirectorySchool(directoryId) {
+// `view`: opened from a browsing screen (not while adding / picking) — in the superadmin's support
+// mode the server then creates nothing and refuses a school the org never opened.
+export async function adoptDirectorySchool(directoryId, { view = false } = {}) {
   try {
-    const res = await axios.post(`/directory/schools/${directoryId}/adopt`);
+    const res = await axios.post(`/directory/schools/${directoryId}/adopt`, null, view ? { params: { view: true } } : undefined);
     return res.data.school_id;
   } catch (err) {
     const detail = err?.response?.data?.detail;

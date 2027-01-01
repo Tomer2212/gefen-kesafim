@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import smtplib
 import time
 import urllib.parse
@@ -13,7 +14,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, EmailStr
 
-from auth import get_current_user
+import support_mode
+from auth import get_current_user, support_org_name
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
@@ -613,3 +615,175 @@ def unsubscribe_marketing(body: UnsubscribeIn):
             else:
                 logger.error("unsubscribe failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב")
+
+
+# ---------------------------------------------------------------------------
+# Superadmin support mode — entering an org as its owner, silently (support_mode.py)
+# ---------------------------------------------------------------------------
+
+class SupportOrgIn(BaseModel):
+    org_id: str
+    visit_id: str | None = None
+
+
+@router.get("/support/orgs")
+def support_orgs(user: Annotated[dict, Depends(get_current_user)]):
+    """Every org, for the "ארגונים" tab of ניהול מערכת."""
+    _require_superadmin(user)
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            orgs = db.table("organizations").select(
+                "id, name, owner_name, subscription_status, trial_ends_at, created_at"
+            ).order("created_at", desc=True).execute().data or []
+            break
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("support_orgs attempt 1 failed: %s — resetting", exc)
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("support_orgs failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    try:
+        db = get_admin_client()
+        counts: dict = {}
+        for r in db.table("schools").select("org_id").eq("status", "active").execute().data or []:
+            counts[r["org_id"]] = counts.get(r["org_id"], 0) + 1
+        users: dict = {}
+        for r in db.table("profiles").select("org_id").eq("status", "active").execute().data or []:
+            users[r.get("org_id")] = users.get(r.get("org_id"), 0) + 1
+        for o in orgs:
+            o["school_count"] = counts.get(o["id"], 0)
+            o["user_count"] = users.get(o["id"], 0)
+    except Exception as exc:
+        logger.warning("support_orgs counts failed (non-fatal): %s", exc)
+    return orgs
+
+
+@router.post("/support/enter")
+def support_enter(body: SupportOrgIn, user: Annotated[dict, Depends(get_current_user)]):
+    """Records the entry in the superadmin's private log and returns the org's name. The access
+    itself is granted per request by the X-Support-Org header (main.py middleware)."""
+    _require_superadmin(user)
+    try:
+        name = support_org_name(body.org_id)
+    except Exception as exc:
+        logger.error("support_enter org lookup failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    if name is None:
+        raise HTTPException(status_code=404, detail="הארגון לא נמצא")
+    visit_id = support_mode.record(user["id"], body.org_id, "enter")
+    return {"org_id": body.org_id, "name": name, "visit_id": visit_id}
+
+
+@router.post("/support/exit")
+def support_exit(body: SupportOrgIn, user: Annotated[dict, Depends(get_current_user)]):
+    _require_superadmin(user)
+    support_mode.record(user["id"], body.org_id, "exit", visit_id=support_mode.valid_visit_id(body.visit_id))
+    return {"ok": True}
+
+
+VISITS_PAGE = 50
+VISIT_ACTIONS_CAP = 2000
+_UUID_IN_SCHOOL_PATH = re.compile(r"^/(?:schools|clients)/([0-9a-fA-F-]{36})(?:/|$)")
+
+
+@router.get("/support/visits")
+def support_visits(user: Annotated[dict, Depends(get_current_user)], before: str | None = None):
+    """The superadmin's private log, one row per visit (newest first, VISITS_PAGE at a time;
+    `before` = the oldest entered_at already shown): when, which org, until when, how many
+    actions changed the org's data, how many outward sends were blocked."""
+    _require_superadmin(user)
+    db = get_admin_client()
+    q = (db.table("support_access_log").select("id, org_id, created_at")
+         .eq("user_id", user["id"]).eq("kind", "enter"))
+    if before:
+        q = q.lt("created_at", before)
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            enters = q.order("created_at", desc=True).limit(VISITS_PAGE + 1).execute().data or []
+            break
+        except Exception as exc:
+            if attempt == 0:
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("support_visits failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    has_more = len(enters) > VISITS_PAGE
+    enters = enters[:VISITS_PAGE]
+    visits = {e["id"]: {"visit_id": e["id"], "org_id": e["org_id"], "entered_at": e["created_at"],
+                        "exited_at": None, "last_action_at": None, "action_count": 0, "blocked_count": 0}
+              for e in enters}
+    if visits:
+        try:
+            rows = (get_admin_client().table("support_access_log").select("visit_id, kind, created_at")
+                    .eq("user_id", user["id"]).in_("visit_id", list(visits)).neq("kind", "enter")
+                    .execute().data or [])
+            for r in rows:
+                v = visits.get(r["visit_id"])
+                if not v:
+                    continue
+                if r["kind"] == "exit":
+                    v["exited_at"] = max(v["exited_at"] or r["created_at"], r["created_at"])
+                else:
+                    v["action_count" if r["kind"] == "action" else "blocked_count"] += 1
+                    v["last_action_at"] = max(v["last_action_at"] or r["created_at"], r["created_at"])
+        except Exception as exc:
+            logger.warning("support_visits counts failed (non-fatal): %s", exc)
+        try:
+            org_ids = list({v["org_id"] for v in visits.values()})
+            names = {o["id"]: o.get("name") for o in
+                     get_admin_client().table("organizations").select("id, name").in_("id", org_ids).execute().data or []}
+            for v in visits.values():
+                v["org_name"] = names.get(v["org_id"])
+        except Exception as exc:
+            logger.warning("support_visits org names failed (non-fatal): %s", exc)
+    return {"visits": [visits[e["id"]] for e in enters], "has_more": has_more}
+
+
+@router.get("/support/visits/{visit_id}/actions")
+def support_visit_actions(visit_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """Everything recorded in one visit (actions + blocked sends), oldest first, with the name of
+    the school a path points at."""
+    _require_superadmin(user)
+    if not support_mode.valid_visit_id(visit_id):
+        raise HTTPException(status_code=404, detail="הביקור לא נמצא")
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            enter = (db.table("support_access_log").select("id, org_id").eq("id", visit_id)
+                     .eq("user_id", user["id"]).eq("kind", "enter").execute().data or [])
+            if not enter:
+                raise HTTPException(status_code=404, detail="הביקור לא נמצא")
+            rows = (db.table("support_access_log")
+                    .select("id, kind, method, path, status_code, tables, created_at")
+                    .eq("visit_id", visit_id).eq("user_id", user["id"]).in_("kind", ["action", "blocked_send"])
+                    .order("created_at").limit(VISIT_ACTIONS_CAP + 1).execute().data or [])
+            break
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if attempt == 0:
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("support_visit_actions failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    truncated = len(rows) > VISIT_ACTIONS_CAP
+    rows = rows[:VISIT_ACTIONS_CAP]
+    school_ids = {m.group(1) for r in rows if r.get("path") and (m := _UUID_IN_SCHOOL_PATH.match(r["path"]))}
+    names = {}
+    if school_ids:
+        try:
+            names = {x["id"]: x.get("name") for x in
+                     get_admin_client().table("schools").select("id, name").in_("id", list(school_ids))
+                     .eq("org_id", enter[0]["org_id"]).execute().data or []}
+        except Exception as exc:
+            logger.warning("support_visit_actions school names failed (non-fatal): %s", exc)
+    for r in rows:
+        m = _UUID_IN_SCHOOL_PATH.match(r.get("path") or "")
+        r["school_name"] = names.get(m.group(1)) if m else None
+    return {"actions": rows, "truncated": truncated}

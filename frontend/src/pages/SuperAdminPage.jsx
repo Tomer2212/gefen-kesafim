@@ -5,6 +5,9 @@ import Sidebar from "../components/Sidebar";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import PlatformUsagePanel from "../components/PlatformUsagePanel";
 import DirectoryAdminPanel from "../components/DirectoryAdminPanel";
+import SupportOrgsPanel from "../components/SupportOrgsPanel";
+import SupportErrorsPanel from "../components/SupportErrorsPanel";
+import { enterSupportOrg } from "../lib/supportMode";
 
 const STATUS_LABEL = { pending: "ממתין", approved: "אושר", rejected: "נדחה" };
 const BUSINESS_TYPE_LABEL = { osek_patur: "עוסק פטור", osek_murshe: "עוסק מורשה", company: 'חברה בע"מ' };
@@ -273,7 +276,7 @@ function DeleteOrgModal({ req, onClose, onDeleted }) {
 export default function SuperAdminPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const tab = ["usage", "directory"].includes(searchParams.get("tab")) ? searchParams.get("tab") : "requests";
+  const tab = ["usage", "directory", "orgs", "errors"].includes(searchParams.get("tab")) ? searchParams.get("tab") : "requests";
   const [user, setUser] = useState(null);
   const [requests, setRequests] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -362,7 +365,7 @@ export default function SuperAdminPage() {
         <div className="px-8 py-8 max-w-5xl w-full mx-auto">
           <h1 className="text-2xl font-bold text-slate-800 mb-1">ניהול מערכת</h1>
           <div role="tablist" aria-label="אזורי ניהול מערכת" className="flex gap-1 mb-8 mt-3 border-b border-slate-200">
-            {[["requests", "בקשות הרשמה"], ["usage", "שימוש ומכסות"], ["directory", "מאגר בתי ספר"]].map(([key, label]) => (
+            {[["requests", "בקשות הרשמה"], ["orgs", "ארגונים"], ["errors", "תקלות"], ["usage", "שימוש ומכסות"], ["directory", "מאגר בתי ספר"]].map(([key, label]) => (
               <button
                 key={key}
                 role="tab"
@@ -379,10 +382,14 @@ export default function SuperAdminPage() {
             <div role="status" aria-label="טוען נתונים" className="flex items-center justify-center py-20">
               <span aria-hidden="true" className="w-8 h-8 border-3 border-blue-200 border-t-blue-500 rounded-full inline-block" style={{ animation: "spin 0.8s linear infinite", borderWidth: 3 }} />
             </div>
+          ) : tab === "errors" ? (
+            <SupportErrorsPanel />
           ) : tab === "usage" ? (
             <PlatformUsagePanel />
           ) : tab === "directory" ? (
             <DirectoryAdminPanel />
+          ) : tab === "orgs" ? (
+            <SupportOrgsPanel />
           ) : requests.length === 0 ? (
             <div className="text-center py-20 text-slate-400 text-sm">אין בקשות הרשמה עדיין</div>
           ) : (
@@ -392,7 +399,15 @@ export default function SuperAdminPage() {
                   <div className="flex items-start justify-between gap-4 flex-wrap">
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-3 mb-2">
-                        <span className="text-base font-bold text-slate-800">{req.org_name}</span>
+                        {req.org_id && req.status === "approved" ? (
+                          <button type="button" onClick={() => enterSupportOrg(req.org_id).catch(() => {})}
+                                  title="כניסה לארגון במצב תמיכה (הארגון לא מקבל על כך שום התראה)"
+                                  className="text-base font-bold text-slate-800 hover:text-blue-600 hover:underline text-right">
+                            {req.org_name}
+                          </button>
+                        ) : (
+                          <span className="text-base font-bold text-slate-800">{req.org_name}</span>
+                        )}
                         <span className={`text-xs font-semibold px-2 py-0.5 rounded-full ${STATUS_CLASS[req.status] || ""}`}>
                           {STATUS_LABEL[req.status] || req.status}
                         </span>

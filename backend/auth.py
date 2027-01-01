@@ -5,6 +5,7 @@ import os
 import threading
 import time
 import urllib.request
+import uuid
 
 logger = logging.getLogger(__name__)
 from typing import Annotated
@@ -13,6 +14,7 @@ import jwt
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+import support_mode
 from supabase_client import get_admin_client, reset_admin_client
 
 _security = HTTPBearer()
@@ -258,6 +260,64 @@ def _is_device_trusted(token: str, user_id: str) -> bool:
 # FastAPI dependency
 # ---------------------------------------------------------------------------
 
+def _decode_token(token: str) -> dict:
+    import datetime as _dt
+    public_key = _get_public_key()
+    supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+    return jwt.decode(
+        token,
+        public_key,
+        algorithms=["ES256"],
+        audience="authenticated",
+        issuer=f"{supabase_url}/auth/v1",
+        leeway=_dt.timedelta(seconds=60),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Superadmin support mode (see support_mode.py)
+# ---------------------------------------------------------------------------
+_org_exists_cache: dict = {}  # org_id -> (name or None, monotonic time)
+_ORG_EXISTS_TTL = 300
+
+
+def support_org_name(org_id: str) -> str | None:
+    """The org's name, or None when there is no such org (cached 5 min)."""
+    now = time.monotonic()
+    cached = _org_exists_cache.get(org_id)
+    if cached and (now - cached[1]) < _ORG_EXISTS_TTL:
+        return cached[0]
+    db = get_admin_client()
+    rows = db.table("organizations").select("id, name").eq("id", org_id).execute().data or []
+    name = (rows[0].get("name") or "") if rows else None
+    _org_exists_cache[org_id] = (name, now)
+    return name
+
+
+def verify_support_request(authorization: str | None, org_id: str) -> str | None:
+    """The superadmin's user id when the request may act inside `org_id`, else None.
+    Decided from the token + the DB profile only — never from anything else the browser sends."""
+    try:
+        uuid.UUID(org_id)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    try:
+        user_id = _decode_token(authorization[7:].strip()).get("sub")
+    except Exception:
+        return None
+    if not user_id or not _get_profile(user_id).get("is_superadmin"):
+        return None
+    try:
+        if support_org_name(org_id) is None:
+            return None
+    except Exception as exc:
+        logger.warning("support mode: org lookup failed for %s: %s", org_id, exc)
+        return None
+    return user_id
+
+
 def get_current_user(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials, Depends(_security)],
@@ -265,18 +325,7 @@ def get_current_user(
     token = credentials.credentials
 
     try:
-        import datetime as _dt
-        public_key = _get_public_key()
-        supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
-        issuer = f"{supabase_url}/auth/v1"
-        payload = jwt.decode(
-            token,
-            public_key,
-            algorithms=["ES256"],
-            audience="authenticated",
-            issuer=issuer,
-            leeway=_dt.timedelta(seconds=60),
-        )
+        payload = _decode_token(token)
         user_id = payload.get("sub")
         email = payload.get("email", "")
         aal = payload.get("aal")
@@ -296,11 +345,39 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="device_revoked")
 
     profile = _get_profile(user_id)
+    # Who made this request, for a crash report of it (main.global_exception_handler → error_reports).
+    _support = support_mode.current()
+    request.state.error_user = {"id": user_id, "org_id": _support["org_id"] if _support else profile.get("org_id")}
 
     if profile.get("mfa_enabled") and aal != "aal2":
         trusted_token = request.headers.get("X-Trusted-Device-Token")
         if not trusted_token or not _is_device_trusted(trusted_token, user_id):
             raise HTTPException(status_code=401, detail="mfa_challenge_required")
+
+    support = support_mode.current()
+    if request.headers.get(support_mode.HEADER) and not (support and support["user_id"] == user_id):
+        # The middleware verifies the header first; reaching here without its mark means it refused.
+        raise HTTPException(status_code=403, detail="אין הרשאה")
+    if support:
+        return {
+            "id": user_id,
+            "email": "",
+            "role": "owner",
+            "full_name": support_mode.SYSTEM_NAME,
+            "gender": None,
+            "birth_date": None,
+            "avatar_storage_key": None,
+            "org_id": support["org_id"],
+            "status": "active",
+            "is_superadmin": True,
+            "onboarding_dismissed": profile["onboarding_dismissed"],
+            "notification_preferences": profile["notification_preferences"],
+            "work_phone": None,
+            "mfa_enabled": profile.get("mfa_enabled", False),
+            "control_domains": [],
+            "control_domain_levels": {},
+            "support_mode": True,
+        }
 
     return {
         "id": user_id,

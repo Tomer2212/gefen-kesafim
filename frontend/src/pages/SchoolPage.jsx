@@ -32,6 +32,7 @@ import HourMinuteInput from "../components/HourMinuteInput";
 import { MultiSelectChips } from "../components/MultiSelectChips";
 import { Building2, Phone, Handshake, UsersRound, MessageSquareText, Folder, CalendarDays, Pencil, History } from "lucide-react";
 import { SchoolActivityModal } from "../components/SchoolActivityModal";
+import { SymbolTakenDialog } from "../components/SymbolTakenDialog";
 
 // Tags this page's school-data writes for the "תיעוד פעולות" log (backend school_activity.py).
 const SCHOOL_CARD_SURFACE = { headers: { "X-Client-Surface": "school_card" } };
@@ -81,6 +82,7 @@ import SchoolProfileFieldTiles from "../components/SchoolProfileFieldTiles";
 import { FOUNDED_YEAR_ERROR, FOUNDED_YEAR_LABEL, PROFILE_FIELD_KEYS, PROFILE_SELECT_FIELDS, foundedYearForApi, isValidFoundedYear, profileFieldLabel } from "../constants/schoolProfileFields";
 import { GRADE_LEVEL_OPTIONS } from "../constants/gradeLevels";
 import SchoolEmailButton from "../components/meetings/SchoolEmailButton";
+import { reportCheckFailure } from "../lib/errorReporter";
 
 const DIVISION_LABEL = {
   tikkon: "חטיבה עליונה",
@@ -1819,6 +1821,14 @@ function ChecksTab({ accounts, schoolId, schoolName, schoolStage, logs, logsErro
       onReconnecting: (reconnecting) => setPendingRun(prev => prev && { ...prev, reconnecting }),
       onGiveUp: () => setPendingRun(prev => prev && { ...prev, status: "error", reconnecting: false, error: "שגיאה בקבלת התוצאות — רענן את הדף כדי לראות אם הבדיקה הסתיימה" }),
       onFinal: (r) => {
+        // A fault (not a message about the user's files — those have user_message/error_code or
+        // Hebrew text) is reported to support; the server adds its side under the same run id.
+        if (r.status === "interrupted") {
+          reportCheckFailure({ runId, schoolId, interrupted: true, message: RUN_INTERRUPTED_MSG });
+        } else if (r.status === "error" && !r.user_message && !r.error_code
+                   && (r.traceback || !/[֐-׿]/.test(r.error || ""))) {
+          reportCheckFailure({ runId, schoolId, message: r.error || "הבדיקה נכשלה" });
+        }
         if (r.status === "interrupted") {
           setPendingRun(prev => prev && {
             ...prev, status: "error", reconnecting: false, error: RUN_INTERRUPTED_MSG,
@@ -3034,6 +3044,7 @@ export default function SchoolPage() {
   const separateAskedForRef = useRef(null);
   // One phone number on several contacts — asked once per set of repeats ("שמור בכל זאת").
   const [phoneDupPrompt, setPhoneDupPrompt] = useState(null);
+  const [symbolTaken, setSymbolTaken] = useState(null); // server `symbol_taken` detail
   // Asked before saving: future meetings that still invite a contact whose email this save
   // takes off the card ({items, opts} — opts are the saveEdit options to resume with).
   const [contactChangeMeetings, setContactChangeMeetings] = useState(null);
@@ -4035,6 +4046,23 @@ export default function SchoolPage() {
     setOnboarding({ client_status: "", service_type: undefined });
   }
 
+  // A changed symbol that another card already has stops the save before anything is written
+  // (the card saves accounts / advisors before the card itself). The server refuses it too.
+  async function symbolIsFree() {
+    const symbol = String(editForm.symbol || "").trim();
+    if (!symbol || symbol === String(originalForm?.symbol || "").trim()) return true;
+    try {
+      const res = await axios.get(`/schools/${schoolId}/symbol-check`, { params: { symbol } });
+      if (res.data?.taken) {
+        setSymbolTaken(res.data.taken);
+        return false;
+      }
+    } catch {
+      // A failed check never blocks the save — the server checks again.
+    }
+    return true;
+  }
+
   async function submitFullRequest() {
     if (!isValidFoundedYear(editForm.founded_year)) {
       setTriedSave(true);
@@ -4065,6 +4093,7 @@ export default function SchoolPage() {
       setSaveError("לא בוצע שינוי כלשהו");
       return;
     }
+    if ("symbol" in changes && !(await symbolIsFree())) return;
     setSaving(true);
     try {
       await axios.post(`/schools/${schoolId}/update-requests`, { proposed_changes: changes });
@@ -4075,7 +4104,9 @@ export default function SchoolPage() {
       setSaveError("");
       setAccessLinkedToAdvisors(false);
       setRequestSuccessData(snapshot);
-    } catch {
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      if (detail?.code === "symbol_taken") { setSymbolTaken(detail); return; }
       setSaveError("שגיאה בשליחת הבקשה — נסה שוב");
     } finally {
       setSaving(false);
@@ -4115,6 +4146,7 @@ export default function SchoolPage() {
       setSaveError("יש שגיאות בטופס — אנא בדוק את השדות המסומנים.");
       return false;
     }
+    if (!(await symbolIsFree())) return false;
     if (onboarding && !onboarding.client_status) {
       setSaveError("יש לבחור סטטוס לקוח כדי להוסיף את בית הספר לרשימת הלקוחות.");
       return false;
@@ -4340,6 +4372,10 @@ export default function SchoolPage() {
       // The server found a removal the card didn't (the year's list changed meanwhile) — ask now.
       if (detail?.code === "confirm_removal" || detail?.code === "needs_manager") {
         setRemovalPrompt({ mode: detail.code === "confirm_removal" ? "confirm" : "request", removed: detail.removed || [] });
+        return false;
+      }
+      if (detail?.code === "symbol_taken") {
+        setSymbolTaken(detail);
         return false;
       }
       const msg = typeof detail === "string" ? detail : "שגיאה בשמירת הנתונים. אנא נסה שוב.";
@@ -4741,6 +4777,7 @@ export default function SchoolPage() {
         />
       )}
 
+      {symbolTaken && <SymbolTakenDialog detail={symbolTaken} schoolName={school?.name} onClose={() => setSymbolTaken(null)} />}
       {phoneDupPrompt && (
         <DuplicateContactPhonesModal
           groups={phoneDupPrompt}

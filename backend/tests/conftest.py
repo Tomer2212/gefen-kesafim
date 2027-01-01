@@ -20,6 +20,31 @@ def _no_live_email_send_log(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_error_reports(request, monkeypatch):
+    """A test that makes an endpoint crash must not store an error report or email support
+    (error_reports.py) — only tests marked real_error_reports do, with a fake send."""
+    if request.node.get_closest_marker("real_error_reports"):
+        return
+    import error_reports
+    monkeypatch.setattr(error_reports, "record_and_schedule", lambda *_a, **_k: None)
+    monkeypatch.setattr(error_reports, "_send", lambda *_a, **_k: None)
+    # Background senders would outlive the test (and its fake _send) — never start them.
+    monkeypatch.setattr(error_reports, "flush_async", lambda *_a, **_k: None)
+    monkeypatch.setattr(error_reports, "send_note_email_async", lambda *_a, **_k: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_directory_missing(request, monkeypatch):
+    """A test that creates a school (or changes its symbol) in a real org must not email support
+    about a symbol the directory doesn't know (directory_missing.py)."""
+    if request.node.get_closest_marker("real_directory_missing"):
+        return
+    import directory_missing
+    monkeypatch.setattr(directory_missing, "after_school_saved", lambda *_a, **_k: None)
+    monkeypatch.setattr(directory_missing, "send_in_background", lambda *_a, **_k: None)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_permission_cache():
     """Tests write permission rows straight to the DB (and switch a user's role between tests),
     so no test may see another test's cached _check_permission answer. Only when the router is
@@ -35,3 +60,5 @@ def _fresh_permission_cache():
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "real_record_send: run email_resend._record_send itself (with a fake db)")
+    config.addinivalue_line("markers", "real_error_reports: store error reports for real (the email send stays faked)")
+    config.addinivalue_line("markers", "real_directory_missing: run directory_missing.after_school_saved itself (fake db, no background send)")

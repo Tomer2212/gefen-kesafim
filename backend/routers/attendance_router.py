@@ -27,10 +27,13 @@ from pydantic import BaseModel
 
 from auth import get_current_user
 import admin_access
+import support_mode
 from supabase_client import get_admin_client, reset_admin_client
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+# A user's own time clock — the superadmin in support mode has none in another org.
+_OWN_ATTENDANCE = [Depends(support_mode.refuse_in_support_mode)]
 
 DAY_TYPES = {"work_home", "field", "vacation", "sick", "reserve", "other"}
 WORK_TYPES = {"work_home", "field"}
@@ -291,7 +294,7 @@ def _get_entries_for_month(db, user_id: str, org_id: str, month: str) -> list[di
 
 
 # ── employee endpoints (/my) ──────────────────────────────────────────────────
-@router.get("/my/missing")
+@router.get("/my/missing", dependencies=_OWN_ATTENDANCE)
 def my_missing_days(user: Annotated[dict, Depends(get_current_user)], month: str | None = None):
     """The caller's working days not filled yet — the daily reminder's popup
     (attendance_reminders.missing_days, the same rule the reminder counts by). `month` = the month
@@ -312,7 +315,7 @@ def my_missing_days(user: Annotated[dict, Depends(get_current_user)], month: str
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
 
 
-@router.get("/my")
+@router.get("/my", dependencies=_OWN_ATTENDANCE)
 def my_attendance(
     user: Annotated[dict, Depends(get_current_user)],
     month: str,
@@ -335,7 +338,7 @@ def my_attendance(
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
 
 
-@router.put("/my/{date_str}")
+@router.put("/my/{date_str}", dependencies=_OWN_ATTENDANCE)
 def upsert_my_day(
     date_str: str,
     body: AttendanceDayIn,
@@ -352,7 +355,7 @@ def upsert_my_day(
     )
 
 
-@router.delete("/my/{date_str}")
+@router.delete("/my/{date_str}", dependencies=_OWN_ATTENDANCE)
 def delete_my_day(
     date_str: str,
     user: Annotated[dict, Depends(get_current_user)],
@@ -469,7 +472,7 @@ def _download_file(db, *, user_id: str, org_id: str, date_str: str, file_id: str
     )
 
 
-@router.post("/my/{date_str}/files")
+@router.post("/my/{date_str}/files", dependencies=_OWN_ATTENDANCE)
 async def add_my_file(
     date_str: str,
     user: Annotated[dict, Depends(get_current_user)],
@@ -485,7 +488,7 @@ async def add_my_file(
     )
 
 
-@router.delete("/my/{date_str}/files/{file_id}")
+@router.delete("/my/{date_str}/files/{file_id}", dependencies=_OWN_ATTENDANCE)
 def delete_my_file(
     date_str: str,
     file_id: str,
@@ -501,7 +504,7 @@ def delete_my_file(
     )
 
 
-@router.get("/my/{date_str}/files/{file_id}")
+@router.get("/my/{date_str}/files/{file_id}", dependencies=_OWN_ATTENDANCE)
 def download_my_file(
     date_str: str,
     file_id: str,

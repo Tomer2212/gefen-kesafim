@@ -29,8 +29,9 @@ class _Query:
         self.op, self.payload = "insert", row
         return self
 
-    def upsert(self, row, on_conflict=""):
+    def upsert(self, row, on_conflict="", ignore_duplicates=False):
         self.op, self.payload, self.conflict = "upsert", row, [c for c in on_conflict.split(",") if c]
+        self.ignore_duplicates = ignore_duplicates
         return self
 
     def update(self, values):
@@ -93,6 +94,7 @@ class _Query:
             for row in self.payload:
                 q = _Query(self.db, self.table)
                 q.op, q.payload, q.conflict = self.op, row, getattr(self, "conflict", [])
+                q.ignore_duplicates = getattr(self, "ignore_duplicates", False)
                 out.extend(q.execute().data)
             return _Result(out)
         with self.db.lock:
@@ -101,6 +103,8 @@ class _Query:
                 time.sleep(self.db.latency)
             if self.op == "upsert":
                 existing = next((r for r in rows if all(r.get(c) == self.payload.get(c) for c in self.conflict)), None) if self.conflict else None
+                if existing and getattr(self, "ignore_duplicates", False):
+                    return _Result([])
                 if existing:
                     existing.update(self.payload)
                     return _Result([dict(existing)])

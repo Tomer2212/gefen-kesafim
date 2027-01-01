@@ -76,6 +76,11 @@ def _finance_file(division, **extra):
     return {"identified_type": "kesafim2000", "division_type": division, **extra}
 
 
+def _chativa_finance_files(division, **extra):
+    """Kesafim2000 exports one file per budget: the חט"ב division here has גפן and תנופה."""
+    return [_finance_file(division, budgets=["גפן"], **extra), _finance_file(division, budgets=["תנופה"], **extra)]
+
+
 # ---------------------------------------------------------------------------
 # Who answers for what
 # ---------------------------------------------------------------------------
@@ -96,7 +101,7 @@ def test_recipient_division_scope(slots, expected):
 
 def test_scoped_checklist_holds_only_that_division():
     checklist = logic.build_upload_checklist(_six_year_db(), SCHOOL, 'תשפ"ז', TIKKON)
-    assert [i["label"] for i in checklist["items"] if i["kind"] != "finance"] == ["תכנון", "דיווח ביצוע גפן"]
+    assert [i["label"] for i in checklist["items"] if i["kind"] != "finance"] == ["קובץ אקסל תכנון תקציב", "קובץ אקסל דיווח ביצוע גפן"]
     assert all(i["division_type"] == "tikkon" for i in checklist["items"])
     assert checklist["multi_division"] is True
 
@@ -104,7 +109,7 @@ def test_scoped_checklist_holds_only_that_division():
 def test_whole_school_checklist_is_unchanged_without_a_scope():
     checklist = logic.build_upload_checklist(_six_year_db(), SCHOOL, 'תשפ"ז')
     labels = [i["label"] for i in checklist["items"]]
-    assert "תכנון - חטיבה עליונה" in labels and "תכנון - חטיבת ביניים" in labels
+    assert "קובץ אקסל תכנון תקציב - חטיבה עליונה" in labels and "קובץ אקסל תכנון תקציב - חטיבת ביניים" in labels
     assert next(i for i in checklist["items"] if i["kind"] == "finance")["division_type"] is None
 
 
@@ -140,7 +145,7 @@ def chativa_checklist():
 
 
 def test_combined_finance_file_serves_the_other_recipient(chativa_checklist):
-    assert "finance" not in _missing(chativa_checklist, [_finance_file("both")])
+    assert "finance" not in _missing(chativa_checklist, _chativa_finance_files("both"))
 
 
 def test_other_divisions_finance_file_does_not_count(chativa_checklist):
@@ -148,11 +153,12 @@ def test_other_divisions_finance_file_does_not_count(chativa_checklist):
 
 
 def test_advisor_confirmation_makes_a_file_count(chativa_checklist):
-    assert "finance" not in _missing(chativa_checklist, [_finance_file("tikkon", covers_divisions=["beinayim"])])
+    assert "finance" not in _missing(chativa_checklist, _chativa_finance_files("tikkon", covers_divisions=["beinayim"]))
 
 
 def test_unclassified_old_finance_file_still_counts(chativa_checklist):
-    assert "finance" not in _missing(chativa_checklist, [_finance_file(None)])
+    # Uploaded before budgets were read: each such file stands for one budget's file.
+    assert "finance" not in _missing(chativa_checklist, [_finance_file(None), _finance_file(None)])
 
 
 def test_other_divisions_gefen_file_does_not_count(chativa_checklist):
@@ -404,9 +410,10 @@ def test_two_people_get_a_labelled_item_per_division_and_a_single_file_does_not_
         {"recipient_email": TIKHON_CONTACT, "division_scope": TIKKON},
         {"recipient_email": CHATIVA_CONTACT, "division_scope": CHATIVA},
     ]
-    result = _comparison(tokens, [_finance_file("tikkon")])
+    result = _comparison(tokens, [_finance_file("tikkon", budgets=["גפן"])])
     finance = {i["label"]: i["received"] for i in result["items"] if i["kind"] == "finance"}
-    assert sorted(finance.values()) == [False, True]
+    # tikkon: גפן (received); חט"ב: גפן + תנופה, one Kesafim2000 file each (missing).
+    assert sorted(finance.values()) == [False, False, True]
     assert any("חטיבה עליונה" in label for label in finance) and any("חטיבת ביניים" in label for label in finance)
     assert result["all_received"] is False
 

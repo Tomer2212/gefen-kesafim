@@ -9,6 +9,7 @@ adopt it (create / reuse the org's private copy). Managers: move a copy into the
 import gzip
 import json
 import logging
+import os
 import shutil
 import tempfile
 import time
@@ -17,10 +18,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel
 
+import directory_missing
 import school_directory
+import support_mode
 from academic_years import DEFAULT_ACADEMIC_YEAR
 from auth import get_current_user
 from routers import schools_router
@@ -158,9 +161,17 @@ def get_directory_school(directory_id: str, user: Annotated[dict, Depends(get_cu
 
 
 @router.post("/schools/{directory_id}/adopt")
-def adopt_directory_school(directory_id: str, user: Annotated[dict, Depends(get_current_user)]):
+def adopt_directory_school(directory_id: str, user: Annotated[dict, Depends(get_current_user)],
+                           view: bool = False):
+    """`view`: opened from a browsing screen — in superadmin support mode only an existing copy
+    is returned, nothing is created (support_mode.py)."""
     db = get_admin_client()
     _require_enabled(db, user)
+    if view and support_mode.is_active():
+        school_id = school_directory.existing_copy_id(db, user["org_id"], directory_id)
+        if not school_id:
+            raise HTTPException(status_code=409, detail=support_mode.VIEW_ONLY_DETAIL)
+        return {"school_id": school_id, "created": False}
     try:
         return school_directory.adopt(db, user["org_id"], directory_id, user["id"])
     except LookupError:
@@ -412,6 +423,19 @@ def admin_link_org(org_id: str, user: Annotated[dict, Depends(get_current_user)]
     if not db.table("organizations").select("id").eq("id", org_id).execute().data:
         raise HTTPException(status_code=404, detail="הארגון לא נמצא")
     return school_directory.link_existing_org_schools(db, org_id, apply, user["id"])
+
+
+# ---------------------------------------------------------------------------
+# A card with a symbol the directory doesn't know → email support (directory_missing.py)
+# ---------------------------------------------------------------------------
+
+@router.post("/missing/process")
+def missing_process(request: Request):
+    """pg_cron `directory-missing-process` (every 10 min): alerts a dead worker or a failed send left."""
+    secret = os.getenv("CRON_SECRET", "")
+    if not secret or request.headers.get("X-Cron-Secret") != secret:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    return directory_missing.process_due(get_admin_client())
 
 
 @router.post("/org-import")

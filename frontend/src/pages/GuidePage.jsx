@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import axios from "axios";
 import Sidebar from "../components/Sidebar";
+import { DownloadGuide } from "../components/upload/FileDownloadGuide";
 
 function Logo() {
   const navigate = useNavigate();
@@ -31,6 +32,105 @@ function Logo() {
 }
 
 const FILES_CHECKLIST_PDF = "/guide/which-files-to-upload.pdf";
+
+// The same explanations the school sees on its upload page ("איך מורידים?"), one box per file.
+const FILE_GUIDE_SECTIONS = [
+  { key: "tikhnun", label: "קובץ אקסל תכנון תקציב (ממערכת הגפן)" },
+  { key: "gefen", label: "קובץ אקסל דיווח ביצוע (ממערכת הגפן)" },
+  { key: "kesafim2000", label: "קובץ אקסל פירוט הוצאות — כספים2000" },
+  { key: "payscool", label: "קובץ אקסל פירוט הוצאות — פייסקול" },
+  { key: "schoolcash", label: "קובץ אקסל פירוט הוצאות — סקולקאש" },
+];
+
+function FileGuides() {
+  const [openKey, setOpenKey] = useState(null);
+  return (
+    <div className="flex flex-col gap-3 text-right">
+      <p className="text-sm text-slate-600">
+        לבדיקה צריך שלושה קובצי אקסל: תכנון תקציב ודיווח ביצוע ממערכת הגפן, ופירוט הוצאות מתוכנת הכספים.
+        מעלים את הקבצים המקוריים, כפי שהורדו, ללא שינויים.
+      </p>
+      {FILE_GUIDE_SECTIONS.map(s => {
+        const isOpen = openKey === s.key;
+        return (
+          <div key={s.key} className="glass-card rounded-2xl px-5 py-4">
+            <button
+              onClick={() => setOpenKey(isOpen ? null : s.key)}
+              aria-expanded={isOpen}
+              aria-controls={`file-guide-${s.key}`}
+              className="w-full flex items-center justify-between text-sm text-slate-800"
+              style={{ fontWeight: 700, background: "none", border: "none", cursor: "pointer" }}
+            >
+              <span>{s.label}</span>
+              <span aria-hidden="true">{isOpen ? "▲" : "▼"}</span>
+            </button>
+            {isOpen && (
+              <div id={`file-guide-${s.key}`} className="mt-3">
+                <DownloadGuide guideKey={s.key} />
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function FilesChecklistPdf() {
+  return (
+    <>
+      <div className="mb-4 anim-fade-up flex items-center justify-between flex-wrap gap-2">
+        <div className="text-right">
+          <h2 className="text-base font-800 text-slate-700" style={{ fontWeight: 800 }}>אילו קבצים צריך להעלות לביצוע תקין של בדיקה</h2>
+        </div>
+        <a
+          href={FILES_CHECKLIST_PDF}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-xs font-700 text-blue-600 hover:underline"
+          style={{ fontWeight: 700 }}
+        >
+          פתיחה בכרטיסייה נפרדת
+        </a>
+      </div>
+
+      <div className="glass-card rounded-2xl overflow-hidden anim-fade-up" style={{ height: "80vh" }}>
+        <iframe
+          src={`${FILES_CHECKLIST_PDF}#toolbar=0&navpanes=0&view=FitH`}
+          title="אילו קבצים צריך להעלות לביצוע תקין של בדיקה"
+          className="w-full h-full"
+          style={{ border: "none" }}
+        />
+      </div>
+    </>
+  );
+}
+
+// Which version the org sees is decided by the server (training_videos_router.PDF_FILES_GUIDE_ORG_IDS);
+// a failed answer keeps the PDF — the version nobody was moved off.
+function FilesSection() {
+  const [mode, setMode] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    axios.get("/training-videos/files-guide")
+      .then(res => { if (!cancelled) setMode(res.data?.mode === "guides" ? "guides" : "pdf"); })
+      .catch(() => { if (!cancelled) setMode("pdf"); });
+    return () => { cancelled = true; };
+  }, []);
+
+  if (!mode) {
+    return <div role="status" aria-label="טוען הדרכה" className="text-sm text-slate-400">טוען...</div>;
+  }
+  if (mode === "pdf") return <FilesChecklistPdf />;
+  return (
+    <div className="anim-fade-up">
+      <h2 className="text-base font-800 text-slate-700 mb-3 text-right" style={{ fontWeight: 800 }}>
+        איך מורידים את הקבצים לבדיקה
+      </h2>
+      <FileGuides />
+    </div>
+  );
+}
 
 function TrainingVideos() {
   const [videos, setVideos] = useState([]);
@@ -116,31 +216,7 @@ export default function GuidePage() {
 
         <TrainingVideos />
 
-        {/* Section heading */}
-        <div className="mb-4 anim-fade-up flex items-center justify-between flex-wrap gap-2">
-          <div className="text-right">
-            <h2 className="text-base font-800 text-slate-700" style={{ fontWeight: 800 }}>אילו קבצים צריך להעלות לביצוע תקין של בדיקה</h2>
-          </div>
-          <a
-            href={FILES_CHECKLIST_PDF}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-xs font-700 text-blue-600 hover:underline"
-            style={{ fontWeight: 700 }}
-          >
-            פתיחה בכרטיסייה נפרדת
-          </a>
-        </div>
-
-        {/* PDF guide */}
-        <div className="glass-card rounded-2xl overflow-hidden anim-fade-up" style={{ height: "80vh" }}>
-          <iframe
-            src={`${FILES_CHECKLIST_PDF}#toolbar=0&navpanes=0&view=FitH`}
-            title="אילו קבצים צריך להעלות לביצוע תקין של בדיקה"
-            className="w-full h-full"
-            style={{ border: "none" }}
-          />
-        </div>
+        <FilesSection />
 
         <div className="flex justify-center mt-8">
           <button onClick={() => navigate("/")} className="btn-blue px-8 py-2.5 text-sm">

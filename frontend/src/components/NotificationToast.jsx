@@ -21,6 +21,8 @@ const TYPE_ICONS = {
   unknown_report_code:      "🔢",
   personal_note_reminder:   "📝",
   attendance_missing_daily: "🕒",
+  error_report:             "🛟",
+  error_resolved:           "✅",
 };
 
 function Toast({ notif, onDismiss }) {

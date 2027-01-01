@@ -189,6 +189,9 @@ function BatchCard({ schoolId, batch, onChanged }) {
           : batch.missing_items.length > 0 && (
             <p className="text-red-800"><span className="font-semibold">חסרים: </span>{batch.missing_items.join(" · ")}</p>
           )}
+        {(batch.no_expenses_items || []).length > 0 && (
+          <p className="text-slate-700"><span className="font-semibold">בית הספר סימן שאין הוצאות: </span>{batch.no_expenses_items.join(" · ")}</p>
+        )}
       </div>
 
       {notice && (

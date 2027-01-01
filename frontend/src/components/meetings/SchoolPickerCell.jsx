@@ -141,7 +141,7 @@ export function SchoolResultsList({ schools, query, setQuery, pendingId, setPend
     ...(directory.met || []).map(w => ({ key: `s:${w.id}`, schoolId: w.id, name: w.name, symbol: w.symbol, city: w.city, met: true })),
     ...directory.items.map(i => ({
       key: i.school_id ? `s:${i.school_id}` : `d:${i.directory_id}`, schoolId: i.school_id, directoryId: i.directory_id,
-      name: i.name, symbol: i.symbol, city: i.city, tag: i.tag,
+      name: i.name, symbol: i.symbol, city: i.city, tag: i.tag, kind: i.institution_kind,
     })),
   ].filter((o, idx, arr) => !(o.schoolId && clientIds.has(o.schoolId)) && arr.findIndex(x => x.key === o.key) === idx) : [];
 
@@ -245,6 +245,7 @@ export function SchoolResultsList({ schools, query, setQuery, pendingId, setPend
                   ? <span className={`${badgeCls} text-emerald-700 bg-emerald-50 border-emerald-200`}>{addMode ? "כבר לקוח" : "לקוח"}</span>
                   : <span className={`${badgeCls} text-slate-500 bg-slate-50 border-slate-200`}>מהמאגר</span>}
                 {(o.met || o.tag === "met") && <span className={`${badgeCls} text-blue-700 bg-blue-50 border-blue-200`}>היו פגישות</span>}
+                {o.kind && <span className={`${badgeCls} text-slate-500 bg-slate-50 border-slate-200`}>{o.kind}</span>}
               </label>
             ))}
             {searchDirectory && !directory.loading && directory.total > DIRECTORY_PAGE_SIZE && (

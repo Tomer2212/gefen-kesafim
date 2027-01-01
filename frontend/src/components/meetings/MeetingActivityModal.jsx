@@ -100,6 +100,8 @@ function actionLabel(ev, profiles, tasks) {
         return `${owners} הוסר/ה כיועץ מבצע — הפגישה נמחקה מיומן ה-Outlook`;
       }
       return "הסיר את עצמו כיועץ מבצע";
+    case "call_attached":     return `צורפה לפגישה שיחה של משתמש אחר${meta.contact_name ? ` (עם ${meta.contact_name})` : ""}`;
+    case "call_detached":     return `הוצאה מהפגישה שיחה של משתמש אחר${meta.contact_name ? ` (עם ${meta.contact_name})` : ""}`;
     case "merged_into":       return "אוחדה לתוכה פגישה נוספת";
     case "confirmed_separate": return "אושרה כפגישה נפרדת";
     case "deleted":           return meta.merged_into ? "אוחדה לתוך פגישה קיימת" : "מחיקת הפגישה";

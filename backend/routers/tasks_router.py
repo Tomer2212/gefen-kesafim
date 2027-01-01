@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import tempfile
+import contextvars
 import threading
 import time
 import urllib.parse
@@ -4582,7 +4583,9 @@ def _send_in_background(task: dict, org_id: str, school_ids: list[str],
             except Exception as exc:
                 logger.warning("_send_in_background: status recompute failed (non-fatal): %s", exc)
 
-    threading.Thread(target=run, name=f"task-send-{task.get('id')}", daemon=True).start()
+    # copy_context: a send started in support mode stays in it (support_mode.py — who / what may be sent).
+    threading.Thread(target=contextvars.copy_context().run, args=(run,),
+                     name=f"task-send-{task.get('id')}", daemon=True).start()
 
 
 @router.post("/{task_id}/send")
@@ -5473,6 +5476,15 @@ def recompute_tasks_progress(request: Request):
             logger.info("recompute_tasks_progress: note email bounce checks %s", bounces)
     except Exception as exc:
         logger.warning("recompute_tasks_progress: note email bounce checks failed (non-fatal): %s", exc)
+    # Error reports to support (error_reports.py): pending emails a dead worker never sent +
+    # the hourly summary of repeated errors — non-fatal.
+    try:
+        import error_reports
+        errors = error_reports.run_periodic(get_admin_client())
+        if errors.get("flushed") or errors.get("digest_groups"):
+            logger.info("recompute_tasks_progress: error reports %s", errors)
+    except Exception as exc:
+        logger.warning("recompute_tasks_progress: error reports failed (non-fatal): %s", exc)
     # The daily "היצע מול ביקוש" check of active rounds (round_capacity_daily.py; Sun–Thu 07:00–08:00,
     # a few rounds a tick) — non-fatal.
     try:

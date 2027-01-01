@@ -230,6 +230,12 @@ def _interrupt_if_stale(run_id: str, run: dict) -> tuple[dict, bool]:
         return run, False
     if claimed:
         logger.warning("run %s stalled at %s since %s — marked %s", run_id, run.get("status"), run.get("_updated_at"), new_status)
+        if new_status == "interrupted":
+            try:
+                import error_reports
+                error_reports.report_check_failure(run_id, run, kind="check_interrupted")
+            except Exception as exc:
+                logger.warning("interrupted run report failed for %s (non-fatal): %s", run_id, exc)
     return {**run, "status": new_status}, bool(claimed)
 
 
@@ -434,7 +440,7 @@ async def upload(
     # ownership check — see _require_run_access.
     _update_run(run_id, {
         "status": "processing",
-        "_school_ctx": {"school_id": school_id},
+        "_school_ctx": {"school_id": school_id, "user_id": user["id"]},
         "stored_file_paths": stored or None,
         "_rerun": _upload_rerun_args(len(saved), gefen_account_id, update_log_id, academic_year, acknowledged_roles),
     })
@@ -565,7 +571,7 @@ async def add_file_to_check(
     stored = await run_in_threadpool(_upload_files_to_storage, all_paths, run_id)
     _update_run(run_id, {
         "status": "processing",
-        "_school_ctx": {"school_id": log["school_id"]},
+        "_school_ctx": {"school_id": log["school_id"], "user_id": user["id"]},
         "stored_file_paths": stored or None,
         "_rerun": _upload_rerun_args(len(all_paths), log.get("gefen_account_id"), log_id, log.get("academic_year"), acknowledged_roles),
     })
@@ -677,7 +683,7 @@ def _start_uploaded_files_check(db, school_id: str, uploaded_files: list[dict], 
 
     _update_run(run_id, {
         "status": "processing",
-        "_school_ctx": {"school_id": school_id},
+        "_school_ctx": {"school_id": school_id, "user_id": user_id},
         "_rerun": rerun,
     })
     background_tasks.add_task(
@@ -871,7 +877,7 @@ def _restart_run(run: dict, user_id: str, background_tasks: BackgroundTasks, aut
         raise HTTPException(status_code=500, detail="שגיאה בהורדת הקבצים המקוריים")
     _update_run(new_run_id, {
         "status": "processing",
-        "_school_ctx": {"school_id": school_id},
+        "_school_ctx": {"school_id": school_id, "user_id": user_id},
         "stored_file_paths": stored,
         "_rerun": args,
     })
@@ -1141,6 +1147,23 @@ def _merge_unknown_codes(code_lists: list[list]) -> list:
             entry["finance_rows"] += c.get("finance_rows", 0)
             entry["description"] = entry.get("description") or c.get("description", "")
     return sorted(merged.values(), key=lambda e: e["code"])
+
+
+_HEBREW = re.compile(r"[֐-׿]")
+
+
+def _report_check_failure(run_id: str, user_id: str, school_id: str | None, gefen_account_id: str | None,
+                          academic_year: str | None, stored_file_paths: list[dict] | None, error: str, tb: str) -> None:
+    """Tells support about a check that failed (error_reports.py). Never fails anything."""
+    try:
+        import error_reports
+        error_reports.report_check_failure(
+            run_id, {"stored_file_paths": stored_file_paths or [], "_school_ctx": {"school_id": school_id}},
+            kind="check_failed", user_id=user_id, school_id=school_id, academic_year=academic_year,
+            gefen_account_id=gefen_account_id, error=error, traceback_text=tb,
+        )
+    except Exception as exc:
+        logger.warning("check failure report failed for run %s (non-fatal): %s", run_id, exc)
 
 
 def _alert_unknown_codes_safely(run_id: str, codes: list, user_id: str, school_id: str | None,
@@ -4760,10 +4783,17 @@ def _process(run_id: str, paths: list[Path], run_dir: Path, user_id: str = "", s
     except ValueError as exc:
         logger.error("Run %s validation error: %s", run_id, exc)
         _update_run(run_id, {"status": "error", "error": str(exc)})
+        # A message written for the user (Hebrew: wrong files) is not a fault; a parser's own
+        # error (English, from logic/) is.
+        if not _HEBREW.search(str(exc)):
+            _report_check_failure(run_id, user_id, school_id, gefen_account_id, academic_year, stored_file_paths,
+                                  str(exc), traceback.format_exc())
     except Exception as exc:
         tb = traceback.format_exc()
         logger.error("Run %s unexpected error:\n%s", run_id, tb)
         _update_run(run_id, {"status": "error", "error": f"שגיאה פנימית: {exc}", "traceback": tb})
+        _report_check_failure(run_id, user_id, school_id, gefen_account_id, academic_year, stored_file_paths,
+                              f"שגיאה פנימית: {exc}", tb)
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
 

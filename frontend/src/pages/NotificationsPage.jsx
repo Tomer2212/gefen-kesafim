@@ -73,12 +73,15 @@ const TYPE_ICON = {
   temp_access_granted:      "🔓",
   temp_access_expired:      "🔒",
   call_contact_ambiguous:   "📞",
+  meeting_call_question:    "📞",
   voicenter_unknown_call:   "📞",
   voicenter_rep_unmapped:   "☎️",
   platform_usage_alert:     "📊",
   unknown_report_code:      "🔢",
   personal_note_reminder:   "📝",
   attendance_missing_daily: "🕒",
+  error_report:             "🛟",
+  error_resolved:           "✅",
 };
 
 // Field labels / value formatting live in components/schoolFieldLabels.js (shared with the
@@ -370,6 +373,19 @@ function SettingsModal({ onClose, role }) {
             <p className="text-xs text-slate-500 leading-snug">קופצת בבוקר רק אם הארגון הפעיל אותה ורק כשחסרים ימים.</p>
           </div>
 
+          {/* The "ספר לנו מה קרה" window after an error (ErrorReportPopup.jsx) — this user only. */}
+          <div className="flex flex-col gap-1">
+            <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">🛟 תקלות</h3>
+            <PrefToggle
+              label="חלון 'ספר לנו מה קרה' כשיש תקלה"
+              prefKey="show_error_popup"
+              prefs={prefs}
+              saving={saving}
+              savePrefs={savePrefs}
+            />
+            <p className="text-xs text-slate-500 leading-snug">גם כשהחלון כבוי, פרטי התקלה מגיעים לצוות התמיכה אוטומטית.</p>
+          </div>
+
           {/* Calendar sync email override */}
           {syncEmail !== null && (
             <div className="flex flex-col gap-2">
@@ -536,7 +552,10 @@ function MeetingFilesArrivedDetail({ meetingId, schoolId, academicYear }) {
             <span aria-hidden="true" className={item.received ? "text-green-600" : "text-red-500"}>
               {item.received ? "✓" : "✗"}
             </span>
-            <span className={item.received ? "text-slate-500" : "text-slate-700"}>{item.label}</span>
+            <span className={item.received ? "text-slate-500" : "text-slate-700"}>
+              {item.label}
+              {item.no_expenses && <span className="text-xs text-slate-500"> (בית הספר סימן שאין הוצאות)</span>}
+            </span>
           </li>
         ))}
       </ul>
@@ -580,7 +599,7 @@ function MeetingFilesArrivedDetail({ meetingId, schoolId, academicYear }) {
 function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDeleteApproved, onContactChangeMeetings, onContactChangeWarning, role }) {
   const navigate = useNavigate();
   const { openTask } = useTasks();
-  const { addCallAttribReminder } = useMeetingReminders();
+  const { addCallAttribReminder, addMeetingCallQuestionReminder } = useMeetingReminders();
   const { openMeetingNotes } = useMeetingNotes();
   const icon      = TYPE_ICON[notif.type] || "🔔";
   const data      = notif.data || {};
@@ -631,6 +650,7 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
   const [reviewNote, setReviewNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [callResolveError, setCallResolveError] = useState("");
+  const [reviewError, setReviewError] = useState("");
   const [resolvedSchoolId, setResolvedSchoolId] = useState(null);
   const [fieldDecisions, setFieldDecisions] = useState({});  // { [fieldKey]: "pending" | "approved" | "rejected" }
   // Initialize from DB status so remounting after navigation shows the correct state
@@ -680,6 +700,21 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
         call_time: data.call_time,
       });
       if (isUnread) onRead(notif.id);
+    } else if (notif.type === "meeting_call_question" && data.question_id) {
+      // "השיחה שלך קשורה לפגישה של X?" — reopens the same popup with the question's live state.
+      try {
+        const res = await axios.get(`/schools/meetings/call-questions/${data.question_id}`);
+        const q = res.data?.question;
+        if (q?.status === "pending" && q.candidates?.length) {
+          try { sessionStorage.removeItem(`meeting-call-q-${q.id}`); } catch {}
+          addMeetingCallQuestionReminder(q);
+        } else if (data.school_id) {
+          navigate(`/school/${data.school_id}?tab=meetings`);
+        }
+      } catch {
+        if (data.school_id) navigate(`/school/${data.school_id}?tab=meetings`);
+      }
+      if (isUnread) onRead(notif.id);
     } else if (isNoteReminder) {
       navigate(noteReminderLink(notif));
     } else if ((notif.type === "mention" || notif.type === "note_email_bounced") && data.meeting_id) {
@@ -708,6 +743,7 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
 
   async function handleReview(status, approvedFields = null, contactDecisions = null) {
     if (submitting || reviewed) return;
+    setReviewError("");
     const schoolId = notif.school_id || data.school_id;
     // Approving takes a contact's email off the card while they're still invited to a future
     // meeting → ask first; "ביטול שינויים" leaves the request pending.
@@ -745,7 +781,11 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
         onReload();
       }, 2500);
     } catch (err) {
-      if (err.response?.status === 400) {
+      const detail = err.response?.data?.detail;
+      if (detail?.code === "symbol_taken") {
+        // Nothing was applied — the request stays pending.
+        setReviewError(`${detail.message}. שום דבר לא נשמר. אפשר לאשר את שאר השדות בלי סמל המוסד, או לדחות את הבקשה. אם שני הכרטיסים הם של אותו בית ספר — פנו לתמיכה ונאחד אותם.`);
+      } else if (err.response?.status === 400) {
         // Request was already processed (e.g. race condition or double-click)
         setReviewed("already_done");
         setTimeout(() => { onToggle(notif.id); onReload(); }, 2500);
@@ -984,6 +1024,7 @@ function NotificationRow({ notif, isExpanded, onToggle, onRead, onReload, onDele
                     />
                   </div>
                 )}
+                {reviewError && <p role="alert" className="text-sm text-red-600">{reviewError}</p>}
                 <div className="flex gap-2 justify-center">
                   <button
                     className="btn-green-light text-sm flex-1 py-2 disabled:opacity-50"

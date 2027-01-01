@@ -73,6 +73,10 @@ def register_session(
     same physical browser can be used by several different accounts over time
     (shared computer, account switching), so each gets its own row, keyed by
     the row's own server-generated id. See user_sessions_device_user_unique."""
+    if user.get("support_mode"):
+        # Superadmin support mode: their connection belongs to their own org — writing it here
+        # would list them in the client org's "חיבורים" tab.
+        return {"ok": True}
     for attempt in range(2):
         try:
             db = get_admin_client()

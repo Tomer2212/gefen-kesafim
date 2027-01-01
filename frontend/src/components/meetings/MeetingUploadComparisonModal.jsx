@@ -68,7 +68,10 @@ export default function MeetingUploadComparisonModal({ meetingId, onClose, onChe
                   <span aria-hidden="true" className={item.received ? "text-green-600" : "text-red-500"}>
                     {item.received ? "✓" : "✗"}
                   </span>
-                  <span className={item.received ? "text-slate-700" : "text-slate-500"}>{item.label}</span>
+                  <span className={item.received ? "text-slate-700" : "text-slate-500"}>
+                    {item.label}
+                    {item.no_expenses && <span className="text-xs text-slate-500"> (בית הספר סימן שאין הוצאות)</span>}
+                  </span>
                 </li>
               ))}
             </ul>

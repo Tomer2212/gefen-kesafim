@@ -19,13 +19,20 @@ from supabase_client import get_admin_client, reset_admin_client
 from academic_years import DEFAULT_ACADEMIC_YEAR, get_academic_year_date_range, resolve_requested_upload_years
 from meeting_upload_logic import (
     DIVISION_LABELS,
+    HOW_TO_DOWNLOAD_NOTE,
     UPLOAD_TOKEN_GRACE_DAYS,
     build_upload_checklist,
+    can_mark_no_expenses,
     compute_upload_comparison,
+    email_lines,
+    fetch_no_expenses,
     file_divisions,
     file_matches_scope,
     file_type_label,
+    files_list_email_html,
     get_or_create_upload_token,
+    item_key,
+    public_items,
     reusable_finance_file,
 )
 from email_resend import send_resend_email
@@ -48,6 +55,9 @@ from routers.analyze_router import (
     _entry_severity,
     _finance_budget_scoped,
     _kesafim_is_unreadable_binary,
+    _kesafim_declared_budget_raw,
+    _read_kesafim_rows,
+    _KNOWN_BUDGET_NAMES,
 )
 from routers.schools_router import (
     _create_notifications,
@@ -90,7 +100,21 @@ def _classify_uploaded_file(path: Path, academic_year: str | None = None) -> dic
             logger.warning("meeting-upload: plan roster extraction failed for %s: %s", path.name, exc)
     elif kind in ("kesafim2000", "payscool", "schoolcash"):
         division_type = _detect_finance_division(path, kind, academic_year)
+        if kind == "kesafim2000":
+            budgets = _kesafim_file_budgets(path)
     return {"identified_type": kind, "division_type": division_type, "budgets": budgets}
+
+
+def _kesafim_file_budgets(path: Path) -> list[str]:
+    """The budget a Kesafim2000 export was filtered by (one per file), so the checklist can tell
+    which budget's file arrived. [] = couldn't tell (e.g. an empty export) — final, never retried."""
+    try:
+        raw = _kesafim_declared_budget_raw(_read_kesafim_rows(str(path)))
+        name = normalize_budget_name(raw) if raw else None
+        return [name] if name in _KNOWN_BUDGET_NAMES else []
+    except Exception as exc:
+        logger.warning("meeting-upload: kesafim budget detection failed for %s: %s", path.name, exc)
+        return []
 
 
 def _year_validation_result(entry: dict, expected_year: str) -> dict:
@@ -103,6 +127,14 @@ def _year_validation_result(entry: dict, expected_year: str) -> dict:
     else:
         message = f"לא ניתן לזהות שהקובץ שייך לשנת הלימודים {expected_year}."
     return {"severity": severity, "message": message, "status": entry["status"], "detected_academic_year": detected}
+
+
+# A finance file not downloaded by budget, said the way the school can fix it in its own software.
+UNSCOPED_FINANCE_MESSAGES = {
+    "kesafim2000": "הקובץ הורד מכספים2000 בלי סינון לפי סוג תקציב. יש להוריד אותו מחדש, בנפרד לכל סוג תקציב.",
+    "payscool": 'הקובץ לא הורד מפייסקול לפי סוג תקציב. יש להוריד אותו מחדש אחרי סימון "קבץ לפי סוג תקציב".',
+    "schoolcash": "הקובץ לא הורד מסקולקאש לפי סוג תקציב. יש להוריד אותו מחדש, לפי סוג תקציב.",
+}
 
 
 def _validate_uploaded_file(path: Path, kind: str, expected_year: str, expected_symbol: str | None) -> dict:
@@ -128,7 +160,7 @@ def _validate_uploaded_file(path: Path, kind: str, expected_year: str, expected_
         if kind == "kesafim2000" and _kesafim_is_unreadable_binary(path):
             return blocked("unreadable_raw_file", "קובץ הכספים אינו קריא — ודאו שהוא הורד בצורתו המקורית מהמערכת, ללא שינויים.")
         if not _finance_budget_scoped([path], kind):
-            return blocked("unscoped_budget", "קובץ הכספים כללי ואינו ממוקד לפי תקציב/חטיבה — יש להוריד קובץ ממוקד מתוכנת הכספים.")
+            return blocked("unscoped_budget", UNSCOPED_FINANCE_MESSAGES.get(kind, UNSCOPED_FINANCE_MESSAGES["schoolcash"]))
         return _year_validation_result(_dated_file_entry(kind, [path.name], _read_finance_invoice_dates([path], kind)), expected_year)
     # An unidentified file can never take part in a check — _classify_files() would fail the
     # whole run on it.
@@ -441,12 +473,13 @@ def get_meeting_upload_checklist(token: str):
     ).eq("meeting_id", meeting_id).order("uploaded_at").execute()
     all_uploaded = files_res.data or []
     division_scope = token_row.get("division_scope")
+    no_expenses = fetch_no_expenses(db, "meeting", meeting_id)
 
     years_out = []
     for year in upload_years:
         checklist = build_upload_checklist(db, school, year, division_scope)
         uploaded_for_year = [f for f in all_uploaded if f.get("academic_year") == year]
-        comparison = compute_upload_comparison(checklist, uploaded_for_year)
+        comparison = compute_upload_comparison(checklist, uploaded_for_year, no_expenses.get(year))
         # budgets is None (not yet attempted) vs [] (attempted, found nothing — final) —
         # only None means the background reclassification task might still improve this,
         # so the frontend keeps polling while any gefen file is still in that state. That task
@@ -460,9 +493,8 @@ def get_meeting_upload_checklist(token: str):
         years_out.append({
             "academic_year": year,
             "date_range_label": _year_date_range_label(year),
-            "items": [{"label": i["label"], "received": i["received"]} for i in comparison["items"]],
+            "items": public_items(comparison, checklist.get("multi_division", False)),
             "all_received": comparison["all_received"],
-            "no_baseline_this_year": checklist["no_baseline_this_year"],
             "already_uploaded": [{"original_filename": f["original_filename"]} for f in uploaded_for_year if file_matches_scope(f, division_scope)],
             "gefen_budgets_pending": gefen_budgets_pending,
         })
@@ -525,7 +557,9 @@ async def upload_meeting_files(
         all_files_res = db.table("meeting_upload_files").select(
             "identified_type, division_type, covers_divisions, budgets"
         ).eq("meeting_id", meeting_id).eq("academic_year", academic_year).execute()
-        comparison = compute_upload_comparison(checklist, all_files_res.data or [])
+        comparison = compute_upload_comparison(
+            checklist, all_files_res.data or [], fetch_no_expenses(db, "meeting", meeting_id, academic_year).get(academic_year),
+        )
     except Exception as exc:
         logger.warning("meeting-upload: checklist comparison failed (non-fatal): %s", exc)
 
@@ -558,6 +592,38 @@ async def upload_meeting_files(
         "all_received": comparison["all_received"],
         "gefen_division_unclear": comparison.get("gefen_division_unclear", False),
     }
+
+
+class NoExpensesIn(BaseModel):
+    academic_year: str
+    item_key: str
+    marked: bool = True
+
+
+def set_no_expenses(db, source: str, ref_id: str, academic_year: str, items: list[dict], body: NoExpensesIn, token_id: str | None) -> None:
+    """Marks / unmarks "אין הוצאות בתקציב זה" for one item of the link's own list. The key comes
+    from a public page, so it must name a markable item of that list."""
+    if not any(item_key(i) == body.item_key and can_mark_no_expenses(i) for i in items):
+        raise HTTPException(status_code=400, detail="לא ניתן לסמן קובץ זה")
+    if not body.marked:
+        (db.table("upload_no_expenses").delete().eq("source", source).eq("ref_id", ref_id)
+         .eq("academic_year", academic_year).eq("item_key", body.item_key).execute())
+        return
+    db.table("upload_no_expenses").upsert({
+        "source": source, "ref_id": ref_id, "academic_year": academic_year,
+        "item_key": body.item_key, "token_id": token_id,
+    }, on_conflict="source,ref_id,academic_year,item_key", ignore_duplicates=True).execute()
+
+
+@router.post("/public/meeting-upload/{token}/no-expenses")
+def mark_meeting_no_expenses(token: str, body: NoExpensesIn):
+    token_row, meeting, school = _load_upload_context(token)
+    if body.academic_year not in resolve_requested_upload_years(meeting):
+        raise HTTPException(status_code=400, detail="שנת לימודים לא תקינה עבור פגישה זו")
+    db = get_admin_client()
+    checklist = build_upload_checklist(db, school, body.academic_year, token_row.get("division_scope"))
+    set_no_expenses(db, "meeting", token_row["meeting_id"], body.academic_year, checklist["items"], body, token_row["id"])
+    return {"ok": True}
 
 
 def _notify_advisors_files_arrived(db, meeting_id: str, school_id: str, secretary_name: str, school_name: str, meeting_date: str, academic_year: str | None = None):
@@ -597,12 +663,13 @@ def _meeting_upload_comparison(db, meeting_id: str, school: dict, year: str) -> 
         .eq("meeting_id", meeting_id).eq("academic_year", year).execute().data or []
     )
     scopes = _recipient_scopes(db, meeting_id)
+    no_expenses = fetch_no_expenses(db, "meeting", meeting_id, year).get(year)
     distinct_scopes = sorted({tuple(s) for s in scopes.values() if s})
     if not distinct_scopes or not all(scopes.values()):
-        return compute_upload_comparison(build_upload_checklist(db, school, year), files)
+        return compute_upload_comparison(build_upload_checklist(db, school, year), files, no_expenses)
 
     comparisons = [
-        (scope, compute_upload_comparison(build_upload_checklist(db, school, year, list(scope)), files))
+        (scope, compute_upload_comparison(build_upload_checklist(db, school, year, list(scope)), files, no_expenses))
         for scope in distinct_scopes
     ]
     items = []
@@ -718,6 +785,7 @@ def _build_uploads_summary(db, meeting: dict, school: dict, division_scope: list
         f["academic_year"] = f.get("academic_year") or upload_years[0]
     # A year with files but no longer requested (the meeting's date moved) still shows its files.
     extra_years = sorted({f["academic_year"] for f in files} - set(upload_years))
+    no_expenses = fetch_no_expenses(db, "meeting", meeting["id"])
 
     years = []
     for year in upload_years + extra_years:
@@ -726,8 +794,10 @@ def _build_uploads_summary(db, meeting: dict, school: dict, division_scope: list
         if year not in upload_years and not visible_files:
             continue
         missing = []
+        marked_no_expenses = []
         if year in upload_years:
-            comparison = compute_upload_comparison(build_upload_checklist(db, school, year, division_scope), year_files)
+            comparison = compute_upload_comparison(build_upload_checklist(db, school, year, division_scope), year_files, no_expenses.get(year))
+            marked_no_expenses = [i["label"] for i in comparison["items"] if i.get("no_expenses")]
             for item in comparison["items"]:
                 if item["received"]:
                     continue
@@ -753,6 +823,8 @@ def _build_uploads_summary(db, meeting: dict, school: dict, division_scope: list
                 "advisor_confirmed": bool(f.get("covers_divisions")),
             } for f in visible_files],
             "missing": missing,
+            # Files the school said it has no expenses for — shown to the advisor, never asked again.
+            "no_expenses": marked_no_expenses,
         })
     return {"years": years, "all_received": not any(y["missing"] for y in years)}
 
@@ -890,16 +962,20 @@ class RequestMissingFilesIn(BaseModel):
     recipient_email: str | None = None  # None = every recipient of the meeting's file request
 
 
-def _missing_items_for_scope(db, meeting_id: str, school: dict, upload_years: list[str], division_scope: list[str] | None) -> list[str]:
+def _missing_items_for_scope(db, meeting_id: str, school: dict, upload_years: list[str],
+                             division_scope: list[str] | None) -> list[tuple[str, str | None]]:
+    """[(label, hint)] of what is still missing — the label is also what is logged."""
     multi_year = len(upload_years) > 1
+    no_expenses = fetch_no_expenses(db, "meeting", meeting_id)
     missing_items = []
     for year in upload_years:
         checklist = build_upload_checklist(db, school, year, division_scope)
         files_res = db.table("meeting_upload_files").select("identified_type, division_type, covers_divisions, budgets").eq("meeting_id", meeting_id).eq("academic_year", year).execute()
-        comparison = compute_upload_comparison(checklist, files_res.data or [])
+        comparison = compute_upload_comparison(checklist, files_res.data or [], no_expenses.get(year))
+        missing = [i for i in comparison["items"] if not i["received"]]
         missing_items += [
-            (f'{i["label"]} — {year}' if multi_year else i["label"])
-            for i in comparison["items"] if not i["received"]
+            (f"{label} — {year}" if multi_year else label, hint)
+            for label, hint in email_lines(missing, checklist.get("multi_division", False))
         ]
     return missing_items
 
@@ -941,7 +1017,7 @@ def request_missing_files(meeting_id: str, user: Annotated[dict, Depends(get_cur
 
     # Each recipient is asked only for what's still missing in their own divisions.
     scopes = _recipient_scopes(db, meeting_id)
-    missing_by_scope: dict[tuple, list[str]] = {}
+    missing_by_scope: dict[tuple, list[tuple[str, str | None]]] = {}
     requests = []
     for p in recipients:
         scope = scopes.get(p["email"].lower())
@@ -981,17 +1057,18 @@ def request_missing_files(meeting_id: str, user: Annotated[dict, Depends(get_cur
             logger.warning("request_missing_files: upload link failed for %s: %s", email_addr, exc)
             continue
         upload_url = f"{os.getenv('APP_URL', '')}/upload/{token}"
-        items_html = "".join(f"<li>{item}</li>" for item in missing_items)
+        items_html = files_list_email_html(missing_items)
         # With several years each missing item already names its own year.
         year_html = "" if multi_year else f"<p><b>הקבצים נדרשים עבור שנת הלימודים {upload_years[0]}.</b></p>"
         html = f"""
 <html><body dir="rtl" style="font-family: Arial, sans-serif; font-size: 14px; color: #1e293b;">
 <p>שלום,</p>
 <p>קיבלנו חלק מהקבצים לפגישה הקרובה בבית הספר <b>{official_school_name}</b> — תודה!
-מתברר שעדיין חסרים הקבצים הבאים:</p>
-<ul>{items_html}</ul>
+מתברר שעדיין חסרים קבצי האקסל הבאים:</p>
+{items_html}
 {year_html}
 <p>נשמח אם תוכלו להעלות רק את אלה בקישור: <a href="{upload_url}">{upload_url}</a></p>
+<p style="font-size: 13px; color: #64748b;">{HOW_TO_DOWNLOAD_NOTE}</p>
 </body></html>"""
         status, error = "sent", None
         tracked_html, open_token = add_open_pixel(html)
@@ -1014,7 +1091,7 @@ def request_missing_files(meeting_id: str, user: Annotated[dict, Depends(get_cur
                 "subject": subject,
                 "body_html": html,
                 "open_token": open_token,
-                "missing_items": missing_items,
+                "missing_items": [label for label, _hint in missing_items],
                 "status": status,
                 "error_message": error,
                 "sent_by": user["id"],
@@ -1022,5 +1099,5 @@ def request_missing_files(meeting_id: str, user: Annotated[dict, Depends(get_cur
         except Exception as exc:
             logger.error("request_missing_files: failed to log follow-up for %s: %s", email_addr, exc)
 
-    all_missing = list(dict.fromkeys(item for _p, _scope, items in requests for item in items))
+    all_missing = list(dict.fromkeys(label for _p, _scope, items in requests for label, _hint in items))
     return {"ok": True, "sent": sent, "failed": failed_count, "missing_items": all_missing}
