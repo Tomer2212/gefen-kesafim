@@ -82,6 +82,7 @@ import { CLIENT_STATUS_OPTIONS, CONTACT_FIELD_COLUMNS, FINANCE_SOFTWARE_OPTIONS,
   accountsLabel, contactText, financeSoftwareDisplay, optionLabel } from "../components/admin/schoolFieldColumns";
 import { FOUNDED_YEAR_ERROR, PROFILE_FIELD_KEYS, PROFILE_OTHER, PROFILE_SELECT_FIELDS, PROFILE_SELECT_KEYS, foundedYearForApi, isValidFoundedYear, profileFieldLabel, profileOptions } from "../constants/schoolProfileFields";
 import { GRADE_LEVEL_OPTIONS, GRADE_ORDER } from "../constants/gradeLevels";
+import UserImportPreviewModal from "../components/UserImportPreviewModal";
 import { SERVICE_TYPE_TABS, SECTOR_OPTIONS, activeServiceTypes, WEEKDAY_OPTIONS, STUDY_DAY_OPTIONS, SUPERVISION_OPTIONS, USER_IMPORT_FIELD_CONFIG, normalizeRole } from "../components/schoolImport/schoolImportConfig";
 
 // Tags school-data writes with the screen they came from, for the school card's "תיעוד פעולות"
@@ -801,10 +802,19 @@ function RestoreSuccessModal({ schoolName, onClose }) {
   );
 }
 
+// A request's error as text — FastAPI's 422 carries a list, not a string ("[object Object]").
+function apiErrorText(err, fallback) {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) return detail.map(d => d?.msg).filter(Boolean).join(", ") || fallback;
+  if (detail && typeof detail === "object" && typeof detail.message === "string") return detail.message;
+  return fallback;
+}
+
 function AddUserModal({
   inviteForm, setInviteForm, myRole, inviteUser, inviting, inviteMsg, WORK_PHONE_REGEX,
   userImportRef, handleUserImport, importingUsers, userImportProgressMsg, userImportResult,
-  onClose,
+  retryFailedUserImport, onClose,
 }) {
   const { ref, handleKeyDown } = useFocusTrap(onClose);
   return (
@@ -833,12 +843,28 @@ function AddUserModal({
         </div>
 
         {userImportResult && (
-          <div className={`glass-card rounded-xl p-4 border ${userImportResult.errors.length > 0 ? "border-orange-200" : "border-green-200"}`}>
-            <p className="font-medium text-slate-800 text-sm">
-              {userImportResult.imported > 0 ? `הוזמנו ${userImportResult.imported} משתמשים בהצלחה` : "לא הוזמנו משתמשים"}
-              {userImportResult.errors.length > 0 && ` · ${userImportResult.errors.length} שגיאות`}
-            </p>
-            {userImportResult.errors.map((e, i) => <p key={i} className="text-red-500 text-xs mt-1">{e}</p>)}
+          <div className={`glass-card rounded-xl p-4 border ${userImportResult.failed.length || userImportResult.noEmail.length || userImportResult.errors.length ? "border-orange-200" : "border-green-200"}`}>
+            {userImportResult.errors.map((e, i) => <p key={i} role="alert" className="text-red-600 text-sm">{e}</p>)}
+            {!userImportResult.errors.length && (
+              <p className="font-medium text-slate-800 text-sm">
+                {userImportResult.invited > 0 ? `הוזמנו ${userImportResult.invited} משתמשים בהצלחה` : "לא הוזמנו משתמשים"}
+                {userImportResult.failed.length > 0 && ` · ${userImportResult.failed.length} לא הוזמנו`}
+              </p>
+            )}
+            {userImportResult.noEmail.length > 0 && (
+              <p className="text-amber-700 text-xs mt-1">
+                נוספו למערכת אבל מייל ההזמנה לא נשלח אליהם ({userImportResult.noEmail.map(r => r.email).join(", ")}) — אפשר לשלוח שוב מרשימת המשתמשים ("שלח הזמנה שוב").
+              </p>
+            )}
+            {userImportResult.failed.map(r => (
+              <p key={r.rowNumber} className="text-red-600 text-xs mt-1">שורה {r.rowNumber} ({r.email}): {r.message}</p>
+            ))}
+            {userImportResult.failed.length > 0 && (
+              <button type="button" onClick={() => retryFailedUserImport(userImportResult.failed)} disabled={importingUsers}
+                      className="btn-ghost text-xs px-3 py-1.5 mt-2">
+                נסה שוב לשורות שלא הוזמנו
+              </button>
+            )}
           </div>
         )}
 
@@ -1908,6 +1934,7 @@ export default function AdminPage() {
   const [userImportMappingData, setUserImportMappingData] = useState(null);
   const [importingUsers, setImportingUsers] = useState(false);
   const [userImportResult, setUserImportResult] = useState(null);
+  const [userImportPreview, setUserImportPreview] = useState(null); // rows of UserImportPreviewModal
   const [userImportProgressMsg, setUserImportProgressMsg] = useState("");
   const [resendingUserId, setResendingUserId] = useState(null);
   const [resendMsg, setResendMsg] = useState(null); // { id, ok }
@@ -3558,12 +3585,14 @@ export default function AdminPage() {
     setInviting(true);
     setInviteMsg("");
     try {
-      await axios.post("/schools/users/invite", inviteForm);
-      setInviteMsg("הזמנה נשלחה בהצלחה לאימייל המשתמש");
+      const res = await axios.post("/schools/users/invite", inviteForm);
+      setInviteMsg(res.data?.email_sent === false
+        ? "שגיאה: המשתמש נוסף, אבל מייל ההזמנה לא נשלח — אפשר לשלוח אותו שוב מרשימת המשתמשים (\"שלח הזמנה שוב\")"
+        : "הזמנה נשלחה בהצלחה לאימייל המשתמש");
       setInviteForm({ email: "", full_name: "", role: "advisor", control_domains: [], control_domain_levels: {}, work_phone: "" });
       await loadUsers();
-    } catch {
-      setInviteMsg("שגיאה בשליחת ההזמנה");
+    } catch (err) {
+      setInviteMsg(`שגיאה: ${apiErrorText(err, "ההזמנה לא נשלחה")}`);
     } finally {
       setInviting(false);
     }
@@ -3610,7 +3639,7 @@ export default function AdminPage() {
         const allRows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
         const nonEmpty = allRows.filter(r => r.some(c => String(c).trim() !== ""));
         if (nonEmpty.length < 2) {
-          setUserImportResult({ imported: 0, errors: ["הקובץ ריק או לא מכיל נתונים"] });
+          setUserImportResult({ invited: 0, noEmail: [], failed: [], errors: ["הקובץ ריק או לא מכיל נתונים"] });
           return;
         }
         const headers = nonEmpty[0].map(h => String(h).trim());
@@ -3618,54 +3647,72 @@ export default function AdminPage() {
         const dataRows = nonEmpty.slice(1);
         setUserImportMappingData({ headers, previewRow, dataRows });
       } catch {
-        setUserImportResult({ imported: 0, errors: ["שגיאה בקריאת הקובץ — ודא שמדובר בקובץ Excel תקין"] });
+        setUserImportResult({ invited: 0, noEmail: [], failed: [], errors: ["שגיאה בקריאת הקובץ — ודא שמדובר בקובץ Excel תקין"] });
       }
     };
     reader.readAsArrayBuffer(file);
   }
 
+  // Step 1 after mapping: every row is checked by the server (nothing sent yet) and shown in
+  // UserImportPreviewModal; only clean rows the user kept are invited (sendUserImport).
   async function confirmUserImport(mapping) {
     if (!userImportMappingData) return;
+    const { dataRows } = userImportMappingData;
     setUserImportMappingData(null);
+    setUserImportResult(null);
+    const rows = dataRows.map((row, i) => ({
+      rowNumber: i + 2,
+      email: String(row[mapping.email] ?? "").trim(),
+      full_name: String(row[mapping.full_name] ?? "").trim(),
+      role: mapping.role !== null ? normalizeRole(String(row[mapping.role] ?? "").trim()) : "advisor",
+      work_phone: mapping.work_phone !== null ? String(row[mapping.work_phone] ?? "").trim() : "",
+    }));
+    setImportingUsers(true);
+    setUserImportProgressMsg("בודק את הקובץ...");
+    try {
+      const res = await axios.post("/schools/users/import/preview", {
+        rows: rows.map(({ email, full_name, role, work_phone }) => ({ email, full_name, role, work_phone })),
+      });
+      const checked = res.data.rows || [];
+      setUserImportPreview(rows.map((r, i) => ({
+        ...r,
+        email: checked[i]?.email ?? r.email,
+        work_phone: checked[i]?.work_phone ?? r.work_phone,
+        problems: checked[i]?.problems || [],
+        removed: false,
+      })));
+    } catch (err) {
+      setUserImportResult({ invited: 0, noEmail: [], failed: [], errors: [apiErrorText(err, "בדיקת הקובץ נכשלה — נסה שוב")] });
+    } finally {
+      setImportingUsers(false);
+      setUserImportProgressMsg("");
+    }
+  }
+
+  async function sendUserImport(rows) {
+    setUserImportPreview(null);
     setImportingUsers(true);
     setUserImportResult(null);
-    const { dataRows } = userImportMappingData;
-    let imported = 0;
-    const errors = [];
-
-    for (let i = 0; i < dataRows.length; i++) {
-      const row = dataRows[i];
-      setUserImportProgressMsg(`מזמין... ${i + 1} / ${dataRows.length}`);
-      const email = String(row[mapping.email] ?? "").trim();
-      const full_name = String(row[mapping.full_name] ?? "").trim();
-      const role = mapping.role !== null
-        ? normalizeRole(String(row[mapping.role] ?? "").trim())
-        : "advisor";
-      const work_phone = mapping.work_phone !== null
-        ? String(row[mapping.work_phone] ?? "").replace(/\D/g, "").slice(0, 10)
-        : "";
-
-      if (!email || !full_name) {
-        errors.push(`שורה ${i + 2}: חסר אימייל או שם מלא`);
-        continue;
-      }
-      if (work_phone && !WORK_PHONE_REGEX.test(work_phone)) {
-        errors.push(`שורה ${i + 2} (${email}): טלפון עבודה לא תקין — נדרשות 10 ספרות המתחילות ב-05`);
-        continue;
-      }
+    let invited = 0;
+    const noEmail = [];
+    const failed = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      setUserImportProgressMsg(`מזמין... ${i + 1} / ${rows.length}`);
       try {
-        await axios.post("/schools/users/invite", { email, full_name, role, work_phone });
-        imported++;
+        const res = await axios.post("/schools/users/invite", {
+          email: r.email, full_name: r.full_name, role: r.role, work_phone: r.work_phone,
+        });
+        invited++;
+        if (res.data?.email_sent === false) noEmail.push(r);
       } catch (err) {
-        const detail = err.response?.data?.detail || "שגיאה לא ידועה";
-        errors.push(`שורה ${i + 2} (${email}): ${detail}`);
+        failed.push({ ...r, message: apiErrorText(err, "שגיאה לא ידועה") });
       }
     }
-
     setUserImportProgressMsg("");
     setImportingUsers(false);
-    setUserImportResult({ imported, errors });
-    if (imported > 0) await loadUsers();
+    setUserImportResult({ invited, noEmail, failed, errors: [] });
+    if (invited > 0) await loadUsers();
   }
 
   const symbolError = validateSymbol(schoolForm.symbol);
@@ -5142,6 +5189,7 @@ export default function AdminPage() {
                   importingUsers={importingUsers}
                   userImportProgressMsg={userImportProgressMsg}
                   userImportResult={userImportResult}
+                  retryFailedUserImport={rows => sendUserImport(rows)}
                   onClose={() => setShowAddUserModal(false)}
                 />
               )}
@@ -5670,9 +5718,17 @@ export default function AdminPage() {
           previewRow={userImportMappingData.previewRow}
           totalRows={userImportMappingData.dataRows.length}
           fieldConfig={USER_IMPORT_FIELD_CONFIG}
-          confirmLabel={`הזמן ${userImportMappingData.dataRows.length} משתמשים`}
+          confirmLabel="המשך לבדיקת הקובץ"
           onConfirm={confirmUserImport}
           onCancel={() => setUserImportMappingData(null)}
+        />
+      )}
+      {userImportPreview && (
+        <UserImportPreviewModal
+          rows={userImportPreview}
+          onToggleRemove={n => setUserImportPreview(prev => prev.map(r => r.rowNumber === n ? { ...r, removed: !r.removed } : r))}
+          onConfirm={() => sendUserImport(userImportPreview.filter(r => !r.problems.length && !r.removed))}
+          onCancel={() => setUserImportPreview(null)}
         />
       )}
       {showDeleteConfirm && editingSchool && (

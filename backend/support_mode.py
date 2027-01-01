@@ -89,6 +89,7 @@ SEND_ROUTES = [
     ({"POST"}, rf"/agent/ask", {SCHOOL_MESSAGES}),  # "סוכן ניהול" can create a task and send it
     ({"POST"}, rf"/schools/users/invite", {USER_INVITES}),
     ({"POST"}, rf"/schools/users/{_ID}/resend-invite", {USER_INVITES}),
+    ({"POST"}, rf"/signup/requests/{_ID}/(approve|resend-welcome)", {USER_INVITES}),
     # Meetings — their Outlook events
     ({"POST"}, rf"/schools/{_ID}/meetings", {ADVISOR_CALENDARS}),
     ({"PUT", "PATCH", "DELETE"}, rf"/schools/{_ID}/meetings/{_ID}", {ADVISOR_CALENDARS}),

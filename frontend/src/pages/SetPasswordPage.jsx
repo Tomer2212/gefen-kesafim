@@ -1,11 +1,117 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { supabase } from "../lib/supabase";
+import { initialUrlHash, supabase } from "../lib/supabase";
+import { getCaptchaToken, isCaptchaError, CAPTCHA_ERROR_MESSAGE } from "../lib/turnstile";
 import axios from "axios";
 import logoImg from "../assets/logo.png";
 
+// An expired / already-used link: the person asks for a new one right here (Supabase's own
+// recovery email, Turnstile-protected and rate-limited by Supabase) instead of being stuck.
+// The answer never says whether the address is registered.
+function ExpiredLinkScreen() {
+  const captchaRef = useRef(null);
+  const [resendEmail, setResendEmail] = useState("");
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [resendError, setResendError] = useState("");
+
+  async function requestNewLink(e) {
+    e.preventDefault();
+    setResendError("");
+    setSending(true);
+    try {
+      let captchaToken;
+      try {
+        captchaToken = await getCaptchaToken(captchaRef.current);
+      } catch {
+        setResendError(CAPTCHA_ERROR_MESSAGE);
+        return;
+      }
+      const { error: resetErr } = await supabase.auth.resetPasswordForEmail(resendEmail.trim(), {
+        redirectTo: window.location.origin + "/set-password",
+        captchaToken,
+      });
+      if (resetErr) {
+        setResendError(isCaptchaError(resetErr) ? CAPTCHA_ERROR_MESSAGE : "לא הצלחנו לשלוח כרגע. נסה שוב בעוד כמה דקות.");
+        return;
+      }
+      setSent(true);
+    } catch {
+      setResendError("לא הצלחנו לשלוח כרגע. נסה שוב בעוד כמה דקות.");
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <div className="bg-scene min-h-screen flex items-center justify-center p-4" dir="rtl">
+      <div className="glass-card rounded-3xl px-8 py-10 w-full max-w-sm text-center">
+        <div
+          className="w-14 h-14 rounded-2xl flex items-center justify-center mx-auto mb-6"
+          style={{ background: "rgba(239,68,68,0.1)" }}
+        >
+          <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none"
+            stroke="#ef4444" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="12" y1="8" x2="12" y2="12"/>
+            <line x1="12" y1="16" x2="12.01" y2="16"/>
+          </svg>
+        </div>
+        <h1 className="text-xl font-bold text-slate-800 mb-2">הקישור כבר לא בתוקף</h1>
+        {sent ? (
+          <p role="status" className="text-sm text-slate-600 leading-relaxed">
+            אם הכתובת רשומה במערכת, נשלח אליה עכשיו מייל עם קישור חדש.<br />
+            לא הגיע תוך כמה דקות? כדאי לבדוק גם בתיקיית הספאם.
+          </p>
+        ) : (
+          <>
+            <p className="text-sm text-slate-500 leading-relaxed mb-6">
+              הקישור פג תוקף (הוא תקף ל-24 שעות) או שכבר נעשה בו שימוש.<br />
+              אפשר לקבל קישור חדש למייל:
+            </p>
+            <form onSubmit={requestNewLink} className="flex flex-col gap-3 text-right">
+              <label htmlFor="resend-link-email" className="text-xs text-slate-500" style={{ fontWeight: 600 }}>
+                כתובת המייל שלך
+              </label>
+              <input
+                id="resend-link-email"
+                className="input-field"
+                type="email"
+                dir="ltr"
+                required
+                value={resendEmail}
+                onChange={e => setResendEmail(e.target.value)}
+              />
+              <div ref={captchaRef} />
+              {resendError && <p role="alert" className="text-red-600 text-sm">{resendError}</p>}
+              <button type="submit" disabled={sending} className="btn-blue py-2.5 text-sm">
+                {sending ? "שולח..." : "שלחו לי קישור חדש"}
+              </button>
+            </form>
+          </>
+        )}
+        <p className="text-xs text-slate-400 mt-6">
+          כבר בחרת סיסמה? <Link to="/login" className="text-blue-600 underline">לכניסה למערכת</Link>
+        </p>
+      </div>
+    </div>
+  );
+}
+
+// Links we send (backend/invite_emails.py) carry ?token_hash=…&type=invite|recovery: the form is
+// shown at once and the one-time token is spent only when "אישור" is pressed — an email scanner
+// that opens the link first can't burn it. Older links (#access_token…) still work below.
+const TOKEN_TYPES = new Set(["invite", "recovery"]);
+
 export default function SetPasswordPage() {
   const navigate = useNavigate();
+  const [tokenLink] = useState(() => {
+    const q = new URLSearchParams(window.location.search);
+    const token_hash = q.get("token_hash");
+    const type = q.get("type");
+    return token_hash && TOKEN_TYPES.has(type) ? { token_hash, type } : null;
+  });
+  const verifiedRef = useRef(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -13,14 +119,19 @@ export default function SetPasswordPage() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [checking, setChecking] = useState(true);
+  const [checking, setChecking] = useState(!tokenLink);
   const [isRecovery, setIsRecovery] = useState(false);
   const [isPending, setIsPending] = useState(false);
   const [linkExpired, setLinkExpired] = useState(false);
   const [succeeded, setSucceeded] = useState(false);
 
   useEffect(() => {
+    if (tokenLink) return undefined;
     let handled = false;
+    const hash = initialUrlHash || window.location.hash;
+    // Arrived from an invite link: always ask for a password, whatever the profile says — an
+    // owner once had status 'active' by mistake and was let in with no password (2026-08).
+    const cameFromInvite = /(^|[#&])type=invite(&|$)/.test(hash);
 
     async function handleSession(session) {
       if (handled) return;
@@ -28,9 +139,10 @@ export default function SetPasswordPage() {
       setEmail(session.user.email || "");
       try {
         const res = await axios.get("/schools/users/me");
-        if (res.data.status === "active") {
+        if (res.data.status === "active" && !cameFromInvite) {
           navigate("/", { replace: true });
         } else {
+          if (res.data.status === "pending") setIsPending(true);
           setChecking(false);
         }
       } catch {
@@ -39,7 +151,7 @@ export default function SetPasswordPage() {
     }
 
     // Detect expired/invalid token from URL hash before setting up auth listener
-    const hashParams = new URLSearchParams(window.location.hash.substring(1));
+    const hashParams = new URLSearchParams(hash.substring(1));
     if (hashParams.get("error")) {
       // Token may have been consumed on a prior visit — check if the session is still alive
       supabase.auth.getSession().then(({ data: { session } }) => {
@@ -50,7 +162,7 @@ export default function SetPasswordPage() {
           setChecking(false);
         }
       });
-      return;
+      return undefined;
     }
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
@@ -95,7 +207,7 @@ export default function SetPasswordPage() {
       subscription.unsubscribe();
       clearTimeout(timeout);
     };
-  }, [navigate]);
+  }, [navigate, tokenLink]);
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -110,6 +222,29 @@ export default function SetPasswordPage() {
     }
     setLoading(true);
     try {
+      let pendingSetup = isPending;
+      if (tokenLink && !verifiedRef.current) {
+        const { data, error: verifyError } = await supabase.auth.verifyOtp(tokenLink);
+        // No answer from the server (status 0 / 5xx) says nothing about the link — keep the
+        // form and let them press again, instead of "the link expired".
+        if (verifyError && (!verifyError.status || verifyError.status >= 500)) {
+          setError("בעיית תקשורת — בדוק את החיבור לאינטרנט ולחץ שוב על \"אישור\".");
+          return;
+        }
+        if (verifyError || !data?.session) {
+          setLinkExpired(true);
+          return;
+        }
+        verifiedRef.current = true;
+        setEmail(data.session.user?.email || "");
+        try {
+          const me = await axios.get("/schools/users/me");
+          pendingSetup = me.data.status === "pending";
+        } catch {
+          pendingSetup = true; // setup-complete below is idempotent either way
+        }
+        setIsPending(pendingSetup);
+      }
       const { error: updateError } = await supabase.auth.updateUser({ password });
       if (updateError) {
         setError("שגיאה בהגדרת הסיסמה. נסה שנית.");
@@ -124,7 +259,8 @@ export default function SetPasswordPage() {
         // Retry once — this is the call that flips pending→active.
         try { await axios.post("/schools/users/me/setup-complete"); } catch { /* give up quietly */ }
       }
-      if (isRecovery && !isPending) {
+      const forgotPassword = tokenLink ? !pendingSetup : (isRecovery && !isPending);
+      if (forgotPassword) {
         // Forgot-password flow — user is already registered, go to dashboard
         window.location.replace("/");
       } else {
@@ -140,28 +276,7 @@ export default function SetPasswordPage() {
   }
 
   if (linkExpired) {
-    return (
-      <div className="bg-scene min-h-screen flex items-center justify-center p-4" dir="rtl">
-        <div className="glass-card rounded-3xl px-8 py-10 w-full max-w-sm text-center">
-          <div
-            className="w-14 h-14 rounded-2xl flex items-center justify-center mx-auto mb-6"
-            style={{ background: "rgba(239,68,68,0.1)" }}
-          >
-            <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none"
-              stroke="#ef4444" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="10"/>
-              <line x1="12" y1="8" x2="12" y2="12"/>
-              <line x1="12" y1="16" x2="12.01" y2="16"/>
-            </svg>
-          </div>
-          <h1 className="text-xl font-bold text-slate-800 mb-2">קישור לא תקין</h1>
-          <p className="text-sm text-slate-500 leading-relaxed">
-            קישור ההזמנה פג תוקף או שכבר נעשה בו שימוש.<br />
-            אנא פנה למנהל המערכת כדי לשלוח לך הזמנה חדשה.
-          </p>
-        </div>
-      </div>
-    );
+    return <ExpiredLinkScreen />;
   }
 
   if (checking) {
@@ -231,8 +346,8 @@ export default function SetPasswordPage() {
 
           <form onSubmit={handleSubmit} className="flex flex-col gap-4">
 
-            {/* Email — read-only */}
-            <div className="flex flex-col gap-1.5">
+            {/* Email — read-only (unknown until a ?token_hash link is used) */}
+            {email && <div className="flex flex-col gap-1.5">
               <label htmlFor="setup-email" className="text-xs font-600 text-slate-500 text-right" style={{ fontWeight: 600 }}>
                 אימייל
               </label>
@@ -244,7 +359,7 @@ export default function SetPasswordPage() {
                 readOnly
                 dir="ltr"
               />
-            </div>
+            </div>}
 
             {/* Password */}
             <div className="flex flex-col gap-1.5">

@@ -6,13 +6,10 @@ import logging
 import os
 import re
 import secrets
-import smtplib
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait, FIRST_COMPLETED
 from datetime import date, datetime, timedelta, timezone
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -35,6 +32,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 import graph_client
+import invite_emails
 from academic_years import (
     ACADEMIC_YEARS,
     DEFAULT_ACADEMIC_YEAR,
@@ -8142,44 +8140,148 @@ def list_users(user: Annotated[dict, Depends(get_current_user)]):
     return profiles
 
 
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_INVITE_LINK_FAILED = "לא ניתן היה ליצור את המשתמש כרגע — נסה שוב בעוד מספר שניות"
+
+
+def _normalize_work_phone(phone: str | None) -> str | None:
+    """Digits only, in the local form: "+972-50…" / "97250…" → "050…", and a mobile number whose
+    leading 0 Excel dropped ("501234567") gets it back. Anything else is left for validation."""
+    if phone is None:
+        return None
+    digits = re.sub(r"\D", "", str(phone))
+    if digits.startswith("972") and len(digits) == 12:
+        digits = "0" + digits[3:]
+    if len(digits) == 9 and digits.startswith("5"):
+        digits = "0" + digits
+    return digits
+
+
+def _require_may_invite(db, user: dict, role: str | None):
+    """Who may invite whom (the invite and its import preview): a manager with can_invite_users
+    (never an owner), an owner anyone, an advisor with admin_users_manage only advisors.
+    `role` None = only the caller's right to invite at all."""
+    if user["role"] == "advisor":
+        # "הרשאות ניהול" → משתמשים → "הזמנת יועצים חדשים": advisors only.
+        admin_access.require_admin_access(db, user, "admin_users_manage")
+        if role is not None and role != "advisor":
+            raise HTTPException(status_code=403, detail="ניתן להזמין יועצים בלבד")
+    else:
+        _require_manager(user)
+        if not _check_permission(db, user, "can_invite_users"):
+            raise HTTPException(status_code=403, detail="אין הרשאה להזמין משתמשים חדשים")
+    # The role was never validated — a manager could invite someone straight in as "owner",
+    # which update_role refuses. Same rules as update_role.
+    if role is not None and role not in ("owner", "manager", "advisor"):
+        raise HTTPException(status_code=400, detail="תפקיד לא חוקי")
+    if role == "owner" and user["role"] != "owner":
+        raise HTTPException(status_code=403, detail="מנהל לא יכול להעניק תפקיד בעלים")
+
+
+def _profiles_by_email(db, emails: list[str]) -> dict:
+    """{normalized email: profile} for the given addresses, case-insensitively."""
+    wanted = {invite_emails.normalize_email(e) for e in emails if e}
+    if not wanted:
+        return {}
+
+    def pattern(email: str) -> str:  # ilike matching exactly this address (_ and % literal)
+        return email.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    # Stored emails aren't all lowercase (26 profiles in 2027-01), so never .in_() — ilike.
+    # Several addresses: an or_ of ilike's, in small batches to keep each URL short.
+    rows = []
+    ordered = sorted(wanted)
+    for i in range(0, len(ordered), 40):
+        q = db.table("profiles").select("id, email, org_id, status, full_name")
+        batch = ordered[i:i + 40]
+        if len(batch) == 1:
+            q = q.ilike("email", pattern(batch[0]))
+        else:
+            q = q.or_(",".join(f'email.ilike."{pattern(e).replace(chr(34), "")}"' for e in batch))
+        rows.extend(q.execute().data or [])
+    out: dict = {}
+    for p in rows:
+        key = invite_emails.normalize_email(p.get("email"))
+        if key in wanted:
+            out[key] = p
+    return out
+
+
+def _existing_user_message(profile: dict, org_id: str) -> str:
+    if profile.get("org_id") == org_id:
+        if profile.get("status") == "pending":
+            return "המשתמש כבר הוזמן לארגון ועדיין לא בחר סיסמה — אפשר לשלוח לו הזמנה שוב מרשימת המשתמשים"
+        return "המשתמש כבר קיים בארגון"
+    return "כתובת המייל כבר רשומה במערכת בארגון אחר"
+
+
+def _org_name(org_id: str) -> str | None:
+    try:
+        rows = get_admin_client().table("organizations").select("name").eq("id", org_id).execute().data or []
+        return rows[0].get("name") if rows else None
+    except Exception as exc:
+        logger.warning("org name for invite email failed (non-fatal): %s", exc)
+        return None
+
+
 @router.post("/users/invite")
 def invite_user(
     body: UserInviteIn,
     user: Annotated[dict, Depends(get_current_user)],
 ):
-    db_pre = get_admin_client()
-    if user["role"] == "advisor":
-        # "הרשאות ניהול" → משתמשים → "הזמנת יועצים חדשים": advisors only.
-        admin_access.require_admin_access(db_pre, user, "admin_users_manage")
-        if body.role != "advisor":
-            raise HTTPException(status_code=403, detail="ניתן להזמין יועצים בלבד")
-    else:
-        _require_manager(user)
-        if not _check_permission(db_pre, user, "can_invite_users"):
-            raise HTTPException(status_code=403, detail="אין הרשאה להזמין משתמשים חדשים")
-    # The role was never validated — a manager could invite someone straight in as "owner",
-    # which update_role refuses. Same rules as update_role.
-    if body.role not in ("owner", "manager", "advisor"):
-        raise HTTPException(status_code=400, detail="תפקיד לא חוקי")
-    if body.role == "owner" and user["role"] != "owner":
-        raise HTTPException(status_code=403, detail="מנהל לא יכול להעניק תפקיד בעלים")
-    work_phone = _validate_work_phone(body.work_phone)
-    app_url = os.getenv("APP_URL", "https://gefenai.co.il")
+    _require_may_invite(get_admin_client(), user, body.role)
+    email = invite_emails.normalize_email(body.email)
+    if not _EMAIL_RE.match(email):
+        raise HTTPException(status_code=400, detail="כתובת המייל אינה תקינה")
+    work_phone = _validate_work_phone(_normalize_work_phone(body.work_phone))
+    full_name = (body.full_name or "").strip()
+
     for attempt in range(2):
         try:
             db = get_admin_client()
-            result = db.auth.admin.invite_user_by_email(
-                body.email,
-                {
-                    "data": {"full_name": body.full_name or "", "role": body.role},
-                    "redirect_to": f"{app_url}/set-password",
-                },
-            )
-            user_id = str(result.user.id)
+            existing = _profiles_by_email(db, [email]).get(email)
+            break
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("invite_user lookup attempt 1 failed: %s — resetting", exc)
+                reset_admin_client()
+                time.sleep(0.3)
+            else:
+                logger.error("invite_user lookup failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    if existing:
+        raise HTTPException(status_code=409, detail=_existing_user_message(existing, user["org_id"]))
+
+    # Safe to retry: a second attempt after a first that did create the auth user gets a
+    # recovery link for that same user (invite_emails.create_link) — never a second user.
+    link = None
+    for attempt in range(2):
+        try:
+            link = invite_emails.create_link(get_admin_client(), email, full_name=full_name, role=body.role)
+            break
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("invite_user link attempt 1 failed: %s — resetting", exc)
+                reset_admin_client()
+                time.sleep(0.3)
+            else:
+                logger.error("invite_user link failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail=_INVITE_LINK_FAILED)
+    user_id = link["user_id"]
+
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            if link["existed"]:
+                # An auth user with no profile of this org (left by an old failed invite) is
+                # taken over; one that belongs to another org never is.
+                own = db.table("profiles").select("org_id").eq("id", user_id).execute().data or []
+                if own and own[0].get("org_id") and own[0]["org_id"] != user["org_id"]:
+                    raise HTTPException(status_code=409, detail="כתובת המייל כבר רשומה במערכת בארגון אחר")
             db.table("profiles").upsert({
                 "id": user_id,
-                "email": body.email,
-                "full_name": body.full_name or "",
+                "email": email,
+                "full_name": full_name,
                 "role": body.role,
                 "org_id": user["org_id"],
                 "status": "pending",
@@ -8187,70 +8289,81 @@ def invite_user(
                 "control_domain_levels": _validate_control_domain_levels(body.control_domain_levels),
                 "work_phone": work_phone,
             }).execute()
-            return {"ok": True, "user_id": user_id}
+            break
         except HTTPException:
             raise
         except Exception as exc:
             if attempt == 0:
-                logger.warning("invite_user attempt 1 failed: %s — resetting", exc)
+                logger.warning("invite_user profile attempt 1 failed: %s — resetting", exc)
                 reset_admin_client()
                 time.sleep(0.3)
             else:
-                logger.error("invite_user failed after 2 attempts: %s", exc, exc_info=True)
+                logger.error("invite_user profile failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
 
+    email_sent = invite_emails.send(email, full_name, "user_invite", link["url"], _org_name(user["org_id"]))
+    return {"ok": True, "user_id": user_id, "email_sent": email_sent}
 
-def _send_reinvite_email(to_email: str, full_name: str, action_link: str):
-    gmail_user = os.getenv("GMAIL_USER", "")
-    gmail_password = os.getenv("GMAIL_APP_PASSWORD", "")
-    if not gmail_user or not gmail_password:
-        logger.warning("Gmail not configured — skipping reinvite email to %s", to_email)
-        return
-    greeting = f"שלום {full_name}," if full_name else "שלום,"
-    html = f"""
-<html>
-<body dir="rtl" style="font-family: Arial, sans-serif; font-size: 14px; color: #1e293b;
-                       background: #f8fafc; margin: 0; padding: 24px;">
-  <div style="max-width: 520px; margin: 0 auto; background: white;
-              border-radius: 12px; border: 1px solid #e2e8f0; overflow: hidden;">
-    <div style="background: #0070F3; padding: 20px 24px;">
-      <p style="margin: 0; color: white; font-size: 14px; font-weight: 700;">גפן AI</p>
-      <p style="margin: 4px 0 0 0; color: rgba(255,255,255,0.8); font-size: 12px;">הזמנה למערכת</p>
-    </div>
-    <div style="padding: 28px 24px;">
-      <p style="margin: 0 0 16px 0; font-size: 15px;">{greeting}</p>
-      <p style="margin: 0 0 24px 0; color: #334155; line-height: 1.6;">
-        קיבלת הזמנה להצטרף למערכת גפן AI.<br>
-        לחץ על הכפתור למטה כדי להגדיר סיסמה ולהשלים את הרישום.
-      </p>
-      <div style="text-align: center; margin-bottom: 24px;">
-        <a href="{action_link}"
-           style="display: inline-block; background: #0070F3; color: white;
-                  font-size: 14px; font-weight: 700; padding: 12px 28px;
-                  border-radius: 8px; text-decoration: none;">
-          הגדרת סיסמה וכניסה למערכת
-        </a>
-      </div>
-      <p style="margin: 0; font-size: 12px; color: #94a3b8; text-align: center;">
-        הקישור תקף ל-24 שעות. אם לא ביקשת הזמנה זו, ניתן להתעלם ממייל זה.
-      </p>
-    </div>
-    <div style="background: #f1f5f9; padding: 12px 24px; text-align: center;">
-      <p style="margin: 0; font-size: 11px; color: #94a3b8;">נשלח מגפן AI</p>
-    </div>
-  </div>
-</body>
-</html>"""
-    msg = MIMEMultipart()
-    msg["From"] = f"גפן AI <{gmail_user}>"
-    msg["To"] = to_email
-    msg["Subject"] = "הזמנה למערכת גפן AI"
-    msg.attach(MIMEText(html, "html", "utf-8"))
-    with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
-        server.ehlo()
-        server.starttls()
-        server.login(gmail_user, gmail_password)
-        server.send_message(msg)
+
+class UserImportRowIn(BaseModel):
+    email: str = ""
+    full_name: str = ""
+    role: str = "advisor"
+    work_phone: str | None = None
+
+
+class UserImportPreviewIn(BaseModel):
+    rows: list[UserImportRowIn]
+
+
+@router.post("/users/import/preview")
+def preview_user_import(
+    body: UserImportPreviewIn,
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    """Checks every row of a user Excel import BEFORE anything is sent — writes nothing. Per row:
+    the normalized email / phone and its problems (missing / invalid email, a row repeated in the
+    file, an existing user, an invalid phone, a role the caller can't give)."""
+    _require_may_invite(get_admin_client(), user, None)
+    if len(body.rows) > 2000:
+        raise HTTPException(status_code=400, detail="הקובץ גדול מדי — עד 2,000 משתמשים בייבוא אחד")
+    emails = [invite_emails.normalize_email(r.email) for r in body.rows]
+    for attempt in range(2):
+        try:
+            existing = _profiles_by_email(get_admin_client(), [e for e in emails if _EMAIL_RE.match(e)])
+            break
+        except Exception as exc:
+            if attempt == 0:
+                reset_admin_client()
+                time.sleep(0.3)
+            else:
+                logger.error("preview_user_import failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    seen: dict = {}
+    out = []
+    for i, (row, email) in enumerate(zip(body.rows, emails)):
+        problems = []
+        phone = _normalize_work_phone(row.work_phone) or ""
+        if not email or not (row.full_name or "").strip():
+            problems.append({"code": "missing", "message": "חסר אימייל או שם מלא"})
+        elif not _EMAIL_RE.match(email):
+            problems.append({"code": "invalid_email", "message": "כתובת המייל אינה תקינה"})
+        elif email in seen:
+            problems.append({"code": "duplicate", "message": f"אותו מייל מופיע כבר בשורה {seen[email] + 2} בקובץ"})
+        elif email in existing:
+            problems.append({"code": "exists", "message": _existing_user_message(existing[email], user["org_id"])})
+        if email and email not in seen:
+            seen[email] = i
+        if phone and not re.fullmatch(r"05\d{8}", phone):
+            problems.append({"code": "invalid_phone", "message": "טלפון עבודה לא תקין — נדרשות 10 ספרות המתחילות ב-05"})
+        if row.role not in ("owner", "manager", "advisor"):
+            problems.append({"code": "role", "message": "תפקיד לא חוקי"})
+        elif user["role"] == "advisor" and row.role != "advisor":
+            problems.append({"code": "role", "message": "ניתן להזמין יועצים בלבד"})
+        elif row.role == "owner" and user["role"] != "owner":
+            problems.append({"code": "role", "message": "מנהל לא יכול להעניק תפקיד בעלים"})
+        out.append({"index": i, "email": email, "work_phone": phone, "problems": problems})
+    return {"rows": out}
 
 
 @router.post("/users/{user_id}/resend-invite")
@@ -8259,41 +8372,11 @@ def resend_invite(
     user: Annotated[dict, Depends(get_current_user)],
 ):
     admin_access.require_admin_access(get_admin_client(), user, "admin_users_manage")
-    app_url = os.getenv("APP_URL", "http://localhost:5173")
     for attempt in range(2):
         try:
             db = get_admin_client()
             target = db.table("profiles").select("email, org_id, full_name, role, status").eq("id", user_id).execute()
-            if not target.data or target.data[0].get("org_id") != user["org_id"]:
-                raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
-            admin_access.require_may_act_on(user, {"id": user_id, "role": target.data[0].get("role")})
-            profile = target.data[0]
-            if profile.get("status") != "pending":
-                raise HTTPException(status_code=400, detail="המשתמש כבר פעיל — לא ניתן לשלוח הזמנה מחדש")
-            # Use REST API directly — works even when the user already confirmed
-            # their email (invite_user_by_email fails with "User already registered")
-            supabase_url = os.getenv("SUPABASE_URL", "")
-            service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
-            resp = httpx.post(
-                f"{supabase_url}/auth/v1/admin/generate_link",
-                headers={
-                    "apikey": service_key,
-                    "Authorization": f"Bearer {service_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "type": "recovery",
-                    "email": profile["email"],
-                    "redirect_to": f"{app_url}/set-password",
-                },
-                timeout=10,
-            )
-            resp.raise_for_status()
-            action_link = resp.json()["action_link"]
-            _send_reinvite_email(profile["email"], profile.get("full_name") or "", action_link)
             break
-        except HTTPException:
-            raise
         except Exception as exc:
             if attempt == 0:
                 logger.warning("resend_invite attempt 1 failed: %s — resetting", exc)
@@ -8302,6 +8385,24 @@ def resend_invite(
             else:
                 logger.error("resend_invite failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    if not target.data or target.data[0].get("org_id") != user["org_id"]:
+        raise HTTPException(status_code=404, detail="המשתמש לא נמצא")
+    admin_access.require_may_act_on(user, {"id": user_id, "role": target.data[0].get("role")})
+    profile = target.data[0]
+    if profile.get("status") != "pending":
+        raise HTTPException(status_code=400, detail="המשתמש כבר פעיל — לא ניתן לשלוח הזמנה מחדש")
+    try:
+        link = invite_emails.create_link(get_admin_client(), profile["email"],
+                                         full_name=profile.get("full_name") or "", role=profile.get("role") or "advisor")
+    except Exception as exc:
+        logger.error("resend_invite link failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=503, detail=_INVITE_LINK_FAILED)
+    if link["user_id"] != user_id:
+        # The email now belongs to another auth user — never send that user's link.
+        raise HTTPException(status_code=409, detail="כתובת המייל של המשתמש שייכת לחשבון אחר — פנה לתמיכה")
+    if not invite_emails.send(profile["email"], profile.get("full_name") or "", "reinvite", link["url"],
+                              _org_name(user["org_id"])):
+        raise HTTPException(status_code=503, detail="מייל ההזמנה לא נשלח — נסה שוב בעוד כמה דקות")
     return {"ok": True}
 
 

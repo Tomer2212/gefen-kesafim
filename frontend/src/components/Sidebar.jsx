@@ -384,6 +384,12 @@ export default function Sidebar({ dark = false }) {
       setUserEmail(session.user.email || "");
       try {
         const res = await axios.get("/schools/users/me");
+        // Signed in but never chose a password (e.g. a link that landed on another page) —
+        // finish the sign-up first.
+        if (res.data.status === "pending") {
+          window.location.replace("/set-password");
+          return;
+        }
         const name = res.data.full_name || session.user.email;
         setUserName(name);
         setCtxUserName(name);

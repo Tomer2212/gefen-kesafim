@@ -76,15 +76,21 @@ function RejectModal({ req, onClose, onRejected }) {
 function ApproveModal({ req, onClose, onApproved }) {
   const [trialDays, setTrialDays] = useState(14);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  // null = not approved yet; true / false = approved, and whether the welcome email went out
+  const [emailSent, setEmailSent] = useState(null);
+  const { ref, handleKeyDown } = useFocusTrap(onClose);
 
   async function handleApprove() {
     setLoading(true);
+    setError("");
     try {
-      await axios.post(`/signup/requests/${req.id}/approve`, { trial_days: trialDays });
-      onApproved(req.id);
-      onClose();
-    } catch {
-      // silent
+      const res = await axios.post(`/signup/requests/${req.id}/approve`, { trial_days: trialDays });
+      onApproved(req.id, res.data);
+      setEmailSent(res.data?.welcome_email_sent !== false);
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      setError(typeof detail === "string" ? detail : "האישור נכשל — נסה שוב בעוד מספר שניות");
     } finally {
       setLoading(false);
     }
@@ -92,40 +98,65 @@ function ApproveModal({ req, onClose, onApproved }) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "rgba(0,0,0,0.45)" }} dir="rtl">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6">
-        <h2 className="text-base font-semibold text-slate-800 mb-1">אישור בקשה</h2>
-        <p className="text-sm text-slate-500 mb-4">
-          אישור בקשה של <span className="font-medium text-slate-700">{req.org_name}</span>
-        </p>
-        <div className="flex flex-col gap-1.5 mb-4">
-          <label htmlFor="trial-days" className="text-xs font-semibold text-slate-500">ימי ניסיון</label>
-          <input
-            id="trial-days"
-            type="number"
-            min={1}
-            max={365}
-            value={trialDays}
-            onChange={e => setTrialDays(Number(e.target.value))}
-            className="border border-slate-200 rounded-xl px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-200"
-            dir="ltr"
-          />
-        </div>
-        <div className="flex gap-2">
-          <button
-            onClick={handleApprove}
-            disabled={loading}
-            className="flex-1 py-2.5 rounded-xl text-sm font-semibold text-white transition-colors"
-            style={{ background: "#0070F3" }}
-          >
-            {loading ? "מאשר..." : "אשר ושלח הזמנה"}
-          </button>
-          <button
-            onClick={onClose}
-            className="flex-1 py-2.5 rounded-xl text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 transition-colors"
-          >
-            ביטול
-          </button>
-        </div>
+      <div ref={ref} onKeyDown={handleKeyDown} role="dialog" aria-modal="true" aria-labelledby="approve-title"
+           className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6">
+        <h2 id="approve-title" className="text-base font-semibold text-slate-800 mb-1">אישור בקשה</h2>
+        {emailSent === null ? (
+          <>
+            <p className="text-sm text-slate-500 mb-4">
+              אישור בקשה של <span className="font-medium text-slate-700">{req.org_name}</span>
+            </p>
+            <div className="flex flex-col gap-1.5 mb-4">
+              <label htmlFor="trial-days" className="text-xs font-semibold text-slate-500">ימי ניסיון</label>
+              <input
+                id="trial-days"
+                type="number"
+                min={1}
+                max={365}
+                value={trialDays}
+                onChange={e => setTrialDays(Number(e.target.value))}
+                className="border border-slate-200 rounded-xl px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-200"
+                dir="ltr"
+              />
+            </div>
+            {error && <p role="alert" className="text-sm text-red-600 mb-3">{error}</p>}
+            <div className="flex gap-2">
+              <button
+                onClick={handleApprove}
+                disabled={loading}
+                className="flex-1 py-2.5 rounded-xl text-sm font-semibold text-white transition-colors"
+                style={{ background: "#0070F3" }}
+              >
+                {loading ? "מאשר..." : "אשר ושלח הזמנה"}
+              </button>
+              <button
+                onClick={onClose}
+                className="flex-1 py-2.5 rounded-xl text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 transition-colors"
+              >
+                ביטול
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            {emailSent ? (
+              <p role="status" className="text-sm text-emerald-700 mb-4">
+                ✓ הבקשה אושרה, ומייל ברכה עם קישור לבחירת סיסמה נשלח אל <span dir="ltr">{req.owner_email}</span>.
+              </p>
+            ) : (
+              <p role="alert" className="text-sm text-amber-700 mb-4">
+                הבקשה אושרה והארגון נוצר, אבל <strong>מייל הברכה לא נשלח</strong>.
+                אפשר לשלוח אותו שוב בכפתור "שלח שוב מייל ברכה" בכרטיס הבקשה.
+              </p>
+            )}
+            <button
+              onClick={onClose}
+              className="w-full py-2.5 rounded-xl text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 transition-colors"
+            >
+              סגור
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
@@ -319,8 +350,23 @@ export default function SuperAdminPage() {
     load();
   }, [navigate]);
 
-  function handleApproved(id) {
-    setRequests(prev => prev.map(r => r.id === id ? { ...r, status: "approved" } : r));
+  function handleApproved(id, data) {
+    setRequests(prev => prev.map(r => r.id === id
+      ? { ...r, status: "approved", org_id: data?.org_id || r.org_id, owner_status: "pending" }
+      : r));
+  }
+
+  // "שלח שוב מייל ברכה" — for an approved owner who hasn't chosen a password yet.
+  const [resendState, setResendState] = useState({}); // {req_id: "sending" | "sent" | error text}
+  async function handleResendWelcome(req) {
+    setResendState(prev => ({ ...prev, [req.id]: "sending" }));
+    try {
+      const res = await axios.post(`/signup/requests/${req.id}/resend-welcome`);
+      setResendState(prev => ({ ...prev, [req.id]: res.data?.welcome_email_sent ? "sent" : "המייל לא נשלח — נסה שוב בעוד כמה דקות" }));
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      setResendState(prev => ({ ...prev, [req.id]: typeof detail === "string" ? detail : "השליחה נכשלה — נסה שוב" }));
+    }
   }
 
   function handleRejected(id) {
@@ -433,6 +479,27 @@ export default function SuperAdminPage() {
                       )}
                       {req.status === "approved" && req.org_subscription_status === "active" && (
                         <p className="text-xs text-green-600 mt-0.5 font-medium">מנוי פעיל ✓</p>
+                      )}
+                      {req.status === "approved" && req.owner_status === "pending" && (
+                        <div className="flex items-center gap-2 flex-wrap mt-2">
+                          <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                            הבעלים עוד לא בחר סיסמה ולא נכנס למערכת
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleResendWelcome(req)}
+                            disabled={resendState[req.id] === "sending"}
+                            className="text-xs font-semibold text-blue-600 hover:underline disabled:opacity-50"
+                          >
+                            {resendState[req.id] === "sending" ? "שולח..." : "שלח שוב מייל ברכה"}
+                          </button>
+                          {resendState[req.id] === "sent" && (
+                            <span role="status" className="text-xs text-emerald-700">✓ נשלח מייל חדש</span>
+                          )}
+                          {resendState[req.id] && !["sending", "sent"].includes(resendState[req.id]) && (
+                            <span role="alert" className="text-xs text-red-600">{resendState[req.id]}</span>
+                          )}
+                        </div>
                       )}
                     </div>
 

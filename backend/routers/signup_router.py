@@ -14,6 +14,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, EmailStr
 
+import invite_emails
 import support_mode
 from auth import get_current_user, support_org_name
 from supabase_client import get_admin_client, reset_admin_client
@@ -38,6 +39,11 @@ SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
 def _require_superadmin(user: dict):
     if not user.get("is_superadmin"):
         raise HTTPException(status_code=403, detail="גישה מוגבלת לסופר-אדמין בלבד")
+
+
+def _ilike_exact(value: str) -> str:
+    """An ilike pattern that matches `value` exactly, case-insensitively (emails: _ and % are literal)."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _strip_header_injection(value: str) -> str:
@@ -126,26 +132,6 @@ def _confirmation_email_html(owner_name: str, owner_email: str) -> str:
       <p style="margin: 0 0 16px 0;">קיבלנו את בקשת ההרשמה שלך למערכת גפן AI.</p>
       <p style="margin: 0 0 16px 0;">צוות גפן AI יבחן את הבקשה ויחזור אליך בהקדם עם עדכון.</p>
       <p style="margin: 0; color: #64748b; font-size: 13px;">אם יש לך שאלות, ניתן לפנות אלינו ב<a href="{APP_URL}/contact" style="color: #0070F3;">טופס יצירת קשר</a>.</p>
-    </div>
-    {footer}
-  </div>
-</body></html>"""
-
-
-def _welcome_email_html(owner_name: str, action_link: str, owner_email: str) -> str:
-    footer = _email_footer_html(owner_email)
-    return f"""
-<html><body dir="rtl" style="font-family: Arial, sans-serif; font-size: 14px; color: #1e293b; background: #f8fafc; margin: 0; padding: 24px;">
-  <div style="max-width: 560px; margin: 0 auto; background: white; border-radius: 12px; border: 1px solid #e2e8f0; overflow: hidden;">
-    <div style="background: #0070F3; padding: 20px 24px;">
-      <p style="margin: 0; color: white; font-size: 15px; font-weight: 700;">ברוכים הבאים לגפן AI!</p>
-    </div>
-    <div style="padding: 24px;">
-      <p style="margin: 0 0 16px 0; font-size: 15px;">שלום {owner_name},</p>
-      <p style="margin: 0 0 16px 0;">שמחים לבשר לך שבקשת ההרשמה שלך <strong>אושרה</strong>.</p>
-      <p style="margin: 0 0 16px 0;">לחץ על הכפתור למטה כדי להגדיר סיסמה ולהיכנס למערכת.</p>
-      <p style="margin: 0 0 24px 0; color: #64748b; font-size: 13px;">הקישור בתוקף ל-24 שעות.</p>
-      <a href="{action_link}" style="display: inline-block; background: #0070F3; color: white; font-size: 13px; font-weight: 700; padding: 10px 20px; border-radius: 8px; text-decoration: none;">הגדרת סיסמה וכניסה למערכת</a>
     </div>
     {footer}
   </div>
@@ -260,14 +246,25 @@ def apply_signup(body: SignupApplyIn, request: Request):
                 logger.error("apply_signup failed after 2 attempts: %s", exc, exc_info=True)
                 raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
 
-    _send_simple_email(
-        SUPPORT_EMAIL,
-        f"בקשת הרשמה חדשה — {body.org_name}",
-        _superadmin_notification_html(
-            body.org_name, body.owner_name, email, body.owner_phone, body.business_number,
-            applicant_ip, applicant_ua,
-        ),
-    )
+    try:
+        _send_simple_email(
+            SUPPORT_EMAIL,
+            f"בקשת הרשמה חדשה — {body.org_name}",
+            _superadmin_notification_html(
+                body.org_name, body.owner_name, email, body.owner_phone, body.business_number,
+                applicant_ip, applicant_ua,
+            ),
+            raise_errors=True,
+        )
+    except Exception as exc:
+        # The request is saved, but nobody would hear about it — a support report (bell
+        # notification to the superadmins + email) so a new customer is never left waiting.
+        import error_reports
+        error_reports.record_and_schedule({
+            "source": "server", "kind": "server_exception",
+            "message": f"בקשת הרשמה חדשה ({body.org_name}, {email}) — המייל לסופר-אדמין לא נשלח: {exc}",
+            "http": {"method": "POST", "path": "/signup/apply"},
+        }, wait_for_browser=False)
     _send_simple_email(
         email,
         "קיבלנו את בקשת ההרשמה שלך לגפן AI",
@@ -318,6 +315,21 @@ def list_requests(user: Annotated[dict, Depends(get_current_user)]):
                 row["org_email"] = org.get("org_email")
     except Exception as exc:
         logger.warning("list_requests org enrichment failed (non-fatal): %s", exc)
+
+    # Whether the approved owner has chosen a password yet ("pending" = not yet) — the screen
+    # offers "שלח שוב מייל ברכה" while not.
+    try:
+        org_ids = [r["org_id"] for r in data if r.get("org_id")]
+        if org_ids:
+            owners = get_admin_client().table("profiles").select("org_id, email, status") \
+                .in_("org_id", org_ids).eq("role", "owner").execute().data or []
+            for row in data:
+                mine = [o for o in owners if o.get("org_id") == row.get("org_id")]
+                match = next((o for o in mine if invite_emails.normalize_email(o.get("email"))
+                              == invite_emails.normalize_email(row.get("owner_email"))), None)
+                row["owner_status"] = (match or {}).get("status")
+    except Exception as exc:
+        logger.warning("list_requests owner status failed (non-fatal): %s", exc)
 
     return data
 
@@ -378,9 +390,18 @@ def approve_request(
         trial_days = max(1, min(body.trial_days, 365))
         now_utc = datetime.now(timezone.utc)
         trial_ends = now_utc + timedelta(days=trial_days)
+        owner_email = invite_emails.normalize_email(req["owner_email"])
 
         # Idempotency: reuse org if a previous partial attempt already created it
         existing_org = db.table("organizations").select("id").eq("owner_email", req["owner_email"]).execute()
+        # An address already used by a user of ANOTHER org can't become this org's owner —
+        # refused before anything is created.
+        other = [p for p in (db.table("profiles").select("id, org_id")
+                             .ilike("email", _ilike_exact(owner_email)).execute().data or [])
+                 if p.get("org_id") and p["org_id"] != (existing_org.data[0]["id"] if existing_org.data else None)]
+        if other:
+            raise HTTPException(status_code=409, detail="כתובת המייל של הבעלים כבר רשומה במערכת כמשתמש בארגון אחר — "
+                                                        "יש לבקש מהלקוח כתובת אחרת")
         if existing_org.data:
             org_id = existing_org.data[0]["id"]
         else:
@@ -397,23 +418,19 @@ def approve_request(
             }).execute()
             org_id = org_res.data[0]["id"]
 
-        link_res = db.auth.admin.generate_link({
-            "type": "invite",
-            "email": req["owner_email"],
-            "options": {
-                "data": {"full_name": req["owner_name"], "role": "owner"},
-                "redirect_to": f"{APP_URL}/set-password",
-            },
-        })
-        action_link = link_res.properties.action_link
-        invited_user_id = str(link_res.user.id)
+        link = invite_emails.create_link(db, owner_email, full_name=req["owner_name"], role="owner")
+        invited_user_id = link["user_id"]
 
+        # status "pending" = hasn't chosen a password yet. Without it the column's default
+        # ('active') made /set-password send the new owner straight into the system with no
+        # password (גפני שלו, 2026-08-05).
         db.table("profiles").upsert({
             "id": invited_user_id,
-            "email": req["owner_email"],
+            "email": owner_email,
             "full_name": req["owner_name"],
             "role": "owner",
             "org_id": org_id,
+            "status": "pending",
         }).execute()
 
         db.table("org_signup_requests").update({
@@ -422,19 +439,56 @@ def approve_request(
             "reviewed_at": now_utc.isoformat(),
         }).eq("id", req_id).execute()
 
-        _send_simple_email(
-            req["owner_email"],
-            "ברוכים הבאים לגפן AI — החשבון שלכם אושר!",
-            _welcome_email_html(req["owner_name"], action_link, req["owner_email"]),
-        )
-
-        return {"ok": True, "org_id": org_id, "user_id": invited_user_id}
+        email_sent = invite_emails.send(owner_email, req["owner_name"], "owner_welcome", link["url"])
+        return {"ok": True, "org_id": org_id, "user_id": invited_user_id, "welcome_email_sent": email_sent}
 
     except HTTPException:
         raise
     except Exception as exc:
         logger.error("approve_request Step 2 failed: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"שגיאה פנימית: {str(exc)[:200]}")
+
+
+@router.post("/requests/{req_id}/resend-welcome")
+def resend_welcome(req_id: str, user: Annotated[dict, Depends(get_current_user)]):
+    """A new welcome email (new link) to the owner of an approved request who hasn't chosen a
+    password yet. Tells whether the email went out."""
+    _require_superadmin(user)
+    for attempt in range(2):
+        try:
+            db = get_admin_client()
+            req_res = db.table("org_signup_requests").select("owner_email, owner_name, status, org_id") \
+                .eq("id", req_id).execute()
+            owner = None
+            if req_res.data and req_res.data[0].get("org_id"):
+                owner = next((p for p in (db.table("profiles").select("id, email, status")
+                                          .eq("org_id", req_res.data[0]["org_id"]).eq("role", "owner")
+                                          .execute().data or [])
+                              if invite_emails.normalize_email(p.get("email"))
+                              == invite_emails.normalize_email(req_res.data[0]["owner_email"])), None)
+            break
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning("resend_welcome attempt 1 failed: %s — resetting", exc)
+                reset_admin_client()
+                time.sleep(0.1)
+            else:
+                logger.error("resend_welcome failed after 2 attempts: %s", exc, exc_info=True)
+                raise HTTPException(status_code=503, detail="שגיאה זמנית בשרת — נסה שוב בעוד מספר שניות")
+    if not req_res.data:
+        raise HTTPException(status_code=404, detail="הבקשה לא נמצאה")
+    req = req_res.data[0]
+    if req["status"] != "approved" or not owner:
+        raise HTTPException(status_code=409, detail="הבקשה לא אושרה, או שהבעלים לא נמצא בארגון")
+    if owner.get("status") != "pending":
+        raise HTTPException(status_code=409, detail="הבעלים כבר בחר סיסמה ונכנס למערכת — אין צורך במייל נוסף")
+    try:
+        link = invite_emails.create_link(get_admin_client(), owner["email"], full_name=req["owner_name"], role="owner")
+    except Exception as exc:
+        logger.error("resend_welcome link failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=503, detail="לא ניתן היה ליצור קישור חדש — נסה שוב בעוד מספר שניות")
+    sent = invite_emails.send(owner["email"], req["owner_name"], "owner_welcome", link["url"])
+    return {"ok": True, "welcome_email_sent": sent}
 
 
 @router.post("/requests/{req_id}/reject")

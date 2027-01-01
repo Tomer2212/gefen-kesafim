@@ -58,7 +58,7 @@ ROLE_GATED_ENDPOINTS: dict[str, str] = {
     "POST /schools/users/{user_id}/mfa/reset": _USERS_RULES,
     "POST /schools/users/{user_id}/schools/transfer": _USERS_RULES,
     "PATCH /schools/users/{user_id}": "יועץ עם admin_users_manage עורך שם/טלפון/תחומי ידע; תאריך לידה — לעולם לא (admin_access, 2026-12-24)",
-    "POST /schools/users/invite": "מנהל: can_invite_users; יועץ עם admin_users_manage מזמין יועצים בלבד (admin_access)",
+    "POST /schools/users/import/preview": "כמו הזמנת משתמש: מנהל עם can_invite_users; יועץ עם admin_users_manage (admin_access)",
     # ── connections tab ──
     "PUT /sessions/automations": "ניהול → חיבורים: ניתוק אוטומטי ארגוני — מנהלים בלבד (החלטה 2026-12-24)",
     # ── meetings tab ──
